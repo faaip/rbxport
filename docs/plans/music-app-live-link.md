@@ -33,7 +33,7 @@ listed in §8.
 | R12 | A ticked playlist can be **exported straight to USB** from the iTunes section. |
 | R13 | **Track details sync both ways** for tracks in ticked playlists, including edits made in the Collection: title, artist, album, genre, year, rating and comment. **The newest change wins.** BPM goes **one way**, from rbxport's analysis into Music's BPM field. |
 | R14 | **First link:** before anything is written, rbxport shows a diff of the details that already differ. The user chooses Music or rbxport per field (in bulk) or per track. |
-| R15 | ⌘Z undo for iTunes edits. Deletes are confirmed. A **snapshot** of the affected playlists is taken before every write. If a ticked playlist suddenly shrinks a lot, rbxport shows an **alert only**. |
+| R15 | ⌘Z undo for iTunes edits. Each delete gets exactly one confirmation. When it crosses an S8 threshold, that confirmation is the S8 one (§8c item 1). A **snapshot** of the affected playlists is taken before every write. If a ticked playlist suddenly shrinks a lot, rbxport shows an **alert only**. |
 | R16 | **Backups:** the rbxport library ZIP (the existing feature), a copy of the Music library bundle, and a playlist export (Music XML plus m3u8, with paths and persistent IDs). They are taken **before the first write of each session and at least daily**. |
 | R17 | Each guard protects only the library it is about. Library Protection and a running rekordbox block **master.db** writes: auto-add, analysis and inbound details. Those wait quietly and catch up later. **Music playlist edits stay live** under both guards. The full design, delegated to a UX evaluation by the user, is in §4.8. |
 | R18 | Where the feature lives (upstream, a fork, or split). **Undecided** (§7). |
@@ -79,14 +79,14 @@ deliberate review.
 
 | # | Invariant |
 |---|---|
-| S1 | **Typed write layer.** The Music writer accepts only typed operations: `AppendTracks`, `RemoveEntries`, `CreatePlaylist`, `CreateFolder`, `Rename`, `MovePlaylist`, `DeletePlaylist`, `DeleteFolder`, `AddFileToLibrary`, `SetTrackFields`. None of them can express *delete from library playlist or source*, which would remove a track from the whole library, from every device and from iCloud. A test fails if such an Apple Event can be built. |
+| S1 | **Typed write layer.** The Music writer accepts only typed operations: `AppendTracks`, `RemoveEntries`, `CreatePlaylist`, `CreateFolder`, `Rename`, `MovePlaylist`, `DeletePlaylist`, `DeleteFolder`, `AddFileToLibrary`, `SetTrackFields`. None of them can express *delete from library playlist or source*, which would remove a track from the whole library, from every device and from iCloud. A test fails if such an Apple Event can be built. **The user requires this:** deleting a track from the Music library must be impossible from rbxport, and not just unused. A second check runs on the raw Apple Event at the one place events are sent (§8c item 3). |
 | S2 | **Checked targets.** A write target must be a ticked `user playlist` or `folder playlist` with `smart = false`, `genius = false`, `special kind = none`, and not a subscription playlist. This is checked against Music just before every write. |
 | S3 | **No file operations.** rbxport makes no file-system writes to audio files (R10). |
 | S4 | **No master.db writes while rekordbox runs.** Every master.db write goes through the existing writer, edit gate and history. |
 | S5 | **Precondition and read-back.** Before each Music write, rbxport reads the target's live ordered persistent IDs and compares them with what the UI showed. A mismatch is a refusal with a conflict. After the write, rbxport reads back and checks the result. There are no blind retries: a retry always re-reads Music first. |
 | S6 | **Snapshot before write.** The affected playlists (ordered persistent IDs, paths, names, parent) are journalled before every write. |
 | S7 | **Backups first.** The backups in R16 must have succeeded before the first write of a session. If a backup fails, the link stays **read-only** and says why. |
-| S8 | **Circuit breakers (proposed, needs the user's OK).** A single operation or sync pass is **held for confirmation** in any of these cases: it would remove more than max(20, 10 %) of a playlist's entries; it would delete a playlist of more than 50 tracks or a non-empty folder; or it would change one detail field on more than 25 tracks. This applies **in both directions**. If iCloud wipes ratings in Music, that must not flow silently into the Collection. Playlist shrinkage that starts in Music only alerts (R15), because it changes nothing in rbxport. |
+| S8 | **Circuit breakers.** (Superseded by §8c item 1. A playlist delete is counted as the `RemoveEntries` that empties it.) A single operation or sync pass is **held for confirmation** in any of these cases: it would remove more than max(20, 10 %) of a playlist's entries; it would delete a playlist of more than 50 tracks or a non-empty folder; or it would change one detail field on more than 25 tracks. This applies **in both directions**. If iCloud wipes ratings in Music, that must not flow silently into the Collection. Playlist shrinkage that starts in Music only alerts (R15), because it changes nothing in rbxport. |
 | S9 | **Never empty a field automatically (proposed).** An inbound change from a non-empty value to an empty one, for example a rating going to 0 or a comment to blank, is never applied automatically. It joins the held changes. |
 | S10 | **Kill switch and dry run.** *Pause iTunes link* stops all writes immediately. A dry-run mode logs the planned Apple Events without sending them. |
 | S11 | **One write at a time.** A single serial worker sends Music writes, with at most one in flight. |
@@ -273,15 +273,14 @@ there.
 
 ## 5. Phasing
 
-Each phase starts only after its spike passes in a **separate macOS user
-account signed in to a test Apple ID with Sync Library on**, never on the real
-library first. Each phase then gets a dogfood period on the real library with
-backups (R16) and dry-run checks. Phases 1 and 2 add value even if write-back
-never ships.
+Each phase starts only after its spikes pass under the protocol in §8c item 4.
+That protocol replaces the earlier requirement for a test account. Each phase
+then gets a dogfood period on the real library with backups (R16) and dry-run
+checks. Phases 1 and 2 add value even if write-back never ships.
 
 | Phase | Content | Writes to |
 |---|---|---|
-| P0 | Spikes (§6) | test account only |
+| P0 | Spikes (§6) | the sandbox in the real library (§8c item 4) |
 | P1 | Live read-only iTunes source, picker, export straight to USB | — (USB only) |
 | P2 | Backups, snapshot journal, restore-as-new-playlist | backup folder |
 | P3 | Collection auto-add, relink on file moves | master.db |
@@ -289,7 +288,7 @@ never ships.
 | P5 | Drag into iTunes, add file to Music | Music |
 | P6 | Detail sync, first-link diff, BPM | Music + master.db |
 
-## 6. Spikes (test account; `log stream --predicate 'process == "AMPLibraryAgent"'` running)
+## 6. Spikes (method for each spike in §8c item 4; `log stream --predicate 'process == "AMPLibraryAgent"'` running)
 
 1. **ITLibrary freshness.** Which notification fires, and how quickly after an edit made in the UI, by script, and on the phone? Does it work with Music closed? How long does a reload take, and what is its RSS on a library of the real size?
 2. **Every operation in §4.2.** Measure latency and persistent IDs before and after. Check that the cloud-edit types logged never include a library-wide track delete.
@@ -336,7 +335,7 @@ point of view. These fixes change none of the user's decisions:
    - The link store keeps **per-field observation times**, using ITLibrary's `modifiedDate` (an absolute NSDate), not the Apple Event's local-time date.
    - If only one side changed, that side is taken.
    - If **both** sides changed, the change is **held for the user** (see §8, Q8).
-8. **S8 counts over a rolling 24 h window**, per field and per playlist, so a glitch spread over many passes still trips it. `SetTrackFields` gets a compare-and-set: it writes only if Music's field still equals the baseline. BPM is written only when Music's BPM is empty or equals what this Mac last wrote, rounded (master.db stores BPM ×100).
+8. **S8 counts over a rolling 24 h window**, per field and per playlist, so a glitch spread over many passes still trips it. (§8c item 1 replaces the 24 h window with a checkpoint.) `SetTrackFields` gets a compare-and-set: it writes only if Music's field still equals the baseline. BPM is written only when Music's BPM is empty or equals what this Mac last wrote, rounded (master.db stores BPM ×100).
 9. **Computed ratings** (`rating kind = computed`, inherited from an album rating) count as unset, in both directions.
 10. **S14 widened.**
     - `add` goes to the library only, *without* `to P`; a separate `duplicate` follows once `cloud status` has settled.
@@ -416,10 +415,210 @@ point of view. These fixes change none of the user's decisions:
   - **Q1:** keep S8 and S9, as tightened in §8a item 8.
   - **Q2:** undoing a remove re-adds the track at the end. The DJ reviewer considers this acceptable for crates.
 
+## 8c. Decisions made on 2026-11-12, before phase 2
+
+The user decided these after three Opus reviews of Q1 and an Opus review of
+the test-account requirement. Where they conflict with the text above, these
+win.
+
+### 1. Q1: circuit breakers (S8, S9). Settled: keep both, in a changed form.
+
+**The user's own edits are never held.**
+- An edit the user makes in rbxport that crosses an S8 threshold gets **one confirmation at the moment of the action**, with the count and the stakes: "Remove 140 tracks from HOUSE. This also changes HOUSE on your iPhone." This replaces the R15 delete confirmation, so the user never sees two dialogs.
+- Nothing is stored to be sent later. Cancelling, quitting or restarting drops the edit (S13).
+- Check order:
+  1. build the edit;
+  2. run the S8 check;
+  3. confirm;
+  4. S5 live read;
+  5. **run S8 again on that fresh read.**
+
+  If the count has grown since the user confirmed it, or a shrink alert is now open, the edit is refused with *Try Again*.
+
+**Changes that arrive on their own are held.** This covers inbound changes from Music, the iPhone or iCloud, and outbound changes that rbxport works out itself (catch-up, merge, a restored master.db).
+- **Held as state, not as an operation.** A held detail change is stored only as "this field differs and is waiting for the user".
+  - When the user applies it, rbxport re-reads both sides and works the merge out again, with the compare-and-set from §8a item 8. A stale hold is never replayed.
+  - A held field is frozen in both directions: it is never sent out to Music.
+  - A hold clears itself if the two values meet again.
+- **Thresholds.** Fixed constants, with tests, shown in the hold message, and not user-tunable:
+  - more than max(20, 10 %) of a playlist's entries removed;
+  - more than 25 distinct tracks with one field changed;
+  - more than 50 distinct tracks touched across all fields together;
+  - also: any automatic change that would **empty** a ticked playlist, or remove **more than half** of one with at least 4 entries. This closes the small-playlist gap.
+- **Which direction the entry thresholds apply to.** They bind outbound playlist edits only. Music is the truth for playlists, so shrinkage that starts in Music raises the shrink alert (§8a item 12) instead of a hold.
+- **Whole-link pause.** The whole link pauses with "Something large changed in Music" if one pass would change more than 5 % of the in-scope tracks (and at least 50), or if 3 or more ticked playlists each shrink by more than 10 % or vanish in the same pass. There are no per-field prompts in that case. This is the September scenario, and it sits alongside the restore detection in §8a item 1.
+- **Counting.** Counts run from a **checkpoint**, not over a strict 24 h clock.
+  - The link store counts distinct tracks per field and direction, and distinct entries per playlist, including hidden entries (§8a item 13).
+  - The checkpoint moves only after a successful backup set (R16) or a user confirmation. So anything below a threshold can always be recovered from the last backup.
+  - Counts survive restarts. A timestamp in the future, for example from a clock that went backwards, counts as inside the window.
+  - Confirmed changes are logged but not counted, so the next single change can't trip the breaker again.
+  - Undo and Redo don't count, but they still go through S5.
+- **S9 (no automatic emptying).** It is kept, and it applies to **automatic changes in both directions**. It does not apply to a direct edit the user just made.
+  - "Empty" also includes: whitespace only; rating 0; a computed rating (§8a item 9); a comment that is blank once My Tag is stripped; placeholders such as "Unknown Artist".
+  - A held emptying does not move the baseline.
+  - To keep the cost low, held emptyings collect in one line, e.g. "Music cleared 3 ratings", with *Apply* and *Keep*. Clearing a rating on the phone therefore costs one click.
+- **BPM.** BPM pushes after analysis ask once per batch ("Write BPM to 900 tracks in Music?"), so they don't keep tripping the field breaker. Choices the user already made in the R14 diff never ask again.
+- **Shrink alerts (§8a item 12)** gain a *That was me* button. It clears the alert, unlocks the playlist and makes the current state the new baseline.
+- **Deletes.** More than 2 playlist deletes in 24 h needs a stronger confirmation, and a Music backup taken within the last hour.
+- **Checkpoints and older backups.** Every backup moves the checkpoint, so a slow glitch could stay under the threshold across several checkpoints. Recovery may therefore need an *older* set. The set taken just before each checkpoint is pinned, so retention never deletes it.
+- **Holding UX:**
+  - one held-changes list in the iTunes section header, grouped by cause, e.g. "Music: 140 ratings cleared, 12 Nov 14:02";
+  - before and after values with the first 5 samples, and *Review…*;
+  - explicit verbs on the buttons, with the safe one focused by default;
+  - no modal and no toast when something is held;
+  - one rail dot while anything is held;
+  - nothing applies or expires on its own.
+- **Undo.** Applying a held inbound batch becomes one multi-track history entry, so ⌘Z can undo it.
+
+### 2. Q2: undoing a remove re-adds the track at the end. Settled.
+
+### 3. Deleting a track from the Music library is impossible (the user's requirement)
+
+S1 is enforced twice: by the types, and again on the **raw Apple Event** at the single place where events are sent.
+
+**Terminology.** In this plan, *remove* means taking an entry off a playlist. The track stays in the library, in other playlists, in iCloud and on every device, and its file is untouched; this is Music's *Remove from Playlist*. *Delete from library* means removing the track from Music everywhere, and possibly trashing its file. rbxport can never do that.
+
+**Addressing.**
+- Mutating commands may target objects only as `… id N`, by database ID. That ID must come from a read made in the same Music process, with the pid and launch time unchanged.
+- Reads may use `every` and `whose`, including the persistent ID lookup in §4.2 and the precondition read in §8a item 21. The forms refused below are refused only as the direct object of a mutating command.
+
+**Playlist allowlist.** Before each write, rbxport builds an in-memory allowlist of playlist IDs from a fresh read. A playlist goes in only if:
+- its actual class is exactly `cUsP`. A `folder playlist` inherits from `user playlist`, so `user playlist id M` can resolve to a folder, and folders (`cFoP`) are listed separately;
+- its `special kind` is `none`. This excludes Library, Music and Purchased Music: deleting a track from the old Music playlist removed it from the library;
+- `smart` and `genius` are both false;
+- it is ticked (S2).
+
+The raw check refuses any `M` that isn't in this allowlist.
+
+**Folder allowlist.** Built separately, from the same fresh read. A folder goes in only if:
+- its actual class is exactly `cFoP`;
+- its `special kind` is `folder`;
+- it is ticked.
+
+**Per-command rules:**
+- **`delete`:**
+  - `track id N of user playlist id M`, with `M` in the playlist allowlist;
+  - a user playlist in the playlist allowlist that is **empty**. Empty means `count of tracks of P = 0` read by Apple Event immediately before the delete. An ITLibrary count or a filtered count is not enough, because hidden cloud-only entries must count;
+  - a folder in the folder allowlist that has **no child playlists at all**. That is counted by a fresh Apple Event read (`playlists whose parent is F`) immediately before the delete, and smart and unticked children count too. `count of tracks` is the wrong test for a folder, because a folder holding only empty or smart playlists has 0 tracks, and deleting it would cascade-delete them.
+- **`DeletePlaylist` of a non-empty playlist** runs in two steps:
+  1. `RemoveEntries` of every entry, hidden ones included, with S8 and S5 applying;
+  2. the delete of the now-empty playlist.
+
+  If step 1 succeeds but step 2 fails or is refused, the playlist stays empty and locked. A toast offers *Restore as new playlist*, and nothing retries automatically (S13).
+
+  A folder is emptied the same way: its children are deleted first, each one confirmed (§8a item 11).
+- **`duplicate`:** the source must be track references, and the `to` must be a user playlist in the allowlist. A playlist or a source is never the source.
+- **`move`:** only a playlist in the playlist allowlist, to a folder in the folder allowlist or to the agreed top-level specifier (spike 5). Folders themselves are not moved, because R3 asks only for moving playlists between folders.
+- **`set`:** only on tracks, and only `name`, `artist`, `album`, `genre`, `year`, `rating`, `comment` and `bpm`. On a playlist in the playlist allowlist, or a folder in the folder allowlist, only `name`. Everything else is refused, including `location` (writable on `file track`), `enabled`, `disliked` and `shufflable`.
+- **`make`:** only a `user playlist` or a `folder playlist`. `at` is the top level or a folder in the folder allowlist, and `with properties` may set only `name`.
+- **`export`:** never with `to`.
+- **`add`:** see below.
+- **Reads:** `get`, `count` and `exists`.
+- **Refused explicitly:** `open`, `save`, `quit`, `print`, `reveal`, `select`, `play`, `open location` and `search`.
+- **Also refused:**
+  - a container that is the library playlist, a source or the application, or that is missing. The application has its own `track` elements, so a specifier that loses its playlist container could otherwise act on the whole library;
+  - `every`, `whose`, index and range forms;
+  - the commands `convert`, `download`, `refresh` and `set location`, and every command not on the allowlist.
+- **`add`** is allowed only for allowlisted regular files, never a folder.
+- **IDs** come only from a fresh read.
+- **Every event is logged.**
+- **Version gate.** Writes are enabled only on the Music and macOS builds where the spikes passed: Music 1.5.6 on macOS build 24G517 for now. `delete` broke in the macOS 27 betas (dougscripts.com, July 2026). After an update, the link is read-only until the sandbox suite (item 4) passes again.
+- **Tests:**
+  - a corpus of events that must be refused;
+  - property tests over the typed layer;
+  - a *pessimistic* fake Music, which resolves a containerless specifier library-wide, so the firewall is tested against the worst case.
+
+**Playlist edits stay as planned** (R3): adding and removing tracks on playlists, and creating, renaming, moving and deleting playlists. The user confirmed that only deletes from the library are forbidden.
+
+### 4. Testing write behaviour: on the real account, without a test account
+
+**Why there is no test account:**
+- A test Apple ID with Sync Library needs its own paid subscription.
+- A second Apple ID on this Mac may disturb the real one, through the purchase-account lock.
+- A tiny fresh library can't reproduce the real one: 443 playlists, 80,006 entries, 21,443 of them cloud-only.
+
+**Why there is no second local user:** the user found switching accounts too much hassle. Option-launching a second library is ruled out, because preferences carry over to the real library and Music reopens whichever library was used last.
+
+**So everything runs in the user's own account, in this order:**
+
+**Audio files do change.** `SetTrackFields` makes Music rewrite the tags inside the audio file. rbxport itself still makes no file writes. S3, as amended in §8a item 6, holds because the change is an intended tag rewrite and not a move or a delete.
+
+**a. Nothing sent to Music.**
+- The firewall and tests from item 3.
+- Then **shadow mode (S10)** on the real library for a few days: edits are planned, checked and probed with reads, and logged, but never sent.
+
+**b. Backups before the first event.**
+- A fresh copy of the Music library bundle, taken after the user quits Music themselves. rbxport never quits Music (§8a item 16); the user may.
+- Music's own File › Library › Export Library… XML.
+- **Proof that the backups restore**, before the first event:
+  - parse the playlist export, and match every playlist's entry count against the live count (§8a item 16);
+  - confirm that Backblaze holds `~/Music`.
+- A playlist export, extended with ratings, comments, BPM and play counts. It also records name, artist, album and duration for every cloud-only entry, so those entries can be found again.
+- A ZIP of the rbxport library.
+- Audio files are covered by the user's Backblaze. The user should check its version-history setting, because the default of 30 days loses a deletion that goes unnoticed for longer.
+
+**c. A sandbox in the real library.**
+- **Setup.** The user adds 12 dummy files by hand: unique quiet tones, so iCloud can't match them to catalogue songs; ASCII names; artist "rbxport sandbox". They go in a "rbxport test" folder, and the user waits until their `cloud status` settles. The user has agreed that these appear in iCloud and on the iPhone.
+- **Allowlist.** The spike writer may target only the persistent IDs it created inside the sandbox, or the dummy tracks.
+- **Every step:**
+  1. take a snapshot;
+  2. probe with a *read* that uses the identical specifier;
+  3. the user presses Enter;
+  4. send exactly one event;
+  5. read back;
+  6. diff once the change notification settles, again at 30 s, and again at 2 min.
+- **The diff** comes from ITLibrary only, with no Apple Events. It covers:
+  - every playlist's persistent ID, name, parent and ordered entries;
+  - every track's persistent ID and writable fields;
+  - the size, mtime and inode of every audio file.
+- **Abort** (pause, no retry) on any change outside the allowlist, a read-back mismatch, a timeout, an unexpected error, or Music relaunching.
+- **A noise baseline before the first event.** Run the diff twice, about 10 min apart, with no events sent. Anything that changes on its own is noise.
+  - The diff ignores fields that move on their own: play count, played date, skip count, cloud status and artwork.
+  - Step 8 expects mtime and size changes on the dummy files, because Music rewrites their tags. Those changes don't abort the run.
+- **During a run:**
+  - nothing plays;
+  - no edits on **any** device that uses Sync Library: the iPhone and the user's second Mac. That Mac has Sync Library on, with no local files; it streams through iCloud. Music should stay closed on it during a run. The dummy tracks will also show up there;
+  - the run happens under `caffeinate -dimsu`. If the Mac sleeps, or anything else opens a gap between the send and the read-back, the result is indeterminate (§8a item 5) and the run aborts.
+- **Before each Enter**, show the decoded event (AEPrint), plus the class, special kind and name that the probe resolved. The user approves exactly what will be sent.
+- **No batch mode.** Ctrl-C, or the S10 kill switch, stops the run at once.
+- **Relaunch Music** after a scripted playlist delete, because of the "ghost playlist" bug (dougscripts.com, 2020).
+- **Order of steps:**
+  1. make a playlist;
+  2. append;
+  3. add a duplicate entry and delete one copy;
+  4. remove, rename, move into a folder and back to the top level;
+  5. delete the emptied playlist, then the empty folder;
+  6. `add` without `to`;
+  7. append once the cloud status has settled (S14);
+  8. set fields on the dummy tracks.
+- **Cleanup is done by the user, by hand, in Music.** In Songs, select the artist "rbxport sandbox" and choose Delete from Library. Or keep the sandbox for re-runs after updates. rbxport never deletes from the library.
+
+**d. Rollout.**
+1. A sandbox playlist with 3 real tracks that have local files.
+2. One small real playlist that the user chooses, with no cloud-only entries. A fresh playlist export is taken immediately before.
+3. General use, with S8.
+
+**Changes to the spikes in §6:**
+- **Spike 2:** no delete of a non-empty folder.
+- **Spike 4:** the user's *Copy files to Music Media folder* and *Keep Music Media folder organized* settings are never toggled; only the current setting is tested. The extra file that `add` brings in also goes up to iCloud, and is covered by the user's consent to the dummy tracks.
+- **Spike 1** is mostly answered by phase 1. What remains is reading only: phone edits while Music is closed, and RSS.
+- **Spike 3:** read the entry IDs of real playlists that already repeat a track (37 exist), read-only. Delete one copy only in the sandbox.
+- **Spike 5:** a cascading folder delete is **not tested**, because rbxport deletes only empty folders.
+- **Spike 6** (offline conflict) is skipped. The S5 checks and the re-reads and alerts in §8a handle any outcome.
+- **Spike 8:** check the bundle copy only by comparing mtimes and hashes. It is never opened, because that would need Option-launching Music.
+- **Spikes 9 and 10** read only.
+
+**Residual risk, which the user accepts.** A scripted edit could set off an iCloud reaction across the whole library. No report of this was found, and scripted edits go through the same library layer as UI edits. The risk is rated low, but that is an estimate. If it happened:
+- the extended playlist export rebuilds playlists, but only the entries that have local files;
+- the 21,443 cloud-only entries would have to be found again by hand;
+- ratings and play counts can be restored from the bundle, but only with Sync Library off.
+
 ## 8. Decided trade-offs and open questions
 
-- **Q1.** S8 and S9 (circuit breakers, never emptying a field automatically) are proposed additions to R15. They need the user's OK.
-- **Q2.** Undoing a remove re-adds the track at the end, because reordering is dropped. Is that acceptable, or should undo of a remove be refused when the track wasn't last?
+**Q1 and Q2 are settled in §8c.**
+
+- ~~**Q1.**~~ Settled in §8c item 1.
+- ~~**Q2.**~~ Settled in §8c item 2: re-add at the end.
 - **Q3.** Edits made in rekordbox itself while rbxport is closed:
   - **Details.** They look newer through `updated_at`, so the merge pushes them to Music. That is probably the intent; confirm.
   - **Removals.** A track removed from the Collection in rekordbox comes back at catch-up if it is still ticked (R9).
