@@ -106,3 +106,44 @@ describe("TreeView playlist context export", () => {
     expect(onExport).toHaveBeenCalledExactlyOnceWith(clicked, "/Volumes/DJ STICK");
   });
 });
+
+describe("the iTunes rail button", () => {
+  const rail = () => [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((b) => b.getAttribute("aria-label"));
+
+  it("is not drawn while the iTunes section is off, so the rail is as it was", () => {
+    act(() => root.render(<TreeView nodes={[{ id: "all", name: "All Tracks", kind: "allTracks", depth: 0 }]} selectedId={null} onSelect={() => {}} />));
+    expect(rail()).not.toContain("iTunes");
+    expect(rail()).toContain("Explorer");
+  });
+
+  it("is drawn, before the Explorer, once the section is on", () => {
+    const nodes: TreeNode[] = [
+      { id: "all", name: "All Tracks", kind: "allTracks", depth: 0 },
+      { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true },
+    ];
+    act(() => root.render(<TreeView nodes={nodes} selectedId={null} onSelect={() => {}} />));
+    const labels = rail();
+    expect(labels.indexOf("iTunes")).toBeGreaterThan(-1);
+    expect(labels.indexOf("iTunes")).toBeLessThan(labels.indexOf("Explorer"));
+  });
+
+  it("offers Choose Playlists and Reload on the heading", () => {
+    const choose = vi.fn();
+    const reload = vi.fn();
+    const nodes: TreeNode[] = [{ id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true }];
+    act(() => root.render(
+      <TreeView nodes={nodes} selectedId="itunes" onSelect={() => {}} onChooseItunesPlaylists={choose} onReloadItunes={reload} />,
+    ));
+    const heading = [...host.querySelectorAll<HTMLElement>('[role="treeitem"]')].find((row) => row.textContent?.includes("iTunes"));
+    act(() => {
+      heading?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
+    });
+    const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes(label));
+    expect(item("Choose Playlists")).toBeDefined();
+    act(() => {
+      item("Reload iTunes Library")?.click();
+    });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(choose).not.toHaveBeenCalled();
+  });
+});

@@ -7,6 +7,7 @@
  */
 import { getBackend } from "@/ipc/client";
 import { BROWSE_SCALE_STEPS } from "@/lib/preferences";
+import { ITUNES_AVAILABLE } from "@/lib/itunes";
 import { LANGUAGE_CHOICES, useTranslation } from "@/i18n";
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
@@ -95,14 +96,24 @@ export function ViewPane({ tab, onResetColumns, onResetLayout }: ViewPaneProps) 
       <>
         <Section title="Layout">
           <Sub>Media Browser</Sub>
-          {/* Of rekordbox's twelve sources only the Explorer exists here; the
-              others are streaming services, iTunes and its own formats. */}
+          {/* Of rekordbox's twelve sources the Explorer and iTunes exist here;
+              the others are streaming services and its own formats. */}
           <Checkbox
             label="Explorer"
             nested
             checked={view.explorer}
             onChange={(explorer) => set({ explorer })}
           />
+          {/* rekordbox's own iTunes source, here as Music.app's library read
+              live. Off by default: nothing reads Music until it is on. */}
+          {ITUNES_AVAILABLE ? (
+            <Checkbox
+              label="iTunes"
+              nested
+              checked={view.itunes}
+              onChange={(itunes) => set({ itunes })}
+            />
+          ) : null}
           <Separator />
           <Sub>Browser panel</Sub>
           <Checkbox

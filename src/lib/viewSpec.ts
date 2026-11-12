@@ -8,6 +8,7 @@
 import type { KeyDisplay, SortColumn, TreeNode, ViewSpec } from "@/ipc/types";
 import { deviceSource } from "./deviceLibrary";
 import { explorerPath } from "./explorer";
+import { isItunesKind } from "./tree";
 import { relatedCriterionOf } from "./tree";
 
 export interface SortState {
@@ -45,6 +46,8 @@ export function specForNode(
   relatedTo: string | null = null,
   /** Bumped after an edit to a stick, so a view of its library opens again. */
   deviceRevision = 0,
+  /** Bumped when Music's library changes, so an iTunes view opens again. */
+  itunesRevision = 0,
 ): ViewSpec {
   const order = sort ?? DEFAULT_SORT;
   // A stick's own library is read from the stick.
@@ -68,6 +71,9 @@ export function specForNode(
             ? { kind: "folder", path: explorerPath(node.id) ?? "" }
             : node?.kind === "explorer"
               ? { kind: "folder", path: "" }
+            // The iTunes heading opens empty, as the Explorer's does.
+            : node && isItunesKind(node.kind)
+              ? { kind: "itunes", playlist: node.kind === "itunes" ? "" : node.id, revision: itunesRevision }
               : node?.kind === "relatedCriterion" || node?.kind === "related"
                 ? { kind: "related", track: relatedTo ?? "", criterion: relatedCriterionOf(node.id) ?? "bpmKey" }
                 : node?.kind === "tagList"

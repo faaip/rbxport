@@ -425,6 +425,21 @@ export function shortcutMenu(): readonly MenuRow<ShortcutAction>[] {
   return [{ label: "Delete Shortcut", action: "deleteShortcut" }];
 }
 
+export type ItunesTreeAction = "itunesChoose" | "itunesReload";
+
+/**
+ * Right-clicking the iTunes heading. rekordbox's own iTunes node offers
+ * "Reload iTunes Library" [static: rekordbox 6.8.5 strings]; Choose Playlists
+ * is this app's, since only the playlists ticked there are shown.
+ */
+export function itunesTreeMenu(): readonly MenuRow<ItunesTreeAction>[] {
+  return [
+    { label: "Choose Playlists…", action: "itunesChoose" },
+    SEPARATOR,
+    { label: "Reload iTunes Library", action: "itunesReload" },
+  ];
+}
+
 /** What is in a menu, for the caller to decide what an entry can do. */
 export interface MenuContext {
   /** The view is a playlist, so a track can be taken out of it. */

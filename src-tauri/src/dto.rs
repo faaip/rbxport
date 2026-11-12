@@ -206,6 +206,10 @@ pub enum TrackSourceDto {
     /// `deviceLibrary` or `oneLibrary`.
     #[serde(rename = "device")]
     Device { path: String, format: String, playlist: String },
+    /// A Music.app playlist or folder in the iTunes section, by its
+    /// `music:` node id. Read from Music, not from the index.
+    #[serde(rename = "itunes")]
+    Itunes { playlist: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]

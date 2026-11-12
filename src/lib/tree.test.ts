@@ -171,7 +171,7 @@ describe("emptySources", () => {
   });
 
   it("calls everything empty for an empty tree", () => {
-    expect(emptySources([]).size).toBe(4);
+    expect(emptySources([]).size).toBe(5);
   });
 });
 
@@ -446,5 +446,36 @@ describe("searchTree", () => {
     expect(searchTree(nodes, "house", "folder").map(n => n.id)).toEqual(["root", "folder"]);
     expect(searchTree(nodes, "", "folder")).toEqual(nodes);
     expect(searchTree(nodes, "missing", "all")).toEqual([]);
+  });
+});
+
+describe("the iTunes section in the tree", () => {
+  const nodes: TreeNode[] = [
+    { id: "all", name: "All Tracks", kind: "allTracks", depth: 0 },
+    { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true },
+    { id: "music:1", name: "DJ", kind: "itunesFolder", depth: 1, expanded: false },
+    { id: "music:2", name: "HOUSE", kind: "itunesPlaylist", depth: 2 },
+    { id: "music:3", name: "Disco", kind: "itunesSmartPlaylist", depth: 2 },
+    { id: "explorer", name: "Explorer", kind: "explorer", depth: 0, expanded: true },
+    { id: "dir:0:/x\u0000more", name: "3 more folders not shown", kind: "note", depth: 1 },
+  ];
+
+  it("keeps Music's lists in their own section, apart from the playlists and the Explorer", () => {
+    expect(nodesForSource(nodes, "itunes").map((n) => n.id)).toEqual(["itunes", "music:1", "music:2", "music:3"]);
+    expect(nodesForSource(nodes, "playlists").map((n) => n.id)).toEqual(["all"]);
+    expect(nodesForSource(nodes, "explorer").map((n) => n.id)).toEqual(["explorer", "dir:0:/x\u0000more"]);
+  });
+
+  it("puts its how-to note under iTunes, not under the Explorer", () => {
+    const withNote: TreeNode[] = [
+      { id: "itunes", name: "iTunes", kind: "itunes", depth: 0 },
+      { id: "itunes:choose", name: "Right-click iTunes to choose playlists", kind: "note", depth: 1 },
+    ];
+    expect(nodesForSource(withNote, "itunes").map((n) => n.id)).toEqual(["itunes", "itunes:choose"]);
+    expect(nodesForSource(withNote, "explorer")).toEqual([]);
+  });
+
+  it("lights the iTunes button for its heading and every Music list", () => {
+    for (const id of ["itunes", "music:1", "music:2", "music:3"]) expect(sourceOf(nodes, id)).toBe("itunes");
   });
 });

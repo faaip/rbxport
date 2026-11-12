@@ -13,7 +13,7 @@ import { useState, type SVGProps } from "react";
 import type { Source } from "@/lib/tree";
 
 import { ContextMenu } from "@/components/ContextMenu";
-import { DeviceIcon, ExplorerIcon, FolderIcon, HistoryIcon, ListIcon, SyncIcon } from "@/components/icons";
+import { DeviceIcon, ExplorerIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SyncIcon } from "@/components/icons";
 import { shortcutMenu } from "@/lib/contextMenus";
 import styles from "./SourceRail.module.css";
 import { useTooltip } from "@/store/usePreferences";
@@ -31,6 +31,10 @@ const SOURCES: ReadonlyArray<{
   // built, and Collection is All Tracks at the top of the tree; the rest
   // keep rekordbox's order. Related Tracks is hidden until finished.
   { id: "playlists", label: "Playlists", Icon: FolderIcon },
+  // rekordbox's Apple Music button, in its place before Explorer; named
+  // iTunes as rekordbox's own tree and shortcuts call it. Drawn only while
+  // View › Layout › Media Browser › iTunes is on.
+  { id: "itunes", label: "iTunes", Icon: NoteIcon },
   { id: "explorer", label: "Explorer", Icon: ExplorerIcon },
   { id: "devices", label: "Devices", Icon: DeviceIcon },
   { id: "histories", label: "Histories", Icon: HistoryIcon },
@@ -45,7 +49,11 @@ const SOURCES: ReadonlyArray<{
 export interface SourceRailProps {
   selected: Source;
   onSelect: (source: Source) => void;
-  /** Sources with nothing in them, shown but dimmed rather than hidden. */
+  /**
+   * Sources with nothing in them, shown but dimmed rather than hidden —
+   * except iTunes, which has its heading whenever it is on, so empty means
+   * off and it is not drawn: an app that never turned it on looks as before.
+   */
   empty?: ReadonlySet<Source>;
   /**
    * Opens the Sync Manager. rekordbox keeps its ⟳ at the foot of this rail,
@@ -77,7 +85,7 @@ export function SourceRail({
   return (
     <div className={styles.rail}>
       <div className={styles.sources} role="tablist" aria-label="Library sources" aria-orientation="vertical">
-        {SOURCES.map(({ id, label, Icon }) => (
+        {SOURCES.filter(({ id }) => id !== "itunes" || !empty?.has(id)).map(({ id, label, Icon }) => (
           <button
             key={id}
             type="button"

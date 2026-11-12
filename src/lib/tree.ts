@@ -184,7 +184,7 @@ export function toggle(collapsed: ReadonlySet<string>, id: string): Set<string> 
  * sight, so a button whose whole job is to scroll to the first row is a
  * shortcut to where you already are.
  */
-export type Source = "playlists" | "related" | "histories" | "tagList" | "explorer" | "devices";
+export type Source = "playlists" | "related" | "histories" | "tagList" | "explorer" | "itunes" | "devices";
 
 /**
  * The Related Tracks section: rekordbox's three criteria under a heading,
@@ -243,40 +243,49 @@ export function withSources(nodes: readonly TreeNode[]): TreeNode[] {
  * instant and costs no round trip.
  */
 export function nodesForSource(nodes: readonly TreeNode[], source: Source): TreeNode[] {
+  // A note is a line of information, not a place: it belongs to whichever
+  // section the row above it does — a folder cut short in the Explorer, or
+  // the iTunes section's how-to when nothing is ticked.
+  const out: TreeNode[] = [];
+  let above = false;
+  for (const node of nodes) {
+    const inside: boolean = node.kind === "note" ? above : kindInSource(node.kind, source);
+    above = inside;
+    if (inside) out.push(node);
+  }
+  return out;
+}
+
+function kindInSource(kind: TreeNode["kind"], source: Source): boolean {
   switch (source) {
     case "histories":
       // The section's own heading first, so jumping there lands on it.
-      return nodes.filter((n) => n.kind === "histories" || n.kind === "history");
+      return kind === "histories" || kind === "history";
     case "devices":
       // Each stick, and what its own libraries hold under it.
-      return nodes.filter((n) => n.kind === "device" || isDeviceLibraryKind(n.kind));
+      return kind === "device" || isDeviceLibraryKind(kind);
     case "related":
-      return nodes.filter((n) => n.kind === "related" || n.kind === "relatedCriterion");
+      return kind === "related" || kind === "relatedCriterion";
     case "tagList":
-      return nodes.filter((n) => n.kind === "tagList");
+      return kind === "tagList";
     case "explorer":
       // The heading first, as with histories: jumping there lands on the
-      // section, which rekordbox opens as an empty Explorer. A note is the
-      // Explorer's own — a folder cut short says how many were left out.
-      return nodes.filter((n) => n.kind === "explorer" || n.kind === "directory" || n.kind === "note");
+      // section, which rekordbox opens as an empty Explorer.
+      return kind === "explorer" || kind === "directory";
+    case "itunes":
+      // Music.app's ticked playlists under their heading.
+      return isItunesKind(kind);
     case "playlists":
       // All Tracks belongs here: rekordbox shows it above the playlists and
       // in no other section.
-      return nodes.filter(
-        (n) =>
-          n.kind === "allTracks" ||
-          n.kind === "collection" ||
-          n.kind === "folder" ||
-          n.kind === "playlist" ||
-          n.kind === "smartPlaylist",
-      );
+      return kind === "allTracks" || kind === "collection" || kind === "folder" || kind === "playlist" || kind === "smartPlaylist";
   }
 }
 
 /** Sources with nothing under them, so the rail can dim rather than hide them. */
 export function emptySources(nodes: readonly TreeNode[]): Set<Source> {
   const empty = new Set<Source>();
-  for (const source of ["playlists", "histories", "explorer", "devices"] as const) {
+  for (const source of ["playlists", "histories", "explorer", "itunes", "devices"] as const) {
     if (nodesForSource(nodes, source).length === 0) empty.add(source);
   }
   return empty;
@@ -291,6 +300,7 @@ export function emptySources(nodes: readonly TreeNode[]): Set<Source> {
  */
 export function sourceOf(nodes: readonly TreeNode[], selectedId: string | null): Source {
   const node = nodes.find((n) => n.id === selectedId);
+  if (node && isItunesKind(node.kind)) return "itunes";
   switch (node?.kind) {
     case "history":
     case "histories":
@@ -313,6 +323,16 @@ export function sourceOf(nodes: readonly TreeNode[], selectedId: string | null):
     default:
       return "playlists";
   }
+}
+
+/** Whether a node belongs to the iTunes section: its heading or a Music.app list. */
+export function isItunesKind(kind: TreeNode["kind"]): boolean {
+  return kind === "itunes" || isItunesList(kind) || kind === "itunesFolder";
+}
+
+/** A Music.app playlist, smart or not: what has entries to count. */
+export function isItunesList(kind: TreeNode["kind"]): boolean {
+  return kind === "itunesPlaylist" || kind === "itunesSmartPlaylist";
 }
 
 export type TreeSearchScope = "all" | "playlist" | "smartPlaylist" | "folder";

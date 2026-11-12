@@ -7,7 +7,7 @@
  * and collapses the same way the playlists do. Pure functions over plain data,
  * so the shape is testable without a backend or a DOM.
  */
-import type { ExplorerChildren, ExplorerRoot, ImportReport, TreeNode } from "@/ipc/types";
+import type { ExplorerChildren, ExplorerRoot, ImportReport, TrackSource, TreeNode } from "@/ipc/types";
 
 /** The heading's id. Selecting it opens an empty Explorer, as rekordbox does. */
 export const EXPLORER_ROOT_ID = "explorer";
@@ -22,6 +22,14 @@ export const EXPLORER_ROOT_ID = "explorer";
  */
 export function isLooseId(id: string): boolean {
   return id.startsWith("file:");
+}
+
+/**
+ * Whether a view can list files the library does not hold: the Explorer's
+ * folders and the iTunes section's playlists, both opened from files.
+ */
+export function holdsLooseFiles(kind: TrackSource["kind"]): boolean {
+  return kind === "folder" || kind === "itunes";
 }
 
 /**

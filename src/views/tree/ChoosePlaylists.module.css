@@ -1,0 +1,15 @@
+/* The window, title, buttons and the rest are ConfirmDialog's; these are the list. */
+.window { display: flex; flex-direction: column; width: 420px; max-height: calc(100vh - 64px); }
+.list {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow-y: auto;
+  margin: 0 0 16px;
+  padding: 4px 0;
+  border: 1px solid var(--c-pref-button-border);
+  border-radius: 2px;
+}
+.row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; white-space: nowrap; }
+.name { overflow: hidden; text-overflow: ellipsis; }
+.count { margin-left: auto; padding-left: 12px; opacity: 0.6; }
+.problem { margin: 0 0 12px; line-height: 1.4; }

@@ -73,7 +73,9 @@ import { RightRail } from "@/views/browser/RightRail";
 import { MyTagPanel } from "@/views/browser/MyTagPanel";
 import { columnContextFor, useColumns, type ColumnContext } from "@/store/useColumns";
 import { useExplorer } from "@/store/useExplorer";
-import { hasLooseId, importLoose, isLooseId } from "@/lib/explorer";
+import { useItunes } from "@/store/useItunes";
+import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
+import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
 import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
 import type { Deck as SyncDeck } from "@/lib/sync";
@@ -506,6 +508,11 @@ function AppBody() {
   }, []);
   const prefs = usePreferencesStore();
   const { view: viewPrefs, advanced: advancedPrefs, analysis: analysisPrefs } = prefs.preferences;
+  // Music.app's playlists, read live while View › Layout › Media Browser ›
+  // iTunes is on (and only on macOS); off, nothing reads Music and nothing
+  // below changes.
+  const itunes = useItunes(viewPrefs.itunes, viewPrefs.itunesPlaylists);
+  const [choosingItunes, setChoosingItunes] = useState(false);
   // Every write path reads this one flag: rekordbox holding the database,
   // or Library Protection in Preferences, refuse the same way.
   const backupJob = useBackupProgress();
@@ -915,12 +922,12 @@ function AppBody() {
   // Related Tracks relate to the track on Player 1, as rekordbox's do.
   const relatedTo = playerTrack?.id ?? null;
   const spec: ViewSpec = useMemo(() => {
-    const base = { ...specForNode(selectedNode, query, sortState, viewPrefs.keyDisplay, viewPrefs.keySort, relatedTo, deviceLibraries.revision), searchField };
+    const base = { ...specForNode(selectedNode, query, sortState, viewPrefs.keyDisplay, viewPrefs.keySort, relatedTo, deviceLibraries.revision, itunes.revision), searchField };
     // Only while the bar is showing: hiding it puts the whole list back,
     // so a closed bar can never be silently narrowing the library.
     const filter = filterOpen ? toSpecFilter(filterState, masterBpmX100) : undefined;
     return filter ? { ...base, filter } : base;
-  }, [selectedNode, sortState, query, searchField, filterOpen, filterState, masterBpmX100, viewPrefs.keyDisplay, viewPrefs.keySort, relatedTo, deviceLibraries.revision]);
+  }, [selectedNode, sortState, query, searchField, filterOpen, filterState, masterBpmX100, viewPrefs.keyDisplay, viewPrefs.keySort, relatedTo, deviceLibraries.revision, itunes.revision]);
 
   // What the bar's lists offer, from Rust, for the source and query alone.
   // Re-asked when either changes or the library does, and only while the bar
@@ -2723,9 +2730,10 @@ function AppBody() {
     () => [
       ...(viewPrefs.allTracks ? tree : tree.filter((node) => node.kind !== "allTracks")),
       ...deviceLibraries.nodes,
+      ...itunes.nodes,
       ...(viewPrefs.explorer ? explorer.nodes : []),
     ],
-    [tree, deviceLibraries.nodes, explorer.nodes, viewPrefs.allTracks, viewPrefs.explorer],
+    [tree, deviceLibraries.nodes, itunes.nodes, explorer.nodes, viewPrefs.allTracks, viewPrefs.explorer],
   );
   // A lazy row was opened: a stick reads its libraries, a folder on disk
   // its subfolders.
@@ -2768,7 +2776,7 @@ function AppBody() {
     void (async () => {
       try {
         const backend = await getBackend();
-        if (drag.sourceKind === "folder" && drag.ids.some((id) => id.startsWith("file:"))) {
+        if (holdsLooseFiles(drag.sourceKind) && drag.ids.some((id) => id.startsWith("file:"))) {
           const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, [...drag.ids]);
           if (result.changed > 0) report(t("Added to {name}.", { name: node.name }));
           await deviceLibraries.refresh(ref.path);
@@ -3423,6 +3431,8 @@ function AppBody() {
           onExpansionChange={setTreeExpansion}
           showCounts={viewPrefs.playlistCounts}
           onOpenSync={openSyncManager}
+          onChooseItunesPlaylists={() => setChoosingItunes(true)}
+          onReloadItunes={itunes.reload}
           onCreateSmartPlaylist={createSmartPlaylistIn}
           onEditSmartPlaylist={editSmartPlaylist}
           onAddArtwork={addPlaylistArtwork}
@@ -3671,6 +3681,18 @@ function AppBody() {
           initialKey={analysisPrefs.detectKey}
           onCancel={() => setAutoAnalysis(null)}
           onConfirm={settings => void startAutoAnalysis(autoAnalysis, settings)} />
+      ) : null}
+      {choosingItunes ? (
+        <ChoosePlaylists
+          library={itunes.library}
+          problem={itunes.problem}
+          ticked={viewPrefs.itunesPlaylists}
+          onSave={(itunesPlaylists) => {
+            prefs.update("view", { itunesPlaylists });
+            setChoosingItunes(false);
+          }}
+          onCancel={() => setChoosingItunes(false)}
+        />
       ) : null}
       {/* Before Preferences, so the import preferences it opens are drawn over it. */}
       {syncOpen ? (

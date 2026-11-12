@@ -287,6 +287,11 @@ pub async fn open_view(state: State<'_, Arc<AppState>>, spec: ViewSpecDto) -> Ap
     if let crate::dto::TrackSourceDto::Folder { path } = &spec.source {
         return crate::explorer::open_folder(&state, path.clone(), &spec).await;
     }
+    // A Music playlist is read from Music's library, and opens as a folder
+    // does: its files matched against the collection.
+    if let crate::dto::TrackSourceDto::Itunes { playlist } = &spec.source {
+        return crate::itunes_link::open_view(&state, playlist.clone(), &spec).await;
+    }
     let parsed = spec_from_wire(&library, &spec);
     // Sorting and filtering happen here, so this is the one that must not run
     // on the async thread.

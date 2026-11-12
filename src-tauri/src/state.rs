@@ -933,7 +933,9 @@ pub fn spec_from_wire(library: &Library, dto: &ViewSpecDto) -> ViewSpec {
         // A folder never reaches the index: `open_view` opens one through
         // `explorer::open_folder` before translating. The collection is what
         // the sort and query here would apply to if it ever did.
-        TrackSourceDto::Collection | TrackSourceDto::Folder { .. } | TrackSourceDto::Device { .. } => TrackSource::Collection,
+        TrackSourceDto::Collection | TrackSourceDto::Folder { .. } | TrackSourceDto::Device { .. } | TrackSourceDto::Itunes { .. } => {
+            TrackSource::Collection
+        }
         TrackSourceDto::History { id } => id
             .parse::<u64>()
             .ok()

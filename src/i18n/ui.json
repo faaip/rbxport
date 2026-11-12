@@ -1721,5 +1721,13 @@
   "日本語",
   "简体中文",
   "繁體中文",
-  "한국어"
+  "한국어",
+  "Choose Playlists",
+  "Choose Playlists…",
+  "Reload iTunes Library",
+  "Pick the Music playlists and folders to show under iTunes. A folder includes playlists added to it later.",
+  "Reading your Music library…",
+  "{count} · {missing} not downloaded",
+  "Right-click iTunes to choose playlists",
+  "rbxport could not read your Music library. Allow it in System Settings › Privacy & Security › Media & Apple Music."
 ]

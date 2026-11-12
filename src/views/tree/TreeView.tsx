@@ -13,9 +13,9 @@ import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import styles from "./TreeView.module.css";
 import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SmartListIcon } from "@/components/icons";
 import { ContextMenu } from "@/components/ContextMenu";
-import { deviceTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
+import { deviceTreeMenu, itunesTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
 import {
-  branchIds, childrenOf, containerOf, emptySources, newlyClosed, nodesForSource, sourceOf,
+  branchIds, childrenOf, containerOf, emptySources, isItunesList, newlyClosed, nodesForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
 } from "@/lib/tree";
 import { SourceRail } from "./SourceRail";
@@ -141,7 +141,7 @@ const Row = memo(function Row({
   const historyFolder = node.kind === "history" && (branch || node.expanded !== undefined);
   const Icon =
     node.kind === "folder" || node.kind === "directory" || historyFolder ||
-    node.kind === "devicePlaylists" || node.kind === "deviceFolder"
+    node.kind === "devicePlaylists" || node.kind === "deviceFolder" || node.kind === "itunesFolder"
       ? FolderIcon
       : node.kind === "history"
         ? HistoryIcon
@@ -149,7 +149,7 @@ const Row = memo(function Row({
           ? NoteIcon
           : node.kind === "device" || node.kind === "deviceLibrary"
             ? DeviceIcon
-            : node.kind === "smartPlaylist"
+            : node.kind === "smartPlaylist" || node.kind === "itunesSmartPlaylist"
               ? SmartListIcon
               : ListIcon;
   // Whether the drag is over this row right now. Only the row under the
@@ -316,7 +316,7 @@ const Row = memo(function Row({
         />
       </div>
       {node.kind === "collection" || node.kind === "histories" || node.kind === "explorer" ||
-      node.kind === "note" ? null : (
+      node.kind === "itunes" || node.kind === "note" ? null : (
         <Icon className={styles.icon} />
       )}
       {renaming ? (
@@ -369,7 +369,7 @@ const Row = memo(function Row({
 
 /** The tree kinds a right-click opens a menu over. */
 const MENU_KINDS: ReadonlySet<TreeNode["kind"]> = new Set([
-  "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist",
+  "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist", "itunes",
 ]);
 
 /** A stick's own playlists and folders, which its menus and renames act on. */
@@ -440,6 +440,9 @@ export interface TreeViewProps {
   onExpansionChange?: (expansion: TreeExpansion) => void;
   /** Opens the Sync Manager from the foot of the rail. */
   onOpenSync?: () => void;
+  /** The iTunes heading's menu: Choose Playlists, and Reload iTunes Library. */
+  onChooseItunesPlaylists?: () => void;
+  onReloadItunes?: () => void;
   /** Create New Intelligent Playlist under the node, and Edit the Intelligent Playlist. */
   onCreateSmartPlaylist?: (parent: TreeNode) => void;
   onEditSmartPlaylist?: (node: TreeNode) => void;
@@ -483,7 +486,7 @@ export const TreeView = memo(function TreeView({
   onDropFiles, onExport, exportDevices, onExportFile,
   draggingToDevice = false, onDropTracksOnDevice,
   onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
-  onExpand, showCounts = false, onOpenSync,
+  onExpand, showCounts = false, onOpenSync, onChooseItunesPlaylists, onReloadItunes,
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
@@ -732,7 +735,7 @@ export const TreeView = memo(function TreeView({
             onDropDeviceTracks={onDropDeviceTracks ? () => onDropDeviceTracks(node) : undefined}
             onDropFiles={onDropFiles}
             onMenu={(node, at) => setMenu({ ...at, node })}
-            count={showCounts && (node.kind === "playlist" || node.kind === "devicePlaylist") ? node.childCount : undefined}
+            count={showCounts && (node.kind === "playlist" || node.kind === "devicePlaylist" || isItunesList(node.kind)) ? node.childCount : undefined}
             renaming={!readOnly && node.id === renamingId}
             onRename={readOnly ? undefined : renameNode}
             onRenameEnd={endRename}
@@ -766,7 +769,17 @@ export const TreeView = memo(function TreeView({
 
       </div>
 
-      {menu && isDeviceMenuKind(menu.node.kind) ? (
+      {menu && menu.node.kind === "itunes" ? (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          rows={itunesTreeMenu()}
+          label="iTunes"
+          context={{ inPlaylist: false, hasFile: false, readOnly: false }}
+          onChoose={(action) => (action === "itunesChoose" ? onChooseItunesPlaylists : onReloadItunes)?.()}
+          onClose={() => setMenu(null)}
+        />
+      ) : menu && isDeviceMenuKind(menu.node.kind) ? (
         <ContextMenu
           x={menu.x}
           y={menu.y}

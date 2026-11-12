@@ -7,6 +7,14 @@
   <key>NSNetworkVolumesUsageDescription</key>
   <string>rbxport needs access to network volumes to read music files in your rekordbox library.</string>
 
+  <!--
+    Explain the system prompt shown the first time the iTunes section reads
+    Music's library. It is only asked when View › Layout › Media Browser ›
+    iTunes is turned on; without this key macOS ends the app instead.
+  -->
+  <key>NSAppleMusicUsageDescription</key>
+  <string>rbxport reads your Music library to show its playlists in the iTunes section.</string>
+
   <!-- Turn on Cocoa Scripting and point it at the bundled dictionary. -->
   <key>NSAppleScriptEnabled</key>
   <true/>

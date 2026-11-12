@@ -78,6 +78,27 @@ pub async fn open_folder(
     path: String,
     spec: &ViewSpecDto,
 ) -> AppResult<ViewHandleDto> {
+    open_files(state, spec, move || {
+        let listing = if path.is_empty() {
+            rbl_devices::explorer::Listing::default()
+        } else {
+            rbl_devices::explorer::audio_files(&PathBuf::from(path), MAX_FILES)
+        };
+        let truncated = listing.truncated();
+        (listing.entries.into_iter().map(|entry| (entry.name, entry.path)).collect(), truncated)
+    })
+    .await
+}
+
+/// Opens a list of files as a folder view, each matched against the library
+/// and the rest kept as loose rows: the Explorer's folders, and the iTunes
+/// section's playlists. `files` runs on the blocking thread and answers the
+/// files by name and path, and whether the list was cut short.
+pub async fn open_files(
+    state: &State<'_, Arc<AppState>>,
+    spec: &ViewSpecDto,
+    files: impl FnOnce() -> (Vec<(String, PathBuf)>, bool) + Send + 'static,
+) -> AppResult<ViewHandleDto> {
     let library = state.library()?;
     let handle = Arc::clone(state);
     let parsed = rbl_index::ViewSpec {
@@ -89,13 +110,7 @@ pub async fn open_folder(
     };
     let field = spec.search_field;
     blocking("open_view", move || {
-        let listing = if path.is_empty() {
-            rbl_devices::explorer::Listing::default()
-        } else {
-            rbl_devices::explorer::audio_files(&PathBuf::from(path), MAX_FILES)
-        };
-        let truncated = listing.truncated();
-        let files = listing.entries.into_iter().map(|entry| (entry.name, entry.path)).collect();
+        let (files, truncated) = files();
         let mut view = library.open_folder_scoped(files, &parsed, field);
         view.truncated = truncated;
         let (view_id, len, generation) = handle.open_folder_view(view);

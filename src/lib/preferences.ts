@@ -122,6 +122,17 @@ export interface ViewPreferences {
   overviewWaveform: OverviewWaveform;
   /** Media Browser › Explorer: the folders on disk in the tree. */
   explorer: boolean;
+  /**
+   * Media Browser › iTunes: Music.app's playlists in the tree. Off unless
+   * turned on, and nothing reads Music or asks for access while it is off.
+   */
+  itunes: boolean;
+  /**
+   * The Music.app playlists and folders the iTunes section shows, by their
+   * `music:` ids, as ticked in Choose Playlists. A folder covers what is in
+   * it now and what is put in it later.
+   */
+  itunesPlaylists: string[];
   /** Browser panel › Display Cue Markers on Preview. */
   previewCueMarkers: boolean;
   /** Browser panel › Display All Tracks in the Playlists. */
@@ -377,6 +388,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
     keySort: "alphabetical",
     overviewWaveform: "half",
     explorer: true,
+    itunes: false,
+    itunesPlaylists: [],
     previewCueMarkers: true,
     allTracks: true,
     playlistCounts: false,
@@ -562,6 +575,8 @@ export function sanitisePreferences(value: unknown): Preferences {
       ),
       overviewWaveform: oneOf(view.overviewWaveform, OVERVIEWS, d.view.overviewWaveform),
       explorer: bool(view.explorer, d.view.explorer),
+      itunes: bool(view.itunes, d.view.itunes),
+      itunesPlaylists: strings(view.itunesPlaylists),
       previewCueMarkers: bool(view.previewCueMarkers, d.view.previewCueMarkers),
       allTracks: bool(view.allTracks, d.view.allTracks),
       playlistCounts: bool(view.playlistCounts, d.view.playlistCounts),

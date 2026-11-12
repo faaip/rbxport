@@ -25,6 +25,7 @@ import {
 } from "@/lib/columns";
 import type { TreeNode } from "@/ipc/types";
 import type { ArtworkMode } from "@/lib/session";
+import { isItunesKind } from "@/lib/tree";
 
 /**
  * Which table a layout belongs to.
@@ -49,6 +50,9 @@ export type ColumnContext = "collection" | "playlist" | "history" | "subBrowser"
  * (#596), rather than the collection's.
  */
 export function columnContextFor(kind: TreeNode["kind"] | undefined): ColumnContext {
+  // A Music list holds loose files as the Explorer's folders do, so it
+  // shows the Explorer's columns.
+  if (kind && isItunesKind(kind)) return "folder";
   switch (kind) {
     case "playlist":
     case "smartPlaylist":

@@ -16,7 +16,7 @@ import { shiftByGridBeats } from "@/lib/player";
 
 import type {
   AppErrorDto, Backend, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
-  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, RelatedCriterion, RowDto, SortKey,
+  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, MusicLibrary, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
@@ -262,6 +262,28 @@ const EXPLORER_FILES: ReadonlyMap<string, readonly (number | string)[]> = new Ma
   ["/Users/mock/Music/Downloads", [0, 1, 2, 3, 4, 5, "Untitled Bounce 1.wav", "Untitled Bounce 2.wav", "demo_128.aiff", "live edit.mp3", "promo (radio).mp3", "voice memo.m4a"]],
   ["/Users/mock/Music/Sets", ["Set 2026-08-30.mp3", "Set 2026-09-04.mp3", "Warmup.flac"]],
   ["/Volumes/TEST/Music", ["loose.mp3"]],
+]);
+
+/**
+ * Music.app's library for the iTunes section: a folder of playlists, a smart
+ * playlist and one at the top level. Entries are collection rows by index
+ * or loose files by name, as the Explorer's are; one HOUSE entry has no
+ * file on this Mac and is counted, not listed.
+ */
+const MUSIC_LIBRARY: MusicLibrary = {
+  generation: 1,
+  nodes: [
+    { id: "music:0000000000000010", parentId: "", name: "DJ", kind: "folder", depth: 0, count: 0, notDownloaded: 0 },
+    { id: "music:0000000000000011", parentId: "music:0000000000000010", name: "HOUSE", kind: "playlist", depth: 1, count: 3, notDownloaded: 1 },
+    { id: "music:0000000000000012", parentId: "music:0000000000000010", name: "Disco", kind: "smart", depth: 1, count: 2, notDownloaded: 0 },
+    { id: "music:0000000000000013", parentId: "", name: "Listening", kind: "playlist", depth: 0, count: 1, notDownloaded: 0 },
+  ],
+};
+const MUSIC_FOLDER = "/Users/me/Music/iTunes/iTunes Media/Music";
+const MUSIC_FILES: ReadonlyMap<string, readonly (number | string)[]> = new Map([
+  ["music:0000000000000011", [1, "Unanalysed Groove.mp3", 2]],
+  ["music:0000000000000012", [3, "Night Drive.m4a"]],
+  ["music:0000000000000013", ["Sunday Morning.mp3"]],
 ]);
 
 /** A row for a file the library does not hold: its name, and nothing else. */
@@ -2154,10 +2176,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         folderViews.set(viewId, rows);
         return wait<ViewHandle>({ viewId, len: rows.length, gen: 1 });
       }
-      if (spec.source.kind === "folder") {
-        const folder = spec.source.path;
+      if (spec.source.kind === "itunes" || spec.source.kind === "folder") {
+        let folder: string;
+        let entries: readonly (number | string)[];
+        if (spec.source.kind === "itunes") {
+          const playlist = spec.source.playlist;
+          const under = MUSIC_LIBRARY.nodes.filter((n) => n.parentId === playlist).map((n) => n.id);
+          folder = MUSIC_FOLDER;
+          entries = [...(MUSIC_FILES.get(playlist) ?? []), ...under.flatMap((id) => MUSIC_FILES.get(id) ?? [])];
+        } else {
+          folder = spec.source.path;
+          entries = EXPLORER_FILES.get(folder) ?? [];
+        }
         const q = fold(spec.query.trim());
-        const rows = (EXPLORER_FILES.get(folder) ?? [])
+        const rows = entries
           .map((entry, at) =>
             typeof entry === "number"
               ? { ...(all[entry] ?? looseRow(folder, "", at + 1)), trackNo: at + 1 }
@@ -3732,6 +3764,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       ...EXPLORER_ROOTS.map((root) => ({ ...root })),
       ...(readFlagFromUrl("usbOnlyFixture") ? [{ name: "TEST USB", path: "/Volumes/TEST" }] : []),
     ]),
+    itunesLibrary: () => wait({ ...MUSIC_LIBRARY, nodes: MUSIC_LIBRARY.nodes.map((node) => ({ ...node })) }),
+    itunesWatch: () => wait(true),
+    onItunesChanged: () => () => undefined,
     explorerChildren: (path) => {
       const names = [...(EXPLORER_CHILDREN.get(path) ?? [])];
       // The stick's PIONEER folder stands in for one the cap cut: the real

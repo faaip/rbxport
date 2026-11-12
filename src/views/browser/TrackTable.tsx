@@ -28,7 +28,7 @@ import { ContextMenu } from "@/components/ContextMenu";
 import {
   deleteKeyAction, deviceTrackMenu, MISSING_TRACK_MENU, MISSING_TRACK_TITLE, trackMenuFor, type MenuTarget,
 } from "@/lib/contextMenus";
-import { hasLooseId } from "@/lib/explorer";
+import { hasLooseId, holdsLooseFiles } from "@/lib/explorer";
 import { previewFromClick, WaveformPreview } from "./WaveformPreview";
 import styles from "./TrackTable.module.css";
 import { ArtworkAllIcon, ArtworkPartIcon, FilterIcon, SortDownIcon, SortUpIcon } from "@/components/icons";
@@ -2508,7 +2508,7 @@ export const TrackTable = memo(function TrackTable({
           y={trackMenu.y}
           rows={trackMenu.row.missing === true ? MISSING_TRACK_MENU : trackMenuFor(players, playlists, devices, {
             tagList: spec.source.kind === "tagList",
-            explorer: spec.source.kind === "folder",
+            explorer: holdsLooseFiles(spec.source.kind),
           })}
           title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
           label="Track"

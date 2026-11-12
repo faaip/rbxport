@@ -33,6 +33,7 @@ mod file_journal;
 mod new_library;
 mod diagnostics;
 mod explorer;
+mod itunes_link;
 mod device_library;
 mod link;
 mod rx3_link;
@@ -724,6 +725,8 @@ pub fn run() {
             device_settings::ensure_device_library,
             explorer::explorer_roots,
             explorer::explorer_children,
+            itunes_link::itunes_library,
+            itunes_link::itunes_watch,
             device_library::device_libraries,
             device_library::device_playlist_edit,
             device_library::device_playlist_add_files,

@@ -1,0 +1,431 @@
+# Music.app live link (the iTunes source)
+
+Status: **draft for review**, 2026-11-11. The requirements come from an
+interview with the user. The technical findings come from read-only research:
+Music 1.5.6's scripting dictionary on macOS 15, the iTunesLibrary SDK headers,
+static string inspection of AMPLibraryAgent and rekordbox 6.8.5, and web
+sources. Nothing has been run against a real Music library yet. Each claim is
+marked as either **[verified]** or **[unverified → spike]**.
+
+**The overriding constraint.** The user's Music library and rbxport library
+represent years of curation. Losing music, losing playlists or corrupting
+either library is unacceptable. Every design choice below bends toward that.
+When safety and a requirement conflict, safety wins, and the conflict is
+listed in §8.
+
+---
+
+## 1. Requirements (agreed with the user)
+
+| ID | Requirement |
+|---|---|
+| R1 | A separate **iTunes** source on the source rail, beside Collection and Devices, named "iTunes" as elsewhere in rbxport and rekordbox. |
+| R2 | Only **ticked** Music playlists and folders appear. Ticking happens in a *Choose playlists…* control inside the iTunes section. Ticking a folder covers its current **and future** children. The Sync Manager stays as it is. |
+| R3 | Playlist edits made in rbxport go to Music: add and remove tracks; create, rename and delete playlists; create folders; move playlists between folders. **Dropped tracks go at the end. Reordering tracks has been dropped** (see §4.3). |
+| R4 | **Live in both directions.** An rbxport edit appears in Music within seconds. A change made in Music or on the phone appears in rbxport as soon as it reaches this Mac. |
+| R5 | Music is the **only source of truth** for iTunes playlists. rbxport shows an edit immediately, writes it through to Music, and checks the result (§3). |
+| R6 | If Music is closed, rbxport launches it **hidden**. |
+| R7 | Tracks without a local file (Apple Music catalog, or not downloaded) **never appear** in rbxport. Edits keep their positions in Music unchanged. |
+| R8 | Smart playlists and Apple-made playlists can be ticked but are **read-only**. |
+| R9 | Every track in a ticked playlist is **auto-added to the Collection and analysed**. If the user does Remove from Collection on such a track, it comes back while it is still in a ticked playlist. |
+| R10 | rbxport **never copies, moves or deletes audio**. The Collection points at the files where Music has them. If Music copies a file when rbxport adds it, rbxport repoints to Music's copy and leaves the original alone. If Music moves a file because *Keep Music Media folder organized* is on, rbxport follows it. |
+| R11 | Collection tracks can be dragged into iTunes playlists. If Music lacks the file, rbxport adds it to Music first. **FLAC and OGG are refused with a note.** |
+| R12 | A ticked playlist can be **exported straight to USB** from the iTunes section. |
+| R13 | **Track details sync both ways** for tracks in ticked playlists, including edits made in the Collection: title, artist, album, genre, year, rating and comment. **The newest change wins.** BPM goes **one way**, from rbxport's analysis into Music's BPM field. |
+| R14 | **First link:** before anything is written, rbxport shows a diff of the details that already differ. The user chooses Music or rbxport per field (in bulk) or per track. |
+| R15 | ⌘Z undo for iTunes edits. Deletes are confirmed. A **snapshot** of the affected playlists is taken before every write. If a ticked playlist suddenly shrinks a lot, rbxport shows an **alert only**. |
+| R16 | **Backups:** the rbxport library ZIP (the existing feature), a copy of the Music library bundle, and a playlist export (Music XML plus m3u8, with paths and persistent IDs). They are taken **before the first write of each session and at least daily**. |
+| R17 | Each guard protects only the library it is about. Library Protection and a running rekordbox block **master.db** writes: auto-add, analysis and inbound details. Those wait quietly and catch up later. **Music playlist edits stay live** under both guards. The full design, delegated to a UX evaluation by the user, is in §4.8. |
+| R18 | Where the feature lives (upstream, a fork, or split). **Undecided** (§7). |
+| R19 | **Unchanged for people who don't use it.** The link is off by default. While it is off, rbxport looks and behaves exactly as today: no rail button, no permission prompts, no helper process, no framework loaded, no files created, no CPU or memory cost, and the existing iTunes import and Sync Manager column are untouched (§4.11). |
+
+### Non-goals
+
+- rbxport's own playlists are not mirrored into Music. The only path into an iTunes playlist is a drag.
+- Smart playlist rules are never edited.
+- Tracks are never deleted from Music's *library*, only taken off a playlist. Audio files are never deleted.
+- Playlists inside a Music folder cannot be ordered by hand, because Music sorts them by name **[unverified → spike]**.
+- Large drops are never restored automatically.
+- macOS only. Linux already hides iTunes. Windows Music has no scripting.
+- No need for `Library.xml`. The existing XML import stays as it is.
+
+---
+
+## 2. Model: Music is the truth, with verified write-through
+
+rbxport keeps **no editable copy** of the iTunes playlists. What it holds:
+
+1. **Read cache.** The last state read from Music. It is only replaced by a new read, never edited locally.
+2. **Pending overlay.** In memory only. Edits the UI shows before Music confirms them. It is discarded on restart.
+3. **Link store.** A sidecar SQLite file in the app-support folder, **not** in master.db, so rekordbox's schema is never extended. It holds:
+   - the ticked set, as Music persistent IDs;
+   - the mapping from Music track persistent ID to rbxport content ID;
+   - per-field baselines for the detail sync;
+   - the snapshot journal (append-only);
+   - the queue of operations.
+
+**Why not a synced copy?** A second sync engine on top of iCloud's can push a
+stale copy back over phone edits. It can also take in a transient partial
+iCloud state and later replay it as real deletions. iCloud is what cost the
+user HOUSE and Disco in September 2026, so the design must never amplify an
+iCloud glitch.
+
+---
+
+## 3. Safety contract
+
+These are code-level invariants. Each has a test, and any change to one needs a
+deliberate review.
+
+| # | Invariant |
+|---|---|
+| S1 | **Typed write layer.** The Music writer accepts only typed operations: `AppendTracks`, `RemoveEntries`, `CreatePlaylist`, `CreateFolder`, `Rename`, `MovePlaylist`, `DeletePlaylist`, `DeleteFolder`, `AddFileToLibrary`, `SetTrackFields`. None of them can express *delete from library playlist or source*, which would remove a track from the whole library, from every device and from iCloud. A test fails if such an Apple Event can be built. |
+| S2 | **Checked targets.** A write target must be a ticked `user playlist` or `folder playlist` with `smart = false`, `genius = false`, `special kind = none`, and not a subscription playlist. This is checked against Music just before every write. |
+| S3 | **No file operations.** rbxport makes no file-system writes to audio files (R10). |
+| S4 | **No master.db writes while rekordbox runs.** Every master.db write goes through the existing writer, edit gate and history. |
+| S5 | **Precondition and read-back.** Before each Music write, rbxport reads the target's live ordered persistent IDs and compares them with what the UI showed. A mismatch is a refusal with a conflict. After the write, rbxport reads back and checks the result. There are no blind retries: a retry always re-reads Music first. |
+| S6 | **Snapshot before write.** The affected playlists (ordered persistent IDs, paths, names, parent) are journalled before every write. |
+| S7 | **Backups first.** The backups in R16 must have succeeded before the first write of a session. If a backup fails, the link stays **read-only** and says why. |
+| S8 | **Circuit breakers (proposed, needs the user's OK).** A single operation or sync pass is **held for confirmation** in any of these cases: it would remove more than max(20, 10 %) of a playlist's entries; it would delete a playlist of more than 50 tracks or a non-empty folder; or it would change one detail field on more than 25 tracks. This applies **in both directions**. If iCloud wipes ratings in Music, that must not flow silently into the Collection. Playlist shrinkage that starts in Music only alerts (R15), because it changes nothing in rbxport. |
+| S9 | **Never empty a field automatically (proposed).** An inbound change from a non-empty value to an empty one, for example a rating going to 0 or a comment to blank, is never applied automatically. It joins the held changes. |
+| S10 | **Kill switch and dry run.** *Pause iTunes link* stops all writes immediately. A dry-run mode logs the planned Apple Events without sending them. |
+| S11 | **One write at a time.** A single serial worker sends Music writes, with at most one in flight. |
+| S12 | **Guards checked when the write happens.** The backend needs a mirror of Library Protection. Today only the AppleScript bridge has one (`refuse_if_protected`), and it treats "not reported yet" as protected. The link's background writer checks that mirror, and checks for rekordbox, at the moment it writes, not when the work is queued. |
+| S14 | **No playlist reference before iCloud knows the file.** iCloud has been reported to silently truncate a playlist that references a local file it hasn't registered yet: 15 entries became 3 after about 15 s (developer.apple.com/forums/thread/844902). After `add` (R11), the new track goes into the user playlist only once its `cloud status` is no longer `unknown`. Until then the drop shows *Waiting for iCloud…*. |
+| S13 | **Music edits are never queued.** A Music edit happens now or fails visibly. If Music is busy, the optimistic change is undone with *Try Again*. Replaying stale intentions later is forbidden, for example deleting a playlist that has since been refilled on the iPhone. |
+
+---
+
+## 4. Architecture
+
+### 4.1 Reading Music live
+
+- **iTunesLibrary.framework (`ITLibrary`)**, the same way rekordbox 6.8.5 reads it [verified: rekordbox imports `ITLibrary`].
+  - It gives the playlist tree (`persistentID`, `parentID`, `kind`, `distinguishedKind`, ordered `items`). For tracks it gives `location` (nil when cloud-only), `cloud`, `drmProtected` and the track details [verified: headers].
+- **Run it in a short-lived helper binary inside the app bundle.** ITLibrary keeps the whole library in memory, and rbxport's idle budget is 120 MB. The helper writes a compact snapshot and exits.
+- **Change detection on macOS 13 and later.** Listen for `ITLibraryDidChangeNotification` [verified: header]. Debounce it (500 ms after the last notification, at most 5 s), reload, then diff the ticked playlists only.
+  - rbxport's own writes come back as diffs with nothing in them.
+  - Phone edits arrive through AMPLibraryAgent's iCloud push and should fire the same notification [unverified → spike].
+- **macOS 11 and 12 fallback** (rbxport's minimum is 11.0): reload when the app comes to the front, every 60 s while the iTunes source is visible, and from a manual *Reload iTunes library*, which rekordbox has too.
+- **Permissions and signing:**
+  - `NSAppleMusicUsageDescription` and the Media & Apple Music prompt.
+  - A code-signed build. Neither is in `src-tauri/Info.plist` today.
+
+### 4.2 Writing to Music
+
+- **How.** Raw Apple Events from Rust (`NSAppleEventDescriptor`, objc2 is already a dependency) on one serial worker thread.
+  - This gives exact error codes (-1743, -600, -1712, -1728), avoids script injection, and works off the main thread.
+  - It needs the `com.apple.security.automation.apple-events` entitlement and `NSAppleEventsUsageDescription`.
+  - `AEDeterminePermissionToAutomateTarget` shows the permission state without prompting.
+- **Addressing.** Playlists by persistent ID. Tracks through a cached map from persistent ID to `id`, built from one bulk read. Commands send *lists* of references in one event.
+- **Music closed.** Launch it with `NSWorkspace` (`activates = NO`), then wait until a `version` event answers.
+
+| Operation | Music scripting | Notes |
+|---|---|---|
+| Add tracks | `duplicate {refs} to P` [verified: sdef] | **Always appends** [unverified → spike]. One event per batch. |
+| Remove tracks | `delete` the specific entries of P | Delete one entry by its per-entry `id` when a track appears twice [unverified → spike]. |
+| Create playlist or folder | `make new user playlist` / `make new folder playlist` [verified: sdef] | `at folder` is not verified. The fallback is to make it, then `move`. |
+| Move into a folder | `move P to F` [verified: sdef]; `parent` is read-only | The specifier for moving to the top level is unknown → spike. |
+| Rename | `set name` [verified: sdef] | Names are not unique, so always key by persistent ID. |
+| Delete playlist or folder | `delete P` | Deleting a folder probably deletes its children [unverified]. A non-empty folder needs a confirmation that lists them. |
+| Add a file to Music | `add POSIX file … to P` returns the new track [verified: sdef] | Music may copy the file (R10: repoint to the copy). FLAC and OGG are refused before sending. |
+| Track details | `set` name, artist, album, genre, year, rating, comment, bpm | Ratings are 0–100 in Music and 0–5 stars in rbxport. Compare in **stars**, so a half-star value in Music doesn't bounce back and forth. |
+| Reorder or insert at a position | **Not supported** (`index` is read-only, `move` takes playlists only) [verified: sdef] | Dropped by the user. **PENDING:** a second independent check is running (§4.3). |
+
+### 4.3 Reordering (dropped)
+
+The only route found is a rewrite: remove every entry from the first changed
+position onward and re-add them in the new order. Moving one track to the top
+of HOUSE rewrites about 900 entries. Each one gets a new "date added to
+playlist", and iCloud syncs it as one large edit. If that edit fails halfway,
+the playlist is left truncated. The user dropped reordering on that basis,
+subject to confirmation.
+
+**Verified independently: no supported route exists.**
+- **Music's scripting dictionary:** `index` and `date added` are read-only, and `move` takes playlists only.
+- **MusicKit:** every `MusicLibrary` write is `@available(macOS, unavailable)` in the 14.5 and 15.5 SDKs.
+- **The Apple Music web API:** its only write appends.
+- **Other apps:** Lexicon, FreeYourMusic and Music Assistant all document that they cannot reorder.
+
+**Unsupported routes, kept only as a future spike:**
+- An undocumented AppleScript `move <track of P> to end of P`. It worked on Catalina-era Music and is unverified on 1.5.x.
+- Music's own *Copy to Play Order*, which works only through UI scripting and only for a single-column sort.
+
+**If reordering ever returns,** it uses the minimal diff: keep the longest in-order run of entries and re-add only the rest. That means re-adding only what is out of order, not the whole tail after the first change.
+
+**What follows from dropping it:**
+- Dropped tracks always go at the end.
+- Dragging rows to reorder is turned off inside iTunes playlists.
+- *Undo of a remove* re-adds the track **at the end**, not in its old position (§8, Q2).
+
+### 4.4 Identity and files
+
+- **Keys.** Music persistent ID (64-bit, hex `{:016X}` over Apple Events) mapped to an rbxport content ID in the link store.
+- **Matching an existing Collection track**, in order:
+  1. the exact `FolderPath` (master.db matches on exact `FolderPath =` today [verified: `rbl-db/src/write.rs`]);
+  2. an **NFC-normalised** path, because macOS file names are often NFD (#458 already hit this);
+  3. the file's inode (`rb_file_id`, `file_id.rs`).
+  
+  If none of these match, rbxport creates a new Collection track.
+- **When Music's `location` changes** for a persistent ID (*Keep organized*, or a copy on add), rbxport moves the content row with the existing `relocate` [verified: `write.rs`]. Cues and analysis are kept.
+- **Hidden tracks.** Cloud-only and DRM tracks are filtered from the view (R7) but stay in the snapshot. Writes address entries by ID, so their positions in Music are untouched.
+
+### 4.5 Auto-add and analysis (R9)
+
+- Tracks in ticked playlists are added through the existing import path, in batches, under the edit gate. They are then queued for background analysis.
+- **Initial details come from Music**, not from the file's tags. Music is where the user curates.
+- A track removed from the Collection is re-added on the next pass while it is still ticked. Tracks are **never** removed from the Collection automatically. Unticking, or a track leaving a playlist in Music, leaves the Collection alone.
+
+### 4.6 Detail sync (R13, R14)
+
+- **A three-way merge per field**, against the baseline in the link store:
+  - If only one side changed since the baseline, take that side.
+  - If both sides changed, the newer one wins. Music's side is its track `modification date`, or rbxport's time of observing the change. rbxport's side is `djmdContent.updated_at`.
+  - Whether Music's date moves on metadata edits, and not only on file changes, is **[unverified → spike]**. If it doesn't, rbxport uses the time it observed the change.
+- **BPM** is written one way, from rbxport to Music, after analysis.
+- **The first link** runs the diff in R14 and writes nothing until the user decides.
+- **S8 and S9 apply** to every pass.
+
+### 4.7 Undo (R15)
+
+- iTunes edits are recorded as **reversible inverse operations**. They go through the same precondition check, so an undo is refused if the playlist has changed since, for example from the phone.
+- **Undoing a delete** recreates the playlist from the snapshot as a **new** playlist with a new persistent ID, and the ticked set is updated.
+- This extends rbxport's history, which currently treats external targets such as USB sticks as *External* with no undo [verified: `docs/reference/library-undo.md`].
+
+### 4.8 Library Protection and rekordbox (R17)
+
+**Rule: each guard protects only the library it is about.** The precedent is
+in the code. `device_library::edit_refusal` lets a USB stick be edited with
+Library Protection on, and refuses only while rekordbox is running. USB export
+and SYNC also run under protection. rekordbox never writes Music, and
+rbxport's backups don't cover Music, so neither guard could keep its promise
+there.
+
+| State | Music playlist edits | Auto-add, analysis, inbound details (master.db) | Details sent to Music | What the user sees |
+|---|---|---|---|---|
+| Neither guard on | Live | Live | Live | Progress only: "Adding 12 tracks from Music", "Analyzing…" |
+| Library Protection on | Live | **Wait** | New Collection edits are refused, as today. Earlier ones still go out, because sending only *reads* master.db. | A banner in the iTunes section with a count and *Turn Off Library Protection…*. The existing read-only chip. Rows not yet in the Collection are marked. |
+| rekordbox or rekordboxAgent running | Live | **Wait** | Same as above | Banner: "12 tracks will join your Collection when rekordbox quits" (it names the agent if only the agent is running) |
+| Automation permission declined | Greyed out | As the guards allow | Wait | Banner with *Open System Settings*, and a dot on the rail |
+| Media & Apple Music declined | Nothing readable | — | — | An empty section with *Open System Settings* |
+| Music closed | Music launches hidden, with "Opening Music…" | Not affected | Music launches hidden if something is waiting to go | — |
+| Music busy or not answering | Shown at once. "Waiting for Music…" after ~5 s. Undone with *Try Again* after ~30 s (S13). | Not affected | Retried quietly | Red only for the failed edit |
+
+- **Linking is not a silent exception to Library Protection.** If protection is on, the *Choose playlists…* sheet offers to turn it off, through the existing unlock flow with its backup check. *Not Now* still leaves the Music side live.
+- **Library Protection is not widened to cover Music.** The copy under the toggle reads: "Protects your rekordbox library. Music playlists and USB sticks are edited where they live."
+- **Catch-up works from current state, not by replaying a queue.** It runs when protection is turned off, when rekordbox quits (the existing 2 s `librarySummary` check), or at launch. It re-reads the ticked playlists, adds what is missing and merges details against the baselines.
+  - Baselines move **only when a change actually lands**.
+  - A field with an inbound change still waiting is **never pushed out** to Music.
+  - Large catch-ups ask once before running: more than 100 adds, or more than 25 detail changes. This works together with S8.
+- **Catch-up has no undo**, like imports and analysis today.
+- **The rail dot appears only when the user must act**: a permission is off, a Music edit failed, or a shrink alert fired. It never appears just for "waiting", or protection users would see it forever.
+- **Waiting work never shows as red.** It never goes through `refuse()`.
+
+### 4.9 Backups and restore (R16)
+
+- **rbxport library.** The existing ZIP backup (`backups::create`). It needs rekordbox closed.
+- **Music library bundle.** A copy of `~/Music/Music/Music Library (original).musiclibrary`. The copy must be **consistent**: Music may be writing `Library.musicdb` while it is taken. Use an APFS clone while Music is idle, or quit and relaunch Music hidden **[unverified → spike]**.
+  - A local restore is only valid with *Sync Library* turned off first. Otherwise iCloud may overwrite it. This is documented in the restore flow.
+- **Playlist export.** For every ticked playlist, or all playlists: Music XML (the `export` command in the sdef [unverified → spike]) **and** rbxport's own m3u8 plus JSON (persistent IDs, paths, order). This is the cloud-independent way back.
+  - A restore rebuilds the playlist as a **new** playlist. It never writes into the damaged one.
+- **When.** Before the first write of each session, and at least daily. Retention: keep at least 14 sets, never delete the oldest set automatically, and warn when disk space runs low.
+
+### 4.10 UI
+
+- **iTunes source on the rail.**
+  - A tree of the ticked folders and playlists, plus a *Choose playlists…* button.
+  - Status in the section header: *Live* / *Paused* / *Read-only: reason* / *Waiting for Music*.
+  - A badge on the rail icon when not *Live*.
+- **Context menu:** New playlist, New folder, Rename, Delete…, Export to device, Untick.
+- **Drops:** append. A refused drop explains why (FLAC, a read-only playlist, a held write).
+- **Conflict or refusal toast:** "HOUSE changed in Music since you started. Your edit wasn't applied. Showing Music's version."
+- **Big-drop alert:** "HOUSE lost 870 tracks in Music. A snapshot from 14:02 is available." with *Open snapshots* and *Dismiss*.
+- **First-link diff sheet:** grouped by field. Per field, choose *Use rbxport* or *Use Music*, with per-track overrides.
+- **Permissions are asked during setup** (*Choose playlists…*), never at the first drag:
+  1. a short explanation;
+  2. the Media & Apple Music prompt, for reading;
+  3. the Automation prompt, for editing, with Music opened hidden so macOS can ask.
+  
+  If Automation is declined, the link is read-only but still live.
+- **Export check:** "8 of 64 tracks in Friday aren't in your Collection yet, so they won't be exported." Buttons: *Export 56 Tracks* / *Cancel*.
+- **Delete confirmations** say the playlist is also removed from the user's iPhone and other devices.
+
+### 4.11 Off by default, no footprint (R19)
+
+- **The toggle.** The link is turned on under **View › Layout › Media Browser › iTunes**. rekordbox has an iTunes source checkbox in that same place, and `ViewPane.tsx` notes that rbxport currently shows only Explorer.
+- **While it is off:**
+  - no rail button;
+  - no helper process;
+  - iTunesLibrary is **not loaded** (it is `dlopen`ed only when the link is on, so the binary doesn't link it);
+  - no notification observers and no Apple Events, so **no permission prompts**;
+  - no link store and no Music backups;
+  - no changes to undo history, menus, context menus or the Sync Manager;
+  - File › Import iTunes Library behaves as today.
+- **Bundle.** The iTunes UI is a lazily loaded chunk, so the initial bundle budget doesn't move.
+- **Info.plist usage strings** never prompt on their own. They only matter when the API is used. If the feature is split (§7), the Automation entitlement exists only in the fork.
+- **Turning it off** stops the helper and observers immediately. It keeps the Collection tracks that were auto-added and keeps the link store, so turning it back on resumes without a new first-link diff. *Forget iTunes link data* deletes the store.
+- **Tests:**
+  - With the link off, startup makes no ITLibrary or Apple Event call; a spy fails the test if one is made.
+  - The rail, menus and Preferences render identically to today, as a snapshot test.
+  - The perf budgets are unchanged.
+
+---
+
+## 5. Phasing
+
+Each phase starts only after its spike passes in a **separate macOS user
+account signed in to a test Apple ID with Sync Library on**, never on the real
+library first. Each phase then gets a dogfood period on the real library with
+backups (R16) and dry-run checks. Phases 1 and 2 add value even if write-back
+never ships.
+
+| Phase | Content | Writes to |
+|---|---|---|
+| P0 | Spikes (§6) | test account only |
+| P1 | Live read-only iTunes source, picker, export straight to USB | — (USB only) |
+| P2 | Backups, snapshot journal, restore-as-new-playlist | backup folder |
+| P3 | Collection auto-add, relink on file moves | master.db |
+| P4 | Playlist writes and undo | Music |
+| P5 | Drag into iTunes, add file to Music | Music |
+| P6 | Detail sync, first-link diff, BPM | Music + master.db |
+
+## 6. Spikes (test account; `log stream --predicate 'process == "AMPLibraryAgent"'` running)
+
+1. **ITLibrary freshness.** Which notification fires, and how quickly after an edit made in the UI, by script, and on the phone? Does it work with Music closed? How long does a reload take, and what is its RSS on a library of the real size?
+2. **Every operation in §4.2.** Measure latency and persistent IDs before and after. Check that the cloud-edit types logged never include a library-wide track delete.
+3. **Duplicate entries.** Look at `id`, `database ID` and `persistent ID`, then delete exactly one entry.
+4. **`add`.** Try it with copying on and off, with a file Music already has, and with WAV, AIFF and FLAC.
+5. **Folders.** Delete a folder that has children. Move a playlist to the top level. Try `make … at folder`.
+6. **Offline conflict.** Take the Mac offline, edit on the phone, make a different scripted edit on the Mac, then reconnect.
+7. **Track `modification date`.** Does it move on a rating or comment edit?
+8. **A consistent Music bundle copy.** Is a clone made while Music is running internally consistent?
+9. **Permissions** in a signed build. Which process gets the credit?
+10. **Paths.** Compare ITLibrary locations with master.db `FolderPath`: count exact matches, NFC matches and misses, read-only on the real library.
+
+## 7. Where it lives (undecided)
+
+- **Upstream (chrisle/rbxport)** requires a rekordbox counterpart.
+  - **P1** has one: rekordbox reads iTunes through ITLibrary and has a linked one-way *Synchronize iTunes playlists* [verified: rekordbox strings].
+  - **P2's** playlist export is close to that.
+  - **P3–P6 (write-back)** have no counterpart.
+- **Split.** Upstream gets P1 and P2, plus a capability seam: the iTunes source reports which edits it allows, and upstream allows none. A fork turns the edits on behind a `music-write` cargo feature. Only the fork's Info.plist carries the Automation entitlement.
+- **Fork only.** The whole plan, with the requirements above.
+
+## 8a. Revisions after review (they supersede the text above where they conflict)
+
+Four Opus reviews ran on 2026-11-11, covering data safety, technical
+feasibility, product consistency, and a review from a rekordbox and iTunes DJ's
+point of view. These fixes change none of the user's decisions:
+
+**Safety**
+
+1. **Detect a restore or a database swap.** The link store records master.db's identity (DBID) and a high-water mark (max `rb_local_usn`) after each pass. If, at start-up, the identity differs or the mark has gone *backwards*, rbxport has been restored from a ZIP or a rekordbox backup. The link then goes read-only and the R14 diff runs again with no defaults. The same applies to Music: the link store records the Music library's identity (the persistent ID of its library playlist). If that changes, because of an Option-launch, a restored bundle or an iCloud rebuild, the link pauses ("a different Music library is open"). It never reads missing IDs as deletions. *Test: restore an older fixture and assert that zero `SetTrackFields` writes happen.*
+2. **The R14 diff runs for every existing Collection track that enters scope**, not only at the first link: a new tick, a new child of a ticked folder, the link turned back on, a library restore. Music's details are used as-is only for rows the link itself has just created. For R11 drags, rbxport is the source of truth.
+3. **Relocate is guarded.**
+   - rbxport follows Music's `location` only when all of these hold: Music's location changed against the baseline; the old path is gone; the new path exists; no other live row holds it; and size and duration match.
+   - Otherwise it records a conflict.
+   - It never relocates when the location becomes nil (Remove Download).
+   - When the user relocates a track in rbxport, that mapping is marked *diverged* and is no longer followed.
+   - rbl-db `relocate` gets a new refusal: "another live row holds this path".
+4. **NFC matching moves into the writer's duplicate check**, so every import path shares it. An inode match also requires the same device and the same size.
+5. **Indeterminate writes.** A timeout (-1712/-609), a crash or sleep between write and read-back makes the outcome *indeterminate*. That playlist is locked until a fresh read settles what happened. A retry is always recomputed from that fresh read, so a second append never doubles the entries. The snapshot journal is written with `synchronous=FULL` and fsynced *before* the Apple Event is sent. The persisted "queue of operations" in §2 is **removed**.
+6. **No unfollowable file moves (this replaces S3).** "rbxport makes no file writes itself, and never causes a Music-side file move it cannot follow at once."
+   - While master.db is guarded, outbound title, artist, album, album artist, disc and track pushes are held for files inside Music's media folder.
+   - Batches that would move files get their own confirmation, which counts the moves.
+7. **Merge clocks.** Row-level `updated_at` changes with analysis, relocate and play counts, and Music's `modification date` is a content date. Neither can decide "newest wins" per field. So:
+   - The link store keeps **per-field observation times**, using ITLibrary's `modifiedDate` (an absolute NSDate), not the Apple Event's local-time date.
+   - If only one side changed, that side is taken.
+   - If **both** sides changed, the change is **held for the user** (see §8, Q8).
+8. **S8 counts over a rolling 24 h window**, per field and per playlist, so a glitch spread over many passes still trips it. `SetTrackFields` gets a compare-and-set: it writes only if Music's field still equals the baseline. BPM is written only when Music's BPM is empty or equals what this Mac last wrote, rounded (master.db stores BPM ×100).
+9. **Computed ratings** (`rating kind = computed`, inherited from an album rating) count as unset, in both directions.
+10. **S14 widened.**
+    - `add` goes to the library only, *without* `to P`; a separate `duplicate` follows once `cloud status` has settled.
+    - It applies to every `AppendTracks` whose tracks are unsettled, and only while Sync Library is on.
+    - There is a timeout, and a defined set of final states.
+    - Delayed re-reads at about 30 s and 2 min alert, with the snapshot, on any mismatch.
+11. **Folder delete** is allowed only on an **empty** folder; children are deleted first, each confirmed. Undoing a delete restores the playlist as "HOUSE (restored 14:02)", never deletes anything automatically, and reports any entries it could not re-add.
+12. **Shrink and vanish alerts.**
+    - They also fire when a ticked playlist or folder **disappears**, which is what happened in September.
+    - While a playlist's alert is open, that playlist is **read-only** in rbxport, so the next edit isn't built on a truncated state.
+    - The alert clears itself if the count recovers.
+    - Smart and Apple playlists are left out.
+    - The alert offers *Restore as new playlist*.
+    - Exporting to USB a playlist that shrank recently warns first.
+13. **Counts include hidden entries.**
+    - Headers show Music's real count: "64 tracks · 12 not downloaded".
+    - Delete confirmations, S8 and the alerts use the full count.
+    - "No local file" means `location == nil`. A file on an offline drive shows as *missing*, as in the Collection, and isn't hidden, so it doesn't trip the alerts.
+14. **rekordbox mid-write.** `is_rekordbox_running` is checked again before commit, with a rollback if it has appeared. Auto-add batches stay small. Catch-up waits a grace period after rekordbox quits.
+
+**Backups**
+
+15. **S7 is split per guard.** Music backups (bundle and playlist export) gate Music writes. The ZIP gates master.db writes. (The ZIP *does* run while rekordbox is open, per backups.md; §4.9 was wrong.)
+16. **The playlist export is the primary artefact.** It is checked against the live entry counts, and written from `export … as XML` *without* `to` by rbxport itself.
+    - The bundle is copied only when its mtimes are stable for N s before and after; otherwise it is skipped with a note.
+    - Music is **never** quit for a backup.
+    - The bundle's location is read from Music's preferences, not hard-coded.
+17. **Retention and disk space.**
+    - A new ZIP is skipped if the USN is unchanged.
+    - Retention is tiered, and the pre-first-link set is always pinned.
+    - The link goes read-only when free space drops below max(10 GB, 2× the size of a set), instead of filling the disk.
+
+**Technical**
+
+18. **Change detection lives in the long-running main process.**
+    - Observe `ITLibraryDidChangeNotification` with `NSNotificationSuspensionBehaviorDeliverImmediately`, because rbxport is in the background while the user edits in Music.
+    - Resolve the name through `dlsym`.
+    - Also trigger on `Library.musicdb` mtime and FSEvents, which is cheap and covers macOS 11–12; this replaces the 60 s full reload.
+    - The helper only produces snapshots. Whether a long-lived helper calling `reloadData` beats relaunching it is a spike.
+19. **The Music worker never takes `edit_gate`**, so a backup or analysis can't block a Music edit, and an Apple Event can't stall the app. master.db follow-ups (relocate, import) run as short gated sections that re-check state.
+20. **History entries are tagged with their target.** Music entries undo without opening the master.db writer, so undo works while rekordbox runs. Clearing history for master.db reasons does not drop Music entries. Auto-add records no history and does not end the user's Redo branch.
+21. **Entry addressing.** The precondition read fetches `{id, persistent ID} of every track of P`. Deletes target `track id N of user playlist id M`, with the container class-typed `cUsP`, so a stale id can never resolve to the library playlist. Persistent IDs are compared as `u64`, not as hex strings.
+22. **USB export identity.**
+    - Music playlists export under a synthetic **iTunes** folder on the stick, with their own identity namespace.
+    - So a Music "HOUSE" can never take over the stick's rekordbox "HOUSE", which `playlist_ids` would otherwise match by name.
+    - Sync Manager's SYNC keeps them (`keep_unlisted`).
+    - *Test: a rekordbox playlist and a Music playlist with the same name.*
+23. **Permissions and launch.**
+    - Use `NSWorkspaceOpenConfiguration.hides = YES`; `activates = NO` alone does not hide Music.
+    - `AEDeterminePermissionToAutomateTarget` needs Music running and must be called off the main thread.
+    - Add the Apple Events entitlement and the usage strings to the main bundle. These prompt nothing on their own, so R19 holds without a fork-only split.
+    - Dev builds: the permission goes to the terminal, and ad-hoc signing resets grants.
+24. **R19 precision.**
+    - The View › Layout checkbox only *shows* the section. Consent (and the permission prompts) happen in *Choose playlists…*.
+    - The Preferences snapshot test excludes that one new checkbox.
+    - iTunes playlists are **not** in AppleScript's `every playlist`, so existing scripts can never touch Music.
+    - Rail shortcuts to iTunes playlists hide while the link is off.
+    - Sync Manager's iTunes column shows a note pointing to the link.
+    - Idle RSS and CPU are manual targets, measured by hand and reported in the PR.
+25. **Phasing.**
+    - P2 (Music backups) moves to just before P4, since backups only matter once rbxport writes to Music.
+    - P1 is a candidate for upstream only through a `needs-product-decision` issue (CONTRIBUTING, parity rule 5), and only after confirming that rekordbox exports iTunes playlists to USB.
+
+## 8b. Decisions revised by the user after review (2026-11-11)
+
+- **R9 → import on use, as rekordbox does.** rekordbox adds an iTunes track to the Collection only when it is dragged into a playlist, loaded onto a deck or exported [recalled, not checked in rekordbox].
+  - Tracks in ticked playlists are **not** auto-added.
+  - They are imported, as one user-triggered write under the usual guards, when the user exports, drags, loads or analyses them.
+  - Remove from Collection works normally, with no re-adding.
+  - This drops the auto-add catch-up and its banners from §4.5 and §4.8. The R12 export check then offers *Add, analyse and export* when no guard is on.
+  - P3 shrinks to "import on use + relink"; P1 can export on its own.
+- **R13 → both ways, conflicts held.** All agreed fields still sync both ways. When both sides changed the same field since the baseline, rbxport holds the change and asks, instead of guessing which is newer (§8a, item 7). Detail sync now covers tracks that are in a ticked playlist **and** in the Collection.
+- **R6 confirmed:** rbxport always launches Music hidden when the link needs it.
+- **Q5, corrected 2026-11-12:** rekordboxAgent was not running when checked on 2026-11-11. On 2026-11-12, rekordbox 6 and rekordboxAgent were running, so the user does run them at times. The "waits while rekordbox runs" banner (§4.8) matters.
+- **Comments contain tool-written text** (Mixed In Key and My Tag). Comment is **off** in the sync by default, and the user can turn it on. If it is turned on, the My Tag block is stripped in both directions (this settles Q4).
+- **Recommended, still awaiting the user's OK:**
+  - **Q1:** keep S8 and S9, as tightened in §8a item 8.
+  - **Q2:** undoing a remove re-adds the track at the end. The DJ reviewer considers this acceptable for crates.
+
+## 8. Decided trade-offs and open questions
+
+- **Q1.** S8 and S9 (circuit breakers, never emptying a field automatically) are proposed additions to R15. They need the user's OK.
+- **Q2.** Undoing a remove re-adds the track at the end, because reordering is dropped. Is that acceptable, or should undo of a remove be refused when the track wasn't last?
+- **Q3.** Edits made in rekordbox itself while rbxport is closed:
+  - **Details.** They look newer through `updated_at`, so the merge pushes them to Music. That is probably the intent; confirm.
+  - **Removals.** A track removed from the Collection in rekordbox comes back at catch-up if it is still ticked (R9).
+- **Q4.** *Add My Tag to the Comments* rewrites Collection comments. With comment sync on, My Tag text would spread to Music and the iPhone. **Proposed:** strip the My Tag block from comments in both directions.
+- **Q5.** rekordboxAgent counts as "rekordbox running" (`is_rekordbox_running`). If it lingers after rekordbox quits, Collection work waits indefinitely. **Proposed:** the banner names the agent and explains how to quit it.
+- **Q6.** Do iPhone edits reach the Mac's library, and fire the change notification, while Music is **closed**? If not, "live" means keeping Music open hidden while the link is on. Spike 1 settles this before anyone promises live updates.
+- **Existing issues found along the way** (separate from this feature):
+  - The Sync Manager's iTunes import writes master.db with Library Protection on, because `canImportItunes` checks only for rekordbox.
+  - The Devices tree greys a stick's Create, Rename and Delete under protection, but not drops, and the backend ignores protection for sticks.

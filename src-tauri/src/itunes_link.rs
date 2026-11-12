@@ -1,0 +1,621 @@
+//! The iTunes section: Music.app's own playlists, read live, beside the
+//! Collection the way rekordbox shows its iTunes tree.
+//!
+//! Off unless View › Layout › Media Browser › iTunes is on. Until the window
+//! asks, nothing here loads iTunesLibrary.framework, observes a notification
+//! or causes a privacy prompt: the framework is `dlopen`ed on the first
+//! [`itunes_library`] call, so the binary does not even link it.
+//!
+//! Read-only. Nothing in this module writes to Music; a playlist opens as the
+//! Explorer opens a folder — its files matched against the Collection, the
+//! rest as loose `file:` rows — so a track joins the Collection only when it
+//! is used (dragged, loaded, exported), as rekordbox's iTunes node does.
+//! Entries with no local file (an Apple Music catalog song, or one not
+//! downloaded) are left out of the view and counted instead.
+//!
+//! Music is the only source of truth: the snapshot here is replaced whole by
+//! each read and never edited. A change in Music is heard through
+//! `ITLibraryDidChangeNotification` (macOS 13+), and the window also asks
+//! again when it comes to the front, which covers 11 and 12 without polling.
+//! See docs/plans/music-app-live-link.md.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::State;
+
+use crate::commands::blocking;
+use crate::dto::{ViewHandleDto, ViewSpecDto};
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::state::AppState;
+
+/// One Music playlist or folder, as read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicPlaylist {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub name: String,
+    pub kind: MusicPlaylistKind,
+    /// Entries in Music's play order, by track persistent ID. A folder's own
+    /// list is Music's union of its children and is not used.
+    pub items: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MusicPlaylistKind {
+    Folder,
+    Playlist,
+    /// A smart playlist: shown, never editable.
+    Smart,
+}
+
+/// Music's library at one moment. Replaced whole by every read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MusicSnapshot {
+    /// User playlists and folders in Music's own order. Built-in lists
+    /// (Music, Recently Added, Genius…) are left out, as rekordbox leaves them.
+    pub playlists: Vec<MusicPlaylist>,
+    /// Each track that appears in one of them, and its local file if it has
+    /// one. `None` is an entry with no file on this Mac.
+    pub files: HashMap<u64, Option<PathBuf>>,
+}
+
+/// The node id a Music playlist has in the tree and on the wire.
+#[must_use]
+pub fn node_id(persistent_id: u64) -> String {
+    format!("music:{persistent_id:016X}")
+}
+
+/// The persistent ID behind a node id, as a number: IDs are compared as
+/// `u64`, never as text, since padding and case are not Music's promise.
+#[must_use]
+pub fn parse_node_id(id: &str) -> Option<u64> {
+    u64::from_str_radix(id.strip_prefix("music:")?, 16).ok()
+}
+
+/// The newest read and its generation, which only a read that differs bumps.
+/// Cleared when the section is turned off, so its paths are not kept.
+static SNAPSHOT: Mutex<Option<(u64, Arc<MusicSnapshot>)>> = Mutex::new(None);
+/// Never reset, so turning the section off and on still reads as a change.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn current() -> Option<(u64, Arc<MusicSnapshot>)> {
+    SNAPSHOT.lock().ok().and_then(|held| held.clone())
+}
+
+/// Reads Music's library and keeps it. The new generation when it differs
+/// from the last read, which is what the window is told about.
+fn refresh() -> AppResult<Option<u64>> {
+    let fresh = native::read()?;
+    let mut held =
+        SNAPSHOT.lock().map_err(|_| AppError::new(ErrorKind::Internal, "The Music library state was poisoned."))?;
+    if held.as_ref().is_some_and(|(_, last)| **last == fresh) {
+        return Ok(None);
+    }
+    let generation = GENERATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+    *held = Some((generation, Arc::new(fresh)));
+    Ok(Some(generation))
+}
+
+fn forget() {
+    if let Ok(mut held) = SNAPSHOT.lock() {
+        *held = None;
+    }
+}
+
+/// A playlist or folder as the window draws it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicNodeDto {
+    pub id: String,
+    /// Empty for the top level.
+    pub parent_id: String,
+    pub name: String,
+    pub kind: MusicPlaylistKind,
+    /// 0 for the top level.
+    pub depth: u32,
+    /// Entries with a file on this Mac: what the view lists.
+    pub count: u32,
+    /// Entries without one, which the view leaves out; Choose Playlists says
+    /// how many.
+    pub not_downloaded: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicLibraryDto {
+    /// Bumped when what Music holds has changed since the last answer.
+    pub generation: u64,
+    /// Depth first, in Music's order.
+    pub nodes: Vec<MusicNodeDto>,
+}
+
+/// Each playlist's parent if it is a folder we hold, and the playlists under
+/// each parent in Music's order. A parent we do not hold (a built-in, or
+/// gone) puts the playlist at the top rather than nowhere.
+fn children_of(snapshot: &MusicSnapshot) -> HashMap<Option<u64>, Vec<&MusicPlaylist>> {
+    let known: HashSet<u64> = snapshot.playlists.iter().map(|p| p.id).collect();
+    let mut children: HashMap<Option<u64>, Vec<&MusicPlaylist>> = HashMap::new();
+    for playlist in &snapshot.playlists {
+        children.entry(playlist.parent.filter(|p| known.contains(p))).or_default().push(playlist);
+    }
+    children
+}
+
+fn library_dto(snapshot: &MusicSnapshot, generation: u64) -> MusicLibraryDto {
+    let children = children_of(snapshot);
+    let mut nodes = Vec::with_capacity(snapshot.playlists.len());
+    let mut stack: Vec<(&MusicPlaylist, Option<u64>, u32)> =
+        children.get(&None).map(|top| top.iter().rev().map(|p| (*p, None, 0)).collect()).unwrap_or_default();
+    // The parents are Music's data, not ours: a loop among them must not
+    // loop here.
+    let mut placed = HashSet::new();
+    while let Some((playlist, parent, depth)) = stack.pop() {
+        if !placed.insert(playlist.id) {
+            continue;
+        }
+        let local = playlist.items.iter().filter(|t| matches!(snapshot.files.get(t), Some(Some(_)))).count();
+        nodes.push(MusicNodeDto {
+            id: node_id(playlist.id),
+            parent_id: parent.map(node_id).unwrap_or_default(),
+            name: playlist.name.clone(),
+            kind: playlist.kind,
+            depth,
+            count: u32::try_from(local).unwrap_or(u32::MAX),
+            not_downloaded: u32::try_from(playlist.items.len() - local).unwrap_or(u32::MAX),
+        });
+        if let Some(below) = children.get(&Some(playlist.id)) {
+            stack.extend(below.iter().rev().map(|child| (*child, Some(playlist.id), depth + 1)));
+        }
+    }
+    MusicLibraryDto { generation, nodes }
+}
+
+/// The local files of a playlist, in Music's order; of a folder, every
+/// playlist under it in tree order, each file once. Entries with no file are
+/// left out.
+fn files_of(snapshot: &MusicSnapshot, id: u64) -> Vec<(String, PathBuf)> {
+    let Some(root) = snapshot.playlists.iter().find(|p| p.id == id) else { return Vec::new() };
+    let children = children_of(snapshot);
+    let mut lists = Vec::new();
+    let mut stack = vec![root];
+    let mut visited = HashSet::new();
+    while let Some(at) = stack.pop() {
+        if !visited.insert(at.id) {
+            continue;
+        }
+        if at.kind == MusicPlaylistKind::Folder {
+            stack.extend(children.get(&Some(at.id)).into_iter().flatten().rev().copied());
+        } else {
+            lists.push(at);
+        }
+    }
+    // A playlist can hold one track twice; only a folder's union drops the
+    // repeat, as Music's own folder view does.
+    let folder = root.kind == MusicPlaylistKind::Folder;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for track in lists.into_iter().flat_map(|p| &p.items) {
+        if folder && !seen.insert(*track) {
+            continue;
+        }
+        if let Some(Some(path)) = snapshot.files.get(track) {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push((name, path.clone()));
+        }
+    }
+    out
+}
+
+/// Music's playlists and folders. Reads the library the first time, or again
+/// when `reload` is set (Reload was chosen, or the window came to the front
+/// where no change notification exists).
+///
+/// The first read is what asks for Media & Apple Music access, so it is only
+/// ever made because someone turned the iTunes section on.
+#[tauri::command]
+pub async fn itunes_library(reload: bool) -> AppResult<MusicLibraryDto> {
+    blocking("itunes_library", move || {
+        if reload || current().is_none() {
+            refresh()?;
+        }
+        Ok(current().map_or_else(
+            || MusicLibraryDto { generation: 0, nodes: Vec::new() },
+            |(generation, snapshot)| library_dto(&snapshot, generation),
+        ))
+    })
+    .await
+}
+
+/// Changes heard, whether a read is already waiting for them to settle, and
+/// whether the section is on at all — a change heard just before it was
+/// turned off must not read Music after.
+static HEARD: AtomicU64 = AtomicU64::new(0);
+static SETTLING: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// How long a burst may keep the read waiting: a steady stream of changes
+/// (an iCloud sync, say) still shows within this.
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(700);
+const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A change heard from Music. Music posts several for one edit, so one
+/// thread waits until they stop for 700 ms (5 s at most), then reads once;
+/// only a read that differs is sent on, as `itunes:changed` with the new
+/// generation.
+fn heard<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    HEARD.fetch_add(1, Ordering::SeqCst);
+    if SETTLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        loop {
+            let seen = HEARD.load(Ordering::SeqCst);
+            std::thread::sleep(SETTLE);
+            if HEARD.load(Ordering::SeqCst) == seen || started.elapsed() >= SETTLE_AT_MOST {
+                break;
+            }
+        }
+        // Cleared before the read, so a change made during it starts another.
+        SETTLING.store(false, Ordering::SeqCst);
+        if !ACTIVE.load(Ordering::SeqCst) {
+            return;
+        }
+        match refresh() {
+            Ok(Some(generation)) => {
+                let _ = tauri::Emitter::emit(&app, "itunes:changed", generation);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("The Music library could not be read after a change: {}", e.message),
+        }
+    });
+}
+
+/// Starts or stops listening for changes in Music. Resolves to whether
+/// Music's change notification is being heard: `false` on macOS 11 and 12,
+/// where the window reads again when it comes to the front instead.
+/// Stopping also lets go of the last read.
+#[tauri::command]
+pub async fn itunes_watch<R: tauri::Runtime>(app: tauri::AppHandle<R>, on: bool) -> AppResult<bool> {
+    ACTIVE.store(on, Ordering::SeqCst);
+    if !on {
+        forget();
+    }
+    let on_change: Option<native::OnChange> = on.then(|| {
+        let app = app.clone();
+        Arc::new(move || heard(&app)) as native::OnChange
+    });
+    let fail = || AppError::new(ErrorKind::Internal, "The Music change listener did not start.");
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    // AppKit delivers distributed notifications on the main thread, so the
+    // observer is registered there.
+    app.run_on_main_thread(move || {
+        let _ = tx.blocking_send(native::watch(on_change));
+    })
+    .map_err(|e| fail().with_detail(e.to_string()))?;
+    rx.recv().await.ok_or_else(fail)?
+}
+
+/// Opens a Music playlist, or every playlist of a folder, as a view: its
+/// local files in Music's order, matched against the Collection.
+pub async fn open_view(state: &State<'_, Arc<AppState>>, playlist: String, spec: &ViewSpecDto) -> AppResult<ViewHandleDto> {
+    crate::explorer::open_files(state, spec, move || {
+        let files = match (parse_node_id(&playlist), current()) {
+            (Some(id), Some((_, snapshot))) => files_of(&snapshot, id),
+            _ => Vec::new(),
+        };
+        (files, false)
+    })
+    .await
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    //! iTunesLibrary.framework through the Objective-C runtime, loaded on
+    //! first use.
+
+    #![allow(
+        unsafe_code,
+        reason = "iTunesLibrary is an Objective-C framework, loaded with dlopen and messaged through the objc2 runtime"
+    )]
+
+    use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+
+    use objc2::rc::{autoreleasepool, Retained};
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
+    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2_foundation::{
+        NSArray, NSDistributedNotificationCenter, NSError, NSNotification, NSNotificationSuspensionBehavior, NSNumber,
+        NSString, NSURL,
+    };
+
+    use super::{MusicPlaylist, MusicPlaylistKind, MusicSnapshot};
+    use crate::error::{AppError, AppResult, ErrorKind};
+
+    pub type OnChange = Arc<dyn Fn() + Send + Sync>;
+
+    const FRAMEWORK: &CStr = c"/System/Library/Frameworks/iTunesLibrary.framework/iTunesLibrary";
+    /// `ITLibraryDidChangeNotification`'s value, looked up rather than
+    /// spelled, since the header promises the symbol and not its text.
+    const CHANGE_SYMBOL: &CStr = c"ITLibraryDidChangeNotification";
+
+    // ITLibPlaylistKind and ITLibMediaItemLocationType, from the SDK headers.
+    const KIND_SMART: usize = 1;
+    const KIND_GENIUS: usize = 2;
+    const KIND_FOLDER: usize = 3;
+    const KIND_GENIUS_MIX: usize = 4;
+    const LOCATION_FILE: usize = 1;
+    /// `ITLibInitOptionLazyLoadData`: read what is asked for, not everything.
+    const LAZY: usize = 1;
+
+    /// The framework's handle, opened on first use and never closed. Kept,
+    /// because a framework opened `RTLD_LOCAL` is not searched by
+    /// `dlsym(RTLD_DEFAULT, …)`; its symbols are found through the handle.
+    fn framework() -> AppResult<usize> {
+        static HANDLE: OnceLock<usize> = OnceLock::new();
+        // SAFETY: a system framework path, opened once and never closed.
+        let handle = *HANDLE.get_or_init(|| unsafe { libc::dlopen(FRAMEWORK.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) } as usize);
+        if handle == 0 {
+            Err(AppError::new(ErrorKind::NotFound, "This Mac has no iTunesLibrary framework to read Music with."))
+        } else {
+            Ok(handle)
+        }
+    }
+
+    fn text(value: Option<Retained<NSString>>) -> String {
+        value.map(|s| s.to_string()).unwrap_or_default()
+    }
+
+    pub fn read() -> AppResult<MusicSnapshot> {
+        framework()?;
+        autoreleasepool(|_| {
+            let class = AnyClass::get(c"ITLibrary")
+                .ok_or_else(|| AppError::new(ErrorKind::NotFound, "iTunesLibrary did not load."))?;
+            let version = NSString::from_str("1.1");
+            // SAFETY: +[ITLibrary libraryWithAPIVersion:options:error:]
+            // (ITLibrary.h, macOS 10.14+), which answers nil and an error when
+            // access is refused.
+            let library: Result<Retained<AnyObject>, Retained<NSError>> =
+                unsafe { msg_send![class, libraryWithAPIVersion: &*version, options: LAZY, error: _] };
+            let library = library.map_err(|error| {
+                AppError::new(
+                    ErrorKind::ReadOnly,
+                    "rbxport could not read your Music library. Allow it in System Settings › Privacy & Security › Media & Apple Music.",
+                )
+                .with_detail(error.localizedDescription().to_string())
+            })?;
+            let snapshot = read_library(&library);
+            // SAFETY: -[ITLibrary unloadData] (macOS 10.14+) drops what the
+            // read pulled in, so the memory goes with the read.
+            unsafe {
+                let _: () = msg_send![&*library, unloadData];
+            }
+            Ok(snapshot)
+        })
+    }
+
+    fn read_library(library: &AnyObject) -> MusicSnapshot {
+        let mut snapshot = MusicSnapshot::default();
+        // SAFETY: every message below is a read-only property of ITLibrary,
+        // ITLibPlaylist, ITLibMediaEntity or ITLibMediaItem as the SDK
+        // headers declare it, with the declared return type.
+        unsafe {
+            let playlists: Retained<NSArray<AnyObject>> = msg_send![library, allPlaylists];
+            for playlist in &playlists {
+                let id: Retained<NSNumber> = msg_send![&*playlist, persistentID];
+                let id = id.unsignedLongLongValue();
+                // `primary` is macOS 12+; before it the same list is `master`.
+                let primary: bool = if msg_send![&*playlist, respondsToSelector: sel!(isPrimary)] {
+                    msg_send![&*playlist, isPrimary]
+                } else {
+                    msg_send![&*playlist, isMaster]
+                };
+                if primary {
+                    continue;
+                }
+                let distinguished: usize = msg_send![&*playlist, distinguishedKind];
+                let visible: bool = msg_send![&*playlist, isVisible];
+                let kind: usize = msg_send![&*playlist, kind];
+                if distinguished != 0 || !visible || kind == KIND_GENIUS || kind == KIND_GENIUS_MIX {
+                    continue;
+                }
+                let parent: Option<Retained<NSNumber>> = msg_send![&*playlist, parentID];
+                let name: Option<Retained<NSString>> = msg_send![&*playlist, name];
+                let kind = match kind {
+                    KIND_FOLDER => MusicPlaylistKind::Folder,
+                    KIND_SMART => MusicPlaylistKind::Smart,
+                    _ => MusicPlaylistKind::Playlist,
+                };
+                let mut items = Vec::new();
+                if kind != MusicPlaylistKind::Folder {
+                    let entries: Retained<NSArray<AnyObject>> = msg_send![&*playlist, items];
+                    items.reserve(entries.len());
+                    for item in &entries {
+                        let track: Retained<NSNumber> = msg_send![&*item, persistentID];
+                        let track = track.unsignedLongLongValue();
+                        items.push(track);
+                        snapshot.files.entry(track).or_insert_with(|| file_of(&item));
+                    }
+                }
+                snapshot.playlists.push(MusicPlaylist {
+                    id,
+                    parent: parent.map(|p| p.unsignedLongLongValue()),
+                    name: text(name),
+                    kind,
+                    items,
+                });
+            }
+        }
+        snapshot
+    }
+
+    /// The local file of a media item, or `None` for one with no file here:
+    /// a catalog or cloud entry, a stream, or a URL.
+    fn file_of(item: &AnyObject) -> Option<PathBuf> {
+        // SAFETY: ITLibMediaItem's `locationType` and `location`.
+        unsafe {
+            let kind: usize = msg_send![item, locationType];
+            if kind != LOCATION_FILE {
+                return None;
+            }
+            let url: Option<Retained<NSURL>> = msg_send![item, location];
+            url.and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string()))
+        }
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements, and the one
+        // method added takes and returns what the selector says.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "RBXMusicLibraryObserver"]
+        #[ivars = OnChange]
+        struct Observer;
+
+        impl Observer {
+            #[unsafe(method(libraryDidChange:))]
+            fn library_did_change(&self, _note: &NSNotification) {
+                (self.ivars())();
+            }
+        }
+    );
+
+    impl Observer {
+        fn new(mtm: MainThreadMarker, on_change: OnChange) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(on_change);
+            // SAFETY: NSObject's designated initialiser.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    thread_local! {
+        static OBSERVER: RefCell<Option<Retained<Observer>>> = const { RefCell::new(None) };
+    }
+
+    fn change_name() -> Option<Retained<NSString>> {
+        let handle = framework().ok()?;
+        // SAFETY: the symbol is an `NSNotificationName const` (an NSString
+        // pointer) exported by the framework just loaded; absent before 13.
+        unsafe {
+            let symbol = libc::dlsym(handle as *mut libc::c_void, CHANGE_SYMBOL.as_ptr()).cast::<*const NSString>();
+            if symbol.is_null() || (*symbol).is_null() {
+                return None;
+            }
+            Retained::retain((*symbol).cast_mut())
+        }
+    }
+
+    /// Observes Music's library changes, or stops. Runs on the main thread,
+    /// where AppKit delivers distributed notifications. `true` when the
+    /// notification is being heard; macOS 11 and 12 have none.
+    pub fn watch(on_change: Option<OnChange>) -> AppResult<bool> {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return Err(AppError::new(ErrorKind::Internal, "The Music change listener must start on the main thread."));
+        };
+        let center = NSDistributedNotificationCenter::defaultCenter();
+        if let Some(old) = OBSERVER.with(|held| held.borrow_mut().take()) {
+            // SAFETY: the observer was added to this center by this function.
+            unsafe { center.removeObserver(&old) };
+        }
+        // Stopping never loads the framework: the name is only looked up to
+        // start listening.
+        let Some(on_change) = on_change else { return Ok(false) };
+        let Some(name) = change_name() else { return Ok(false) };
+        let observer = Observer::new(mtm, on_change);
+        // SAFETY: the selector is the one the observer implements, taking
+        // the notification; the observer is kept until removed above.
+        // DeliverImmediately: AppKit holds distributed notifications back
+        // while the app is not frontmost, and a change made in Music is
+        // made exactly then.
+        unsafe {
+            center.addObserver_selector_name_object_suspensionBehavior(
+                &observer,
+                sel!(libraryDidChange:),
+                Some(&name),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+        }
+        OBSERVER.with(|held| *held.borrow_mut() = Some(observer));
+        Ok(true)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod native {
+    use super::MusicSnapshot;
+    use crate::error::{AppError, AppResult, ErrorKind};
+
+    pub type OnChange = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+    pub fn read() -> AppResult<MusicSnapshot> {
+        Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
+    }
+
+    #[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value, reason = "the macOS twin can fail and keeps the callback")]
+    pub fn watch(_on_change: Option<OnChange>) -> AppResult<bool> {
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> MusicSnapshot {
+        let mut files = HashMap::new();
+        files.insert(1, Some(PathBuf::from("/m/a.mp3")));
+        files.insert(2, Some(PathBuf::from("/m/b.mp3")));
+        files.insert(3, None);
+        MusicSnapshot {
+            playlists: vec![
+                MusicPlaylist { id: 10, parent: None, name: "DJ".into(), kind: MusicPlaylistKind::Folder, items: vec![] },
+                MusicPlaylist { id: 11, parent: Some(10), name: "HOUSE".into(), kind: MusicPlaylistKind::Playlist, items: vec![2, 3, 1, 2] },
+                MusicPlaylist { id: 12, parent: Some(10), name: "Disco".into(), kind: MusicPlaylistKind::Smart, items: vec![1] },
+                MusicPlaylist { id: 13, parent: Some(99), name: "Loose".into(), kind: MusicPlaylistKind::Playlist, items: vec![] },
+            ],
+            files,
+        }
+    }
+
+    #[test]
+    fn node_ids_round_trip_as_numbers() {
+        assert_eq!(node_id(0x0A), "music:000000000000000A");
+        assert_eq!(parse_node_id("music:000000000000000a"), Some(10));
+        assert_eq!(parse_node_id("music:F00DFACEB00CD00D"), Some(0xF00D_FACE_B00C_D00D));
+        assert_eq!(parse_node_id("dir:1:/x"), None);
+    }
+
+    #[test]
+    fn the_tree_nests_by_parent_and_counts_entries_without_a_file() {
+        let dto = library_dto(&snapshot(), 3);
+        let shape: Vec<(&str, u32, u32, u32)> =
+            dto.nodes.iter().map(|n| (n.name.as_str(), n.depth, n.count, n.not_downloaded)).collect();
+        // An unknown parent puts a playlist at the top level.
+        assert_eq!(shape, vec![("DJ", 0, 0, 0), ("HOUSE", 1, 3, 1), ("Disco", 1, 1, 0), ("Loose", 0, 0, 0)]);
+        assert_eq!(dto.nodes[1].parent_id, node_id(10));
+        assert_eq!(dto.nodes[3].parent_id, "");
+    }
+
+    #[test]
+    fn a_playlist_keeps_its_order_and_repeats_and_drops_entries_without_a_file() {
+        let paths: Vec<PathBuf> = files_of(&snapshot(), 11).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a.mp3"), PathBuf::from("/m/b.mp3")]);
+    }
+
+    #[test]
+    fn a_folder_lists_each_file_once_across_its_playlists() {
+        let paths: Vec<PathBuf> = files_of(&snapshot(), 10).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a.mp3")]);
+        assert_eq!(files_of(&snapshot(), 404), Vec::new());
+    }
+}

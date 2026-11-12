@@ -75,7 +75,14 @@ export type TrackSource =
    * stick's own database. `revision` changes after an edit to the stick so
    * the view is opened again; the backend does not read it.
    */
-  | { kind: "device"; path: string; format: DeviceFormat; playlist: string; revision?: number };
+  | { kind: "device"; path: string; format: DeviceFormat; playlist: string; revision?: number }
+  /**
+   * A Music.app playlist, or every playlist of a folder, by its `music:`
+   * node id: its local files in Music's order, matched against the
+   * collection. `revision` changes when Music does, so the view is opened
+   * again; the backend does not read it.
+   */
+  | { kind: "itunes"; playlist: string; revision?: number };
 
 /** The Related Tracks section's criteria: rekordbox's own three. */
 export type RelatedCriterion = "bpmKey" | "genreRecent" | "artist" | "suggestion";
@@ -158,7 +165,12 @@ export interface TreeNode {
      * OneLibrary), its All Tracks and Playlists headings, and its folders
      * and playlists.
      */
-    | "deviceLibrary" | "deviceAllTracks" | "devicePlaylists" | "deviceFolder" | "devicePlaylist";
+    | "deviceLibrary" | "deviceAllTracks" | "devicePlaylists" | "deviceFolder" | "devicePlaylist"
+    /**
+     * The iTunes section: its heading, and the Music.app folders and
+     * playlists ticked to show there. Read from Music, never the library.
+     */
+    | "itunes" | "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist";
   depth: number;
   /** Undefined for leaves. */
   expanded?: boolean;
@@ -1077,6 +1089,22 @@ export interface Backend {
    */
   explorerRoots(): Promise<ExplorerRoot[]>;
   explorerChildren(path: string): Promise<ExplorerChildren>;
+
+  /**
+   * The iTunes section: Music.app's playlists and folders. The first call,
+   * or one with `reload`, reads Music's library; the very first is what asks
+   * for Media & Apple Music access, so it is only made once the section is
+   * turned on. Read-only.
+   */
+  itunesLibrary(reload: boolean): Promise<MusicLibrary>;
+  /**
+   * Starts or stops listening for changes made in Music. Resolves to whether
+   * Music's change notification is heard (macOS 13+); without it the window
+   * reads again when it comes to the front.
+   */
+  itunesWatch(on: boolean): Promise<boolean>;
+  /** A change in Music was read; the payload is the new generation. */
+  onItunesChanged(listener: (generation: number) => void): () => void;
 
   /**
    * The libraries on a stick, Device Library first, each with its playlist
@@ -2185,6 +2213,30 @@ export interface ExplorerChildren {
   names: string[];
   /** How many there were: more than `names` holds when the cap cut it. */
   total: number;
+}
+
+/** One Music.app playlist or folder, for the iTunes section. */
+export interface MusicNode {
+  /** `music:` and the persistent ID in hex. */
+  id: string;
+  /** Empty at the top level. */
+  parentId: string;
+  name: string;
+  kind: "folder" | "playlist" | "smart";
+  /** 0 at the top level. */
+  depth: number;
+  /** Entries with a file on this Mac: what the view lists. */
+  count: number;
+  /** Entries without one (Apple Music catalog, not downloaded), left out of the view. */
+  notDownloaded: number;
+}
+
+/** Music.app's library as the iTunes section reads it. */
+export interface MusicLibrary {
+  /** Changes when what Music holds has changed. */
+  generation: number;
+  /** Depth first, in Music's order. */
+  nodes: MusicNode[];
 }
 
 /** `ParentID` of a playlist or folder at the top of the tree. */
