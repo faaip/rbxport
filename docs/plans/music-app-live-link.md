@@ -615,10 +615,12 @@ The raw check refuses any `M` that isn't in this allowlist.
 
 ### 5. Notes from building the read-only part of phase 2 (2026-11-13)
 
-- **Library identity (§8a item 1).** iTunesLibrary gives the library playlist the persistent ID `0000000000000005` on the user's real library. That looks fixed, so it cannot tell libraries apart. Identity must come from the Apple Event `persistent ID` of the library playlist or source (a read), cross-checked with Music's `library-url` and the inode of `Library.musicdb`.
+- **Library identity (§8a item 1).** iTunesLibrary gives the library playlist the persistent ID `0000000000000005` on the user's real library. That looks fixed, so it cannot tell libraries apart. The Apple Event `persistent ID` of the library playlist is the same `0000000000000005` (read 2026-11-13). Identity must come from Music's `library-url` and the inode of `Library.musicdb`, or from the library source's persistent ID, which reads `C5B5B3DB316BC99D` (not a placeholder) and is the candidate to test against a second library.
 - **How the backup is checked (§8a item 16).** The playlist export is read through iTunesLibrary, not `export … as XML`. It is written, read back, and compared with a second iTunesLibrary read: every playlist's entries and parent. Music's own XML export stays a manual step before the sandbox (item 4b).
 - **Title, artist and album (§8a item 6).** The firewall allows these only for tracks in `files_stay_put`: outside Music's media folder, or with Keep Organized off. Until rbxport reads those, the set is empty and the three fields are refused.
 - **Reads** name only ids, names, classes and kinds (`ID`, `pPIS`, `pcls`, `pnam`, `pSpK`, `pSmt`, `pGns`, `pPlP`, `pKnd`), never artwork, lyrics or whole objects.
+- **Spike 3, partly answered (2026-11-13, shadow run on a test playlist).** Each playlist entry has its own `id` (331183, 331184 and 331185 for three entries), distinct from its track's `id` in the library playlist (161405). `track id <entry> of user playlist id <P>` resolves to that one entry. Deleting one of two copies of a track is still to be tried in the sandbox.
+- **Wire details found.** Music answers `id` as `typeUInt32` (`magn`), and `every` must carry kAEAll as an `OSType` in the Mac's byte order. Both are fixed and tested.
 - **A folder is empty** only when the Apple Event `whose parent` read and iTunesLibrary's parents agree on it.
 - **Before any change is sent (P4).** The sender for changes must re-check, right before sending, that Music is still the process the change was checked against (`CheckedChange::target`), as `send_read` does for reads.
 

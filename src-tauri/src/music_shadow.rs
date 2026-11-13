@@ -100,7 +100,11 @@ struct Reader<'m> {
 impl Reader<'_> {
     fn send(&self, event: &AppleEvent) -> AppResult<Desc> {
         let read = check_read(event).map_err(|r| AppError::new(ErrorKind::Internal, r.to_string()))?;
-        self.music.read(&read, self.process)
+        self.music.read(&read, self.process).map_err(|e| {
+            let what = event.direct.as_ref().map(describe_ref).unwrap_or_default();
+            let detail = e.detail.clone().map(|d| format!("{d}; ")).unwrap_or_default();
+            e.with_detail(format!("{detail}reading {what}"))
+        })
     }
 
     fn get(&self, property: Code, of: Desc) -> AppResult<Desc> {
@@ -353,6 +357,12 @@ pub fn describe_ref(desc: &Desc) -> String {
             let class = crate::music_firewall::show(spec.class);
             let key = match &spec.key {
                 Desc::Int(id) => format!("id {id}"),
+                Desc::Type(property) => crate::music_firewall::show(*property),
+                Desc::Other { kind: [b'a', b'b', b's', b'o'], .. } => "every".into(),
+                Desc::Typed { fields, .. } => {
+                    let named = fields.iter().map(|(k, v)| format!("{}={}", crate::music_firewall::show(*k), describe_ref(v)));
+                    format!("whose {}", named.collect::<Vec<_>>().join(" "))
+                }
                 other => format!("{other:?}"),
             };
             match &spec.container {

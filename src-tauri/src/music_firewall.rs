@@ -745,14 +745,15 @@ pub mod build {
         }
     }
 
+    /// kAEAll as typeAbsoluteOrdinal carries it: an `OSType`, so a number in
+    /// this Mac's byte order, not the code's letters in reading order.
+    pub fn all() -> Desc {
+        Desc::Other { kind: *b"abso", data: u32::from_be_bytes(*b"all ").to_ne_bytes().to_vec() }
+    }
+
     /// `every <class> of <of>`.
     pub fn every(class: Code, of: Desc) -> Desc {
-        Desc::Object(Box::new(ObjectSpecifier {
-            class,
-            form: code::FORM_INDEX,
-            key: Desc::Other { kind: *b"abso", data: b"all ".to_vec() },
-            container: of,
-        }))
+        Desc::Object(Box::new(ObjectSpecifier { class, form: code::FORM_INDEX, key: all(), container: of }))
     }
 
     /// `every <class> of <of> whose <property> = <value>`.
@@ -1237,7 +1238,7 @@ mod tests {
     }
 
     fn all_key() -> Desc {
-        Desc::Other { kind: *b"abso", data: b"all ".to_vec() }
+        build::all()
     }
 
     /// Reads through [`check_read`], changes through [`check_change`]: a

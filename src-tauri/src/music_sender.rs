@@ -56,6 +56,10 @@ mod native {
     const NULL: Code = *b"null";
     const LONG: Code = *b"long";
     const SHORT: Code = *b"shor";
+    /// typeUInt32: how Music answers `id`.
+    const UINT32: Code = *b"magn";
+    const SINT64: Code = *b"comp";
+    const UINT64: Code = *b"ucom";
     const UTXT: Code = *b"utxt";
     const UTF8: Code = *b"utf8";
     const TEXT: Code = *b"TEXT";
@@ -151,6 +155,16 @@ mod native {
         match kind {
             NULL => Desc::Null,
             LONG | SHORT => Desc::Int(i64::from(desc.int32Value())),
+            UINT32 | SINT64 | UINT64 => {
+                let bytes = desc.data().to_vec();
+                let value = match (kind, bytes.as_slice().try_into(), bytes.as_slice().try_into()) {
+                    (UINT32, Ok(four), _) => Some(i64::from(u32::from_ne_bytes(four))),
+                    (SINT64, _, Ok(eight)) => Some(i64::from_ne_bytes(eight)),
+                    (UINT64, _, Ok(eight)) => i64::try_from(u64::from_ne_bytes(eight)).ok(),
+                    _ => None,
+                };
+                value.map_or(Desc::Other { kind, data: bytes }, Desc::Int)
+            }
             UTXT | UTF8 | TEXT => Desc::Text(desc.stringValue().map(|s| s.to_string()).unwrap_or_default()),
             BOOL | TRUE | FALSE => Desc::Bool(desc.booleanValue() != 0),
             ENUM => Desc::Enum(code(desc.enumCodeValue())),
@@ -267,6 +281,7 @@ mod tests {
     use crate::music_firewall::build as ops;
     use crate::music_firewall::code::*;
     use crate::music_firewall::{check_change, check_read, AppleEvent, Context, Desc, Facts, MusicProcess};
+    use objc2_foundation::NSAppleEventDescriptor;
     use std::path::PathBuf;
 
     fn round_trip(desc: &Desc) {
@@ -308,12 +323,24 @@ mod tests {
                 key: whose,
                 container: ops::by_id(SOURCE, 1, Desc::Null),
             })),
-            Desc::Other { kind: *b"abso", data: b"all ".to_vec() },
+            ops::all(),
         ];
         for case in &cases {
             round_trip(case);
         }
         assert!(encode(&Desc::Int(i64::from(i32::MAX) + 1)).is_none());
+        // `every` carries kAEAll exactly as the system encodes the ordinal:
+        // a byte-order slip here made Music answer "no such object".
+        let system = NSAppleEventDescriptor::descriptorWithEnumCode(u32::from_be_bytes(*b"all "));
+        assert_eq!(encode(&ops::all()).unwrap().data().to_vec(), system.data().to_vec());
+        // Music answers `id` as typeUInt32, and may answer wider integers.
+        let answered = |kind: &[u8; 4], bytes: &[u8]| {
+            decode(&NSAppleEventDescriptor::descriptorWithDescriptorType_data(u32::from_be_bytes(*kind), Some(&objc2_foundation::NSData::with_bytes(bytes))).unwrap())
+        };
+        assert_eq!(answered(b"magn", &61u32.to_ne_bytes()), Desc::Int(61));
+        assert_eq!(answered(b"magn", &u32::MAX.to_ne_bytes()), Desc::Int(i64::from(u32::MAX)));
+        assert_eq!(answered(b"comp", &(-5i64).to_ne_bytes()), Desc::Int(-5));
+        assert_eq!(answered(b"ucom", &u64::MAX.to_ne_bytes()), Desc::Other { kind: *b"ucom", data: u64::MAX.to_ne_bytes().to_vec() });
     }
 
     #[test]
