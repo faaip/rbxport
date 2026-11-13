@@ -1,0 +1,587 @@
+//! Backups of the Music library, taken before rbxport ever writes to Music
+//! (docs/plans/music-app-live-link.md, R16, S7, §8a items 15–17, §8c item 4b).
+//!
+//! Only reads Music. Each set is a folder in the backup destination:
+//!
+//! - `playlists.json`: every playlist and folder (persistent IDs, parents,
+//!   names, entries in order), and every track in them with the details that
+//!   exist only in Music: rating, comment, BPM, play count, its file or none.
+//!   Entries with no file here keep name, artist, album and duration, so they
+//!   can be found again. This is the primary artefact (§8a item 16).
+//! - `m3u8/`: each playlist as a list of its files, readable anywhere.
+//! - `Music Library.musiclibrary/`: a copy of Music's library bundle, made
+//!   only when its files hold still before and after the copy, and otherwise
+//!   left out with a note. Music is never quit for it.
+//! - `manifest.json`: what the set holds, and whether it was checked
+//!   against a second read of Music.
+//!
+//! A set is staged under a `.partial` name and renamed when complete, so a
+//! folder without that suffix is always whole. Nothing here deletes a set.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::itunes_link::{hex, Detail, LibraryExport, MusicPlaylist, MusicPlaylistKind};
+
+/// What a set holds, written last before the set is renamed into place.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub format: u32,
+    pub created_at: String,
+    /// iTunesLibrary's id for the library playlist, as 16 hex digits. Kept
+    /// for reference; not a library identity.
+    pub library_id: String,
+    pub playlists: usize,
+    pub entries: usize,
+    pub tracks: usize,
+    pub without_file: usize,
+    pub m3u8_files: usize,
+    /// Whether the library bundle was copied, and if not, why.
+    pub bundle: BundleOutcome,
+    /// Whether a second read of Music matched what was written.
+    pub verified: Verification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum BundleOutcome {
+    Copied { source: PathBuf, bytes: u64 },
+    Skipped { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "outcome")]
+pub enum Verification {
+    /// Every playlist's entries in the written file equal a second read.
+    Matched,
+    /// Music changed between the reads; the set is what the first read saw.
+    ChangedDuringBackup { playlists: Vec<String> },
+}
+
+const FORMAT: u32 = 1;
+const PREFIX: &str = "music-";
+const PARTIAL: &str = ".partial";
+/// How long the bundle's files must hold still before and after the copy.
+const STILL_FOR: Duration = Duration::from_secs(5);
+/// The least free space left after a set: max(10 GB, twice the set).
+const MIN_FREE: u64 = 10 * 1024 * 1024 * 1024;
+
+fn error(message: impl Into<String>) -> AppError {
+    AppError::new(ErrorKind::Internal, message.into())
+}
+
+fn io(context: &str) -> impl Fn(std::io::Error) -> AppError + '_ {
+    move |e| error(format!("{context}: {e}"))
+}
+
+/// A file name that is safe on any file system, never empty.
+fn safe_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    let short: String = trimmed.chars().take(120).collect();
+    if short.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        short
+    }
+}
+
+/// The names of a playlist's folders, outermost first. A loop among the
+/// parents, which is Music's data, stops the walk.
+fn folder_path(by_id: &HashMap<u64, &MusicPlaylist>, playlist: &MusicPlaylist) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut at = playlist.parent;
+    while let Some(id) = at {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(parent) = by_id.get(&id) else { break };
+        names.push(parent.name.clone());
+        at = parent.parent;
+    }
+    names.reverse();
+    names
+}
+
+/// A playlist as an m3u8: its files in order, and a comment line for each
+/// entry with no file here, so nothing is silently dropped.
+fn m3u8(export: &LibraryExport, by_id: &HashMap<u64, &MusicPlaylist>, playlist: &MusicPlaylist) -> String {
+    use std::fmt::Write as _;
+    let one_line = |text: &str| text.replace('\n', " ");
+    let mut out = String::from("#EXTM3U\n");
+    let _ = writeln!(out, "#PLAYLIST:{}", one_line(&playlist.name));
+    let _ = writeln!(out, "# persistentID {}", hex(playlist.id));
+    let path = folder_path(by_id, playlist);
+    if !path.is_empty() {
+        let _ = writeln!(out, "# folder {}", one_line(&path.join(" / ")));
+    }
+    for id in &playlist.items {
+        let track = export.tracks.get(id);
+        let label = track.map_or_else(String::new, |t| one_line(&format!("{} - {}", t.artist, t.title)));
+        let seconds = track.map_or(0, |t| t.duration_ms / 1000);
+        let _ = writeln!(out, "#EXTINF:{seconds},{label}");
+        match track.and_then(|t| t.path.as_ref()) {
+            Some(file) => {
+                let _ = writeln!(out, "{}", one_line(&file.to_string_lossy()));
+            }
+            None => {
+                let _ = writeln!(out, "# not on this Mac: persistentID {}", hex(*id));
+            }
+        }
+    }
+    out
+}
+
+/// The m3u8 file name of a playlist: its name and persistent ID, so two
+/// playlists with one name never collide.
+fn m3u8_name(playlist: &MusicPlaylist) -> String {
+    format!("{} [{}].m3u8", safe_name(&playlist.name), hex(playlist.id))
+}
+
+/// The playlists whose entries or folder differ between two reads, by name.
+fn differences(written: &[MusicPlaylist], again: &[MusicPlaylist]) -> Vec<String> {
+    let again: HashMap<u64, &MusicPlaylist> = again.iter().map(|p| (p.id, p)).collect();
+    let mut changed: Vec<String> = written
+        .iter()
+        .filter(|p| again.get(&p.id).is_none_or(|q| q.items != p.items || q.parent != p.parent))
+        .map(|p| p.name.clone())
+        .collect();
+    let known: HashSet<u64> = written.iter().map(|p| p.id).collect();
+    changed.extend(again.values().filter(|p| !known.contains(&p.id)).map(|p| p.name.clone()));
+    changed.sort();
+    changed
+}
+
+type Stillness = BTreeMap<PathBuf, (u64, std::time::SystemTime)>;
+
+/// Each file in a bundle, with its size and modification time: what must
+/// not change while it is copied.
+fn stillness(bundle: &Path) -> std::io::Result<Stillness> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![bundle.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                files.insert(entry.path(), (meta.len(), meta.modified()?));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn copy_tree(from: &Path, to: &Path, files: &Stillness) -> std::io::Result<u64> {
+    let mut bytes = 0;
+    for file in files.keys() {
+        let Ok(relative) = file.strip_prefix(from) else { continue };
+        let target = to.join(relative);
+        if let Some(parent) = target.parent() {
+            crate::durable::create_dir_all(parent)?;
+        }
+        bytes += rbl_core::durable::copy(file, &target)?;
+    }
+    Ok(bytes)
+}
+
+/// Copies the bundle only if its files hold still for [`STILL_FOR`] before
+/// and stay unchanged through the copy; otherwise the copy is removed and
+/// the reason kept.
+fn copy_bundle(bundle: &Path, before: &Stillness, into: &Path, wait: &dyn Fn(Duration)) -> BundleOutcome {
+    let skipped = |reason: &str| BundleOutcome::Skipped { reason: reason.to_owned() };
+    wait(STILL_FOR);
+    if stillness(bundle).ok().as_ref() != Some(before) {
+        return skipped("Music was writing its library; try again when Music is idle");
+    }
+    let target = into.join("Music Library.musiclibrary");
+    let outcome = match copy_tree(bundle, &target, before) {
+        Ok(bytes) if stillness(bundle).ok().as_ref() == Some(before) => {
+            return BundleOutcome::Copied { source: bundle.to_path_buf(), bytes };
+        }
+        Ok(_) => skipped("Music wrote its library during the copy; try again when Music is idle"),
+        Err(e) => BundleOutcome::Skipped { reason: format!("the copy failed: {e}") },
+    };
+    let _ = fs::remove_dir_all(&target);
+    outcome
+}
+
+/// A new, unused set name in `root`.
+fn reserve(root: &Path) -> PathBuf {
+    let stamp = rbl_core::time::local_backup_stamp();
+    let mut n = 1;
+    loop {
+        let name = if n == 1 { format!("{PREFIX}{stamp}") } else { format!("{PREFIX}{stamp}-{n}") };
+        let path = root.join(&name);
+        if !path.exists() && !root.join(format!("{name}{PARTIAL}")).exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+/// Writes a file in the staging folder and flushes it to the disk
+/// (`sync_all` is `F_FULLFSYNC` on macOS), before the set is renamed whole.
+fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Everything a set is made from, so it can be made from fixtures in tests.
+pub struct Sources<'a> {
+    pub read: &'a dyn Fn(Detail) -> AppResult<LibraryExport>,
+    pub bundle: Option<PathBuf>,
+    pub wait: &'a dyn Fn(Duration),
+}
+
+/// Takes one backup set in `root`. The set's folder on success.
+pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Manifest)> {
+    crate::durable::create_dir_all(root).map_err(io("The Music backup folder could not be made"))?;
+    let export = (sources.read)(Detail::Tracks)?;
+    let json = serde_json::to_vec_pretty(&export).map_err(|e| error(e.to_string()))?;
+    let bundle_before = sources.bundle.as_deref().map(stillness);
+    let bundle_bytes: u64 = match &bundle_before {
+        Some(Ok(files)) => files.values().map(|(len, _)| len).sum(),
+        _ => 0,
+    };
+    let need = (json.len() as u64).saturating_mul(3).saturating_add(bundle_bytes);
+    let free = rbl_export::device_import::free_space(root).map_err(io("The free space for a Music backup could not be read"))?;
+    if free.saturating_sub(need) < MIN_FREE.max(need.saturating_mul(2)) {
+        return Err(AppError::new(
+            ErrorKind::ReadOnly,
+            "There is not enough free space for a Music backup, so the iTunes link stays read-only.",
+        ));
+    }
+    let final_path = reserve(root);
+    let staging = PathBuf::from(format!("{}{PARTIAL}", final_path.display()));
+    // `create_dir`, not `_all`: a staging folder another backup made is never shared.
+    fs::create_dir(&staging).map_err(io("The Music backup could not be started"))?;
+    let result = (|| {
+        fs::create_dir(staging.join("m3u8")).map_err(io("The Music backup could not be started"))?;
+        stage(&staging.join("playlists.json"), &json).map_err(io("playlists.json could not be written"))?;
+        let by_id: HashMap<u64, &MusicPlaylist> = export.playlists.iter().map(|p| (p.id, p)).collect();
+        let mut m3u8_files = 0;
+        for playlist in export.playlists.iter().filter(|p| p.kind != MusicPlaylistKind::Folder) {
+            let file = staging.join("m3u8").join(m3u8_name(playlist));
+            stage(&file, m3u8(&export, &by_id, playlist).as_bytes()).map_err(io("A playlist file could not be written"))?;
+            m3u8_files += 1;
+        }
+        let bundle = match (&sources.bundle, bundle_before) {
+            (Some(bundle), Some(Ok(before))) => copy_bundle(bundle, &before, &staging, sources.wait),
+            (Some(bundle), _) => BundleOutcome::Skipped { reason: format!("{} could not be read", bundle.display()) },
+            (None, _) => BundleOutcome::Skipped { reason: "Music's library bundle was not found".into() },
+        };
+        // The file written is read back and set against a second read of
+        // Music, so the set is known to say what Music holds.
+        let written: LibraryExport = serde_json::from_slice(
+            &fs::read(staging.join("playlists.json")).map_err(io("playlists.json could not be read back"))?,
+        )
+        .map_err(|e| error(format!("playlists.json did not read back: {e}")))?;
+        if written != export {
+            return Err(error("playlists.json did not read back as written."));
+        }
+        let changed = differences(&written.playlists, &(sources.read)(Detail::Entries)?.playlists);
+        let verified = if changed.is_empty() { Verification::Matched } else { Verification::ChangedDuringBackup { playlists: changed } };
+        let manifest = Manifest {
+            format: FORMAT,
+            created_at: rbl_core::time::now(),
+            library_id: hex(export.library_id),
+            playlists: export.playlists.len(),
+            entries: export.playlists.iter().map(|p| p.items.len()).sum(),
+            tracks: export.tracks.len(),
+            without_file: export.tracks.values().filter(|t| t.path.is_none()).count(),
+            m3u8_files,
+            bundle,
+            verified,
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| error(e.to_string()))?;
+        // Written last, so a set with a manifest is a whole set.
+        crate::durable::write(&staging.join("manifest.json"), &bytes).map_err(io("manifest.json could not be written"))?;
+        crate::durable::sync_dir(&staging.join("m3u8")).map_err(io("The playlist files could not be saved"))?;
+        rbl_core::durable::rename(&staging, &final_path).map_err(io("The Music backup could not be completed"))?;
+        crate::durable::sync_dir(root).map_err(io("The Music backup could not be completed"))?;
+        Ok(manifest)
+    })();
+    match result {
+        Ok(manifest) => Ok((final_path, manifest)),
+        Err(e) => {
+            // Only the set's own unfinished folder is ever removed.
+            let _ = fs::remove_dir_all(&staging);
+            Err(e)
+        }
+    }
+}
+
+/// The newest complete set in `root` that a second read of Music confirmed,
+/// and its manifest: what S7's "backed up this session" check reads before
+/// the first write. A set Music changed during is not one.
+#[cfg_attr(not(test), expect(dead_code, reason = "read by the Music writer, which lands in phase 2"))]
+pub fn latest(root: &Path) -> Option<(PathBuf, Manifest)> {
+    let mut sets: Vec<(String, PathBuf)> = fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with(PREFIX) && !name.ends_with(PARTIAL) && e.path().is_dir()).then(|| (name, e.path()))
+        })
+        .collect();
+    sets.sort();
+    sets.into_iter().rev().find_map(|(_, path)| {
+        let manifest: Manifest = serde_json::from_slice(&fs::read(path.join("manifest.json")).ok()?).ok()?;
+        (manifest.verified == Verification::Matched).then_some((path, manifest))
+    })
+}
+
+/// Music backups live beside the library backups, in their own folder.
+pub fn root(destination: &Path) -> PathBuf {
+    destination.join("Music backups")
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicBackupDto {
+    pub path: String,
+    pub playlists: usize,
+    pub entries: usize,
+    pub without_file: usize,
+    pub bundle_copied: bool,
+    pub note: Option<String>,
+    pub verified: bool,
+}
+
+/// One Music backup at a time.
+static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes a Music backup now, in the library backups' destination.
+#[tauri::command]
+pub async fn itunes_backup(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> AppResult<MusicBackupDto> {
+    let destination = root(&state.backup_destination());
+    crate::commands::blocking("itunes_backup", move || {
+        let _one = match RUNNING.try_lock() {
+            Ok(held) => held,
+            // A backup that failed by panicking is over.
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(AppError::new(ErrorKind::Conflict, "A Music backup is already running."));
+            }
+        };
+        let read = crate::itunes_link::read_export;
+        let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
+        let (path, manifest) = create_in(&destination, &sources)?;
+        let (bundle_copied, mut note) = match &manifest.bundle {
+            BundleOutcome::Copied { .. } => (true, None),
+            BundleOutcome::Skipped { reason } => (false, Some(format!("The library bundle was not copied: {reason}."))),
+        };
+        if let Verification::ChangedDuringBackup { playlists } = &manifest.verified {
+            note = Some(format!("Music changed during the backup ({} playlists); take another when it is idle.", playlists.len()));
+        }
+        Ok(MusicBackupDto {
+            path: path.to_string_lossy().into_owned(),
+            playlists: manifest.playlists,
+            entries: manifest.entries,
+            without_file: manifest.without_file,
+            bundle_copied,
+            note,
+            verified: manifest.verified == Verification::Matched,
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::itunes_link::ExportTrack;
+    use std::cell::Cell;
+
+    fn playlist(id: u64, parent: Option<u64>, name: &str, kind: MusicPlaylistKind, items: Vec<u64>) -> MusicPlaylist {
+        MusicPlaylist { id, parent, name: name.into(), kind, items }
+    }
+
+    fn library() -> LibraryExport {
+        let mut tracks = BTreeMap::new();
+        tracks.insert(
+            1,
+            ExportTrack {
+                title: "Song".into(),
+                artist: "Artist".into(),
+                duration_ms: 61_500,
+                rating: 80,
+                comment: "keep".into(),
+                bpm: 124,
+                play_count: 3,
+                path: Some(PathBuf::from("/Users/me/Music/a b.mp3")),
+                ..ExportTrack::default()
+            },
+        );
+        tracks.insert(2, ExportTrack { title: "Cloud".into(), artist: "Only".into(), ..ExportTrack::default() });
+        LibraryExport {
+            library_id: 0xABCD,
+            exported_at: "2026-11-12T20:00:00.000Z".into(),
+            playlists: vec![
+                playlist(10, None, "0 - DJ", MusicPlaylistKind::Folder, vec![]),
+                playlist(11, Some(10), "HOUSE/Disco", MusicPlaylistKind::Playlist, vec![1, 2, 1]),
+                playlist(12, None, "HOUSE/Disco", MusicPlaylistKind::Smart, vec![]),
+            ],
+            tracks,
+        }
+    }
+
+    fn no_wait(_: Duration) {}
+
+    #[test]
+    fn ids_are_written_as_hex_and_read_back_as_numbers() {
+        let json = serde_json::to_string(&library()).unwrap();
+        assert!(json.contains("\"persistentId\":\"000000000000000B\""));
+        assert!(json.contains("\"parentId\":\"000000000000000A\""));
+        assert!(json.contains("\"parentId\":null"));
+        assert!(json.contains("\"kind\":\"smart\""));
+        assert!(json.contains("\"0000000000000002\":{"));
+        let back: LibraryExport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, library());
+    }
+
+    #[test]
+    fn an_m3u8_keeps_order_repeats_and_entries_without_a_file() {
+        let export = library();
+        let by_id = export.playlists.iter().map(|p| (p.id, p)).collect();
+        let text = m3u8(&export, &by_id, &export.playlists[1]);
+        assert_eq!(
+            text,
+            "#EXTM3U\n#PLAYLIST:HOUSE/Disco\n# persistentID 000000000000000B\n# folder 0 - DJ\n\
+             #EXTINF:61,Artist - Song\n/Users/me/Music/a b.mp3\n\
+             #EXTINF:0,Only - Cloud\n# not on this Mac: persistentID 0000000000000002\n\
+             #EXTINF:61,Artist - Song\n/Users/me/Music/a b.mp3\n"
+        );
+        // Two playlists with one name get two files.
+        assert_ne!(m3u8_name(&export.playlists[1]), m3u8_name(&export.playlists[2]));
+        assert_eq!(m3u8_name(&export.playlists[1]), "HOUSE_Disco [000000000000000B].m3u8");
+        assert_eq!(safe_name(" ..\u{0}"), "_");
+        assert_eq!(safe_name("..."), "Untitled");
+    }
+
+    #[test]
+    fn differences_name_changed_added_and_missing_playlists() {
+        let a = library().playlists;
+        let mut b = library().playlists;
+        assert_eq!(differences(&a, &b), Vec::<String>::new());
+        b[1].items.pop();
+        b.remove(2);
+        b.push(playlist(99, None, "New", MusicPlaylistKind::Playlist, vec![]));
+        assert_eq!(differences(&a, &b), vec!["HOUSE/Disco".to_owned(), "HOUSE/Disco".to_owned(), "New".to_owned()]);
+    }
+
+    fn bundle(dir: &Path) -> PathBuf {
+        let bundle = dir.join("Music Library.musiclibrary");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(bundle.join("Library.musicdb"), b"db").unwrap();
+        fs::write(bundle.join("Preferences.plist"), b"prefs").unwrap();
+        bundle
+    }
+
+    #[test]
+    fn a_set_holds_the_export_m3u8s_bundle_and_a_verified_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        let root = dir.path().join("Music backups");
+        let read = |_: Detail| Ok(library());
+        let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &no_wait }).unwrap();
+        assert!(!path.to_string_lossy().ends_with(PARTIAL));
+        assert_eq!(manifest.verified, Verification::Matched);
+        assert_eq!((manifest.playlists, manifest.entries, manifest.tracks, manifest.without_file, manifest.m3u8_files), (3, 3, 2, 1, 2));
+        assert!(matches!(manifest.bundle, BundleOutcome::Copied { bytes: 7, .. }));
+        assert_eq!(fs::read(path.join("Music Library.musiclibrary/Library.musicdb")).unwrap(), b"db");
+        let back: LibraryExport = serde_json::from_slice(&fs::read(path.join("playlists.json")).unwrap()).unwrap();
+        assert_eq!(back, library());
+        assert_eq!(fs::read_dir(path.join("m3u8")).unwrap().count(), 2);
+        // The source is only read.
+        assert_eq!(fs::read(source.join("Library.musicdb")).unwrap(), b"db");
+        let (latest_path, _) = latest(&root).unwrap();
+        assert_eq!(latest_path, path);
+        // A second set never replaces the first.
+        let (second, _) = create_in(&root, &Sources { read: &read, bundle: None, wait: &no_wait }).unwrap();
+        assert_ne!(second, path);
+        assert!(path.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn a_bundle_that_moves_is_left_out_with_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        let root = dir.path().join("Music backups");
+        let read = |_: Detail| Ok(library());
+        // Music writes while the set waits for its files to hold still.
+        let wait = |_: Duration| {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
+        };
+        let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &wait }).unwrap();
+        assert!(matches!(manifest.bundle, BundleOutcome::Skipped { .. }));
+        assert!(!path.join("Music Library.musiclibrary").exists());
+        // The playlist export, the primary artefact, is still there.
+        assert!(path.join("playlists.json").exists());
+    }
+
+    #[test]
+    fn a_change_between_the_two_reads_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |detail: Detail| {
+            let mut export = library();
+            if detail == Detail::Entries {
+                export.playlists[1].items.clear();
+            }
+            Ok(export)
+        };
+        let (_, manifest) = create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait }).unwrap();
+        assert_eq!(manifest.verified, Verification::ChangedDuringBackup { playlists: vec!["HOUSE/Disco".into()] });
+        // Such a set does not count as a backup to write after.
+        assert!(latest(dir.path()).is_none());
+    }
+
+    #[test]
+    fn a_failed_read_leaves_no_set_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let reads = Cell::new(0);
+        let read = |_: Detail| {
+            reads.set(reads.get() + 1);
+            if reads.get() > 1 {
+                Err(error("Music went away"))
+            } else {
+                Ok(library())
+            }
+        };
+        assert!(create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait }).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(latest(dir.path()).is_none());
+    }
+
+    /// Reads the real Music library and writes a set where asked, nowhere
+    /// else: `RBXPORT_MUSIC_BACKUP_TO=<folder> cargo test --lib real_music_backup -- --ignored`.
+    #[test]
+    #[ignore = "reads the real Music library"]
+    fn real_music_backup() {
+        let Some(to) = std::env::var_os("RBXPORT_MUSIC_BACKUP_TO") else { return };
+        let read = crate::itunes_link::read_export;
+        let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
+        let started = std::time::Instant::now();
+        let (path, manifest) = create_in(Path::new(&to), &sources).unwrap();
+        eprintln!("{} in {:?}\n{}", path.display(), started.elapsed(), serde_json::to_string_pretty(&manifest).unwrap());
+    }
+}

@@ -19,12 +19,12 @@
 //! again when it comes to the front, which covers 11 and 12 without polling.
 //! See docs/plans/music-app-live-link.md.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::commands::blocking;
@@ -32,19 +32,25 @@ use crate::dto::{ViewHandleDto, ViewSpecDto};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::AppState;
 
-/// One Music playlist or folder, as read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One Music playlist or folder, as read. Persistent IDs are written as 16
+/// hex digits, as Music shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MusicPlaylist {
+    #[serde(rename = "persistentId", with = "hex_id")]
     pub id: u64,
+    #[serde(rename = "parentId", with = "hex_option")]
     pub parent: Option<u64>,
     pub name: String,
     pub kind: MusicPlaylistKind,
-    /// Entries in Music's play order, by track persistent ID. A folder's own
-    /// list is Music's union of its children and is not used.
+    /// Entries in Music's play order, by track persistent ID, hidden ones
+    /// too. A folder's own list is Music's union of its children and is not
+    /// read: it is empty.
+    #[serde(with = "hex_list")]
     pub items: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MusicPlaylistKind {
     Folder,
@@ -64,17 +70,142 @@ pub struct MusicSnapshot {
     pub files: HashMap<u64, Option<PathBuf>>,
 }
 
+/// A persistent ID as Music writes it: 16 hex digits.
+#[must_use]
+pub fn hex(persistent_id: u64) -> String {
+    format!("{persistent_id:016X}")
+}
+
+/// A persistent ID from its hex form, as a number: IDs are compared as
+/// `u64`, never as text, since padding and case are not Music's promise.
+#[must_use]
+pub fn parse_hex(text: &str) -> Option<u64> {
+    u64::from_str_radix(text, 16).ok()
+}
+
 /// The node id a Music playlist has in the tree and on the wire.
 #[must_use]
 pub fn node_id(persistent_id: u64) -> String {
-    format!("music:{persistent_id:016X}")
+    format!("music:{}", hex(persistent_id))
 }
 
-/// The persistent ID behind a node id, as a number: IDs are compared as
-/// `u64`, never as text, since padding and case are not Music's promise.
+/// The persistent ID behind a node id.
 #[must_use]
 pub fn parse_node_id(id: &str) -> Option<u64> {
-    u64::from_str_radix(id.strip_prefix("music:")?, 16).ok()
+    parse_hex(id.strip_prefix("music:")?)
+}
+
+fn bad_hex<E: serde::de::Error>(text: &str) -> E {
+    E::custom(format!("not a persistent ID: {text}"))
+}
+
+mod hex_id {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's `with` passes a reference to the field")]
+    pub fn serialize<S: Serializer>(id: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::hex(*id))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let text = String::deserialize(d)?;
+        super::parse_hex(&text).ok_or_else(|| super::bad_hex(&text))
+    }
+}
+
+mod hex_option {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    #[allow(clippy::ref_option, reason = "serde's `with` passes a reference to the field")]
+    pub fn serialize<S: Serializer>(id: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(id) => s.serialize_some(&super::hex(*id)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(d)?.map(|text| super::parse_hex(&text).ok_or_else(|| super::bad_hex(&text))).transpose()
+    }
+}
+
+mod hex_list {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ids: &[u64], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(ids.iter().map(|id| super::hex(*id)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+        Vec::<String>::deserialize(d)?.iter().map(|text| super::parse_hex(text).ok_or_else(|| super::bad_hex(text))).collect()
+    }
+}
+
+mod hex_map {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, V: Serialize>(map: &BTreeMap<u64, V>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(map.iter().map(|(id, value)| (super::hex(*id), value)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(d: D) -> Result<BTreeMap<u64, V>, D::Error> {
+        BTreeMap::<String, V>::deserialize(d)?
+            .into_iter()
+            .map(|(text, value)| super::parse_hex(&text).map(|id| (id, value)).ok_or_else(|| super::bad_hex(&text)))
+            .collect()
+    }
+}
+
+/// A track's details as Music holds them, for a backup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportTrack {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub year: u64,
+    pub disc_number: u64,
+    pub track_number: u64,
+    pub duration_ms: u64,
+    /// 0–100, as Music stores it.
+    pub rating: i64,
+    /// Inherited from an album rating, not set on the track (§8a item 9).
+    pub rating_computed: bool,
+    pub comment: String,
+    pub bpm: u64,
+    pub play_count: u64,
+    /// The file on this Mac; `None` for an entry with no local file.
+    pub path: Option<PathBuf>,
+}
+
+/// Music's library at one read, for a backup: every playlist and folder the
+/// user sees (smart ones too), and every track in them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryExport {
+    /// The persistent ID iTunesLibrary gives the library playlist. Not a
+    /// library identity: it read 0000000000000005 on a real library and looks
+    /// fixed, so §8a item 1 must use another (see the plan, §8c item 5).
+    #[serde(with = "hex_id")]
+    pub library_id: u64,
+    pub exported_at: String,
+    pub playlists: Vec<MusicPlaylist>,
+    /// By persistent ID. Empty in a [`Detail::Entries`] read.
+    #[serde(with = "hex_map")]
+    pub tracks: BTreeMap<u64, ExportTrack>,
+}
+
+/// How much a backup read takes from each track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// Every track's details: what a backup writes.
+    Tracks,
+    /// Playlists and their entries only: enough to check a backup against.
+    Entries,
 }
 
 /// The newest read and its generation, which only a read that differs bumps.
@@ -105,6 +236,19 @@ fn forget() {
     if let Ok(mut held) = SNAPSHOT.lock() {
         *held = None;
     }
+}
+
+/// Every playlist and folder, and with [`Detail::Tracks`] each track's
+/// details, for a Music backup (`music_backup.rs`). A read like
+/// [`refresh`]'s, and only that.
+pub(crate) fn read_export(detail: Detail) -> AppResult<LibraryExport> {
+    native::read_export(detail)
+}
+
+/// Where Music keeps its library bundle: Music's own `library-url`
+/// preference, never a guess.
+pub(crate) fn library_bundle() -> Option<PathBuf> {
+    native::library_bundle()
 }
 
 /// A playlist or folder as the window draws it.
@@ -337,7 +481,7 @@ mod native {
         NSString, NSURL,
     };
 
-    use super::{MusicPlaylist, MusicPlaylistKind, MusicSnapshot};
+    use super::{Detail, ExportTrack, LibraryExport, MusicPlaylist, MusicPlaylistKind, MusicSnapshot};
     use crate::error::{AppError, AppResult, ErrorKind};
 
     pub type OnChange = Arc<dyn Fn() + Send + Sync>;
@@ -374,7 +518,8 @@ mod native {
         value.map(|s| s.to_string()).unwrap_or_default()
     }
 
-    pub fn read() -> AppResult<MusicSnapshot> {
+    /// Opens the library, runs `f` on it, and lets go of what it loaded.
+    fn with_library<T>(f: impl FnOnce(&AnyObject) -> T) -> AppResult<T> {
         framework()?;
         autoreleasepool(|_| {
             let class = AnyClass::get(c"ITLibrary")
@@ -392,18 +537,61 @@ mod native {
                 )
                 .with_detail(error.localizedDescription().to_string())
             })?;
-            let snapshot = read_library(&library);
+            let out = f(&library);
             // SAFETY: -[ITLibrary unloadData] (macOS 10.14+) drops what the
             // read pulled in, so the memory goes with the read.
             unsafe {
                 let _: () = msg_send![&*library, unloadData];
             }
-            Ok(snapshot)
+            Ok(out)
         })
     }
 
-    fn read_library(library: &AnyObject) -> MusicSnapshot {
-        let mut snapshot = MusicSnapshot::default();
+    pub fn read() -> AppResult<MusicSnapshot> {
+        with_library(|library| {
+            let mut files = std::collections::HashMap::new();
+            let (_, playlists) = walk(library, &mut |track, item| {
+                files.entry(track).or_insert_with(|| file_of(item));
+            });
+            MusicSnapshot { playlists, files }
+        })
+    }
+
+    pub fn read_export(detail: Detail) -> AppResult<LibraryExport> {
+        with_library(|library| {
+            let mut tracks = std::collections::BTreeMap::new();
+            let (library_id, playlists) = walk(library, &mut |track, item| {
+                if detail == Detail::Tracks {
+                    tracks.entry(track).or_insert_with(|| details_of(item));
+                }
+            });
+            LibraryExport { library_id, exported_at: rbl_core::time::now(), playlists, tracks }
+        })
+    }
+
+    pub fn library_bundle() -> Option<PathBuf> {
+        let out = std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.Music", "library-url"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let url = NSURL::URLWithString(&NSString::from_str(String::from_utf8(out.stdout).ok()?.trim()))?;
+        if !url.isFileURL() {
+            return None;
+        }
+        let path = PathBuf::from(url.path()?.to_string());
+        path.is_dir().then_some(path)
+    }
+
+    /// Every playlist the user sees, in Music's order: folders, playlists and
+    /// smart playlists, not the library itself, built-ins or Genius. Calls
+    /// `on_entry` with each entry's track persistent ID and media item.
+    /// Answers the library playlist's persistent ID and the playlists.
+    fn walk(library: &AnyObject, on_entry: &mut dyn FnMut(u64, &AnyObject)) -> (u64, Vec<MusicPlaylist>) {
+        let mut library_id = 0;
+        let mut out = Vec::new();
         // SAFETY: every message below is a read-only property of ITLibrary,
         // ITLibPlaylist, ITLibMediaEntity or ITLibMediaItem as the SDK
         // headers declare it, with the declared return type.
@@ -419,6 +607,7 @@ mod native {
                     msg_send![&*playlist, isMaster]
                 };
                 if primary {
+                    library_id = id;
                     continue;
                 }
                 let distinguished: usize = msg_send![&*playlist, distinguishedKind];
@@ -442,10 +631,10 @@ mod native {
                         let track: Retained<NSNumber> = msg_send![&*item, persistentID];
                         let track = track.unsignedLongLongValue();
                         items.push(track);
-                        snapshot.files.entry(track).or_insert_with(|| file_of(&item));
+                        on_entry(track, &item);
                     }
                 }
-                snapshot.playlists.push(MusicPlaylist {
+                out.push(MusicPlaylist {
                     id,
                     parent: parent.map(|p| p.unsignedLongLongValue()),
                     name: text(name),
@@ -454,7 +643,48 @@ mod native {
                 });
             }
         }
-        snapshot
+        (library_id, out)
+    }
+
+    fn details_of(item: &AnyObject) -> ExportTrack {
+        // SAFETY: ITLibMediaItem's, ITLibArtist's and ITLibAlbum's read-only
+        // properties, with the types the headers declare.
+        unsafe {
+            let title: Option<Retained<NSString>> = msg_send![item, title];
+            let artist: Option<Retained<AnyObject>> = msg_send![item, artist];
+            let artist: Option<Retained<NSString>> = artist.and_then(|a| msg_send![&*a, name]);
+            let album: Option<Retained<AnyObject>> = msg_send![item, album];
+            let (album_title, album_artist, disc): (Option<Retained<NSString>>, Option<Retained<NSString>>, usize) = match &album {
+                Some(a) => (msg_send![&**a, title], msg_send![&**a, albumArtist], msg_send![&**a, discNumber]),
+                None => (None, None, 0),
+            };
+            let genre: Option<Retained<NSString>> = msg_send![item, genre];
+            let year: usize = msg_send![item, year];
+            let track_number: usize = msg_send![item, trackNumber];
+            let comment: Option<Retained<NSString>> = msg_send![item, comments];
+            let duration: usize = msg_send![item, totalTime];
+            let rating: isize = msg_send![item, rating];
+            let computed: bool = msg_send![item, isRatingComputed];
+            let bpm: usize = msg_send![item, beatsPerMinute];
+            let plays: usize = msg_send![item, playCount];
+            ExportTrack {
+                title: text(title),
+                artist: text(artist),
+                album: text(album_title),
+                album_artist: text(album_artist),
+                genre: text(genre),
+                year: year as u64,
+                disc_number: disc as u64,
+                track_number: track_number as u64,
+                duration_ms: duration as u64,
+                rating: rating as i64,
+                rating_computed: computed,
+                comment: text(comment),
+                bpm: bpm as u64,
+                play_count: plays as u64,
+                path: file_of(item),
+            }
+        }
     }
 
     /// The local file of a media item, or `None` for one with no file here:
@@ -558,6 +788,14 @@ mod native {
 
     pub fn read() -> AppResult<MusicSnapshot> {
         Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
+    }
+
+    pub fn read_export(_detail: super::Detail) -> AppResult<super::LibraryExport> {
+        Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
+    }
+
+    pub fn library_bundle() -> Option<std::path::PathBuf> {
+        None
     }
 
     #[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value, reason = "the macOS twin can fail and keeps the callback")]

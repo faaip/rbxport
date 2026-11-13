@@ -34,6 +34,13 @@ mod new_library;
 mod diagnostics;
 mod explorer;
 mod itunes_link;
+#[cfg_attr(not(test), expect(dead_code, reason = "the Music writer that sends through it lands in phase 2 (docs/plans/music-app-live-link.md §8c)"))]
+mod music_firewall;
+mod music_backup;
+#[cfg_attr(not(test), expect(dead_code, reason = "shadow mode and the Music writer that send through it land in phase 2"))]
+mod music_sender;
+#[cfg_attr(not(test), expect(dead_code, reason = "the iTunes edit UI that plans through it lands in phase 2 (P4)"))]
+mod music_shadow;
 mod device_library;
 mod link;
 mod rx3_link;
@@ -727,6 +734,7 @@ pub fn run() {
             explorer::explorer_children,
             itunes_link::itunes_library,
             itunes_link::itunes_watch,
+            music_backup::itunes_backup,
             device_library::device_libraries,
             device_library::device_playlist_edit,
             device_library::device_playlist_add_files,

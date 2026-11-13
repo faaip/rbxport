@@ -613,6 +613,15 @@ The raw check refuses any `M` that isn't in this allowlist.
 - the 21,443 cloud-only entries would have to be found again by hand;
 - ratings and play counts can be restored from the bundle, but only with Sync Library off.
 
+### 5. Notes from building the read-only part of phase 2 (2026-11-13)
+
+- **Library identity (§8a item 1).** iTunesLibrary gives the library playlist the persistent ID `0000000000000005` on the user's real library. That looks fixed, so it cannot tell libraries apart. Identity must come from the Apple Event `persistent ID` of the library playlist or source (a read), cross-checked with Music's `library-url` and the inode of `Library.musicdb`.
+- **How the backup is checked (§8a item 16).** The playlist export is read through iTunesLibrary, not `export … as XML`. It is written, read back, and compared with a second iTunesLibrary read: every playlist's entries and parent. Music's own XML export stays a manual step before the sandbox (item 4b).
+- **Title, artist and album (§8a item 6).** The firewall allows these only for tracks in `files_stay_put`: outside Music's media folder, or with Keep Organized off. Until rbxport reads those, the set is empty and the three fields are refused.
+- **Reads** name only ids, names, classes and kinds (`ID`, `pPIS`, `pcls`, `pnam`, `pSpK`, `pSmt`, `pGns`, `pPlP`, `pKnd`), never artwork, lyrics or whole objects.
+- **A folder is empty** only when the Apple Event `whose parent` read and iTunesLibrary's parents agree on it.
+- **Before any change is sent (P4).** The sender for changes must re-check, right before sending, that Music is still the process the change was checked against (`CheckedChange::target`), as `send_read` does for reads.
+
 ## 8. Decided trade-offs and open questions
 
 **Q1 and Q2 are settled in §8c.**
