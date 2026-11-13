@@ -626,6 +626,13 @@ The raw check refuses any `M` that isn't in this allowlist.
   - steps: make a playlist in a folder; append one track at a time (always at the end); append a second copy; **remove only the second copy by its entry id** (spike 3 answered); remove an entry; rename; make a folder in a folder; move a playlist into it;
   - each step was checked right away, at 30 s and at 2 min, and nothing outside the sandbox changed;
   - step 11 found that `delete` also takes **one entry per event**, refusing a list with -1708. So a playlist delete (`DeletePlaylist`) is one event per entry, then the delete. The firewall now refuses lists in every change.
+- **Sandbox run 6 (2026-11-13), steps 11–20 clean; all 20 steps done.** The run resumed at step 11 and again at step 14, after a stray Enter counted as N, with nothing sent.
+  - Steps 11–12 removed entries one at a time until the playlist was empty. Steps 13–14 deleted the empty playlist, then the empty folder.
+  - **A deleted playlist stays deleted:** after step 13, Music was quit and reopened (a new process), and "sandbox A renamed" did not come back from iCloud.
+  - Step 15 added one file. The library went from 37064 to 37065 tracks, exactly one more, and the run then waited for the track's iCloud status to read uploaded or matched.
+  - Steps 16–18 made "sandbox B" and appended the new track and a dummy. Steps 19–20 set a rating (60) and a comment on dummy 1.
+  - Each step was checked right away, at 30 s and at 2 min, and nothing outside the sandbox changed. The library's track count never moved except at step 15.
+  - **Every change kind the firewall allows has now been sent for real once:** make, duplicate, delete of an entry, a playlist and a folder, set name, move, add, and set a track field. Library-track delete has never been sent and cannot be built.
 - **Music has no working `whose parent`,** and answers -1728 for `every track` of an empty playlist (2026-11-13). Both are worked around: parents are read one playlist at a time, and tracks are counted first.
 - **A folder is empty** only when the Apple Event `whose parent` read and iTunesLibrary's parents agree on it.
 - **Before any change is sent (P4).** The sender for changes must re-check, right before sending, that Music is still the process the change was checked against (`CheckedChange::target`), as `send_read` does for reads.
