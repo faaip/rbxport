@@ -560,17 +560,17 @@ impl Gate<'_> {
         Ok(())
     }
 
-    /// `duplicate {library tracks} to P`: appends references, nothing else.
+    /// `duplicate <one library track> to P`: appends a reference, nothing
+    /// else. One track per event: Music refuses a list here (-1708 / -10006,
+    /// 2026-11-13), so a list is not a shape rbxport sends.
     fn duplicate(&self, event: &AppleEvent) -> Result<(), Refusal> {
         let params = params(event, &[code::TO])?;
         let to = params.get(&code::TO).ok_or(Refusal::Shape("destination"))?;
         self.playlist_location(to)?;
         let direct = event.direct.as_ref().ok_or(Refusal::Shape("direct object"))?;
-        for item in items(direct)? {
-            let track = self.library_track_ref(item).ok_or(Refusal::Shape("duplicate source"))?;
-            if !self.facts.tracks.contains(&track) {
-                return Err(Refusal::UnknownTrack(track));
-            }
+        let track = self.library_track_ref(direct).ok_or(Refusal::Shape("duplicate source"))?;
+        if !self.facts.tracks.contains(&track) {
+            return Err(Refusal::UnknownTrack(track));
         }
         Ok(())
     }
@@ -786,9 +786,9 @@ pub mod build {
         event(code::CORE, code::DELETE, Some(one_or_list(refs)), vec![])
     }
 
-    pub fn append(library_playlist: i64, tracks: &[i64], to: i64) -> AppleEvent {
-        let refs = tracks.iter().map(|t| library_track(library_playlist, *t)).collect();
-        event(code::CORE, code::DUPLICATE, Some(one_or_list(refs)), vec![(code::TO, user_playlist(to))])
+    /// Appends one track: Music takes one per `duplicate`.
+    pub fn append(library_playlist: i64, track: i64, to: i64) -> AppleEvent {
+        event(code::CORE, code::DUPLICATE, Some(library_track(library_playlist, track)), vec![(code::TO, user_playlist(to))])
     }
 
     pub fn delete_empty_playlist(id: i64) -> AppleEvent {
@@ -1259,8 +1259,8 @@ mod tests {
         let events = vec![
             build::remove_entries(HOUSE, &[202]),
             build::remove_entries(HOUSE, &[201, 203]),
-            build::append(LIB_PLAYLIST, &[1003, 1004], HOUSE),
-            build::append(LIB_PLAYLIST, &[1005], EMPTY),
+            build::append(LIB_PLAYLIST, 1003, HOUSE),
+            build::append(LIB_PLAYLIST, 1005, EMPTY),
             build::delete_empty_playlist(EMPTY),
             build::delete_empty_folder(EMPTY_FOLDER),
             build::make(USER_PLAYLIST, "New", None),
@@ -1427,9 +1427,12 @@ mod tests {
         // duplicate: a playlist or source as the source, or to anything but a writable playlist.
         refuses(&event(CORE, DUPLICATE, Some(build::user_playlist(HOUSE)), vec![(TO, build::user_playlist(EMPTY))]));
         refuses(&event(CORE, DUPLICATE, Some(build::library_track(LIB_PLAYLIST, 1001)), vec![(TO, by_id(LIBRARY_PLAYLIST, LIB_PLAYLIST, Desc::Null))]));
-        refuses(&build::append(LIB_PLAYLIST, &[1001], SMART));
-        refuses(&build::append(LIB_PLAYLIST, &[1001], DJ));
-        refuses(&build::append(LIB_PLAYLIST, &[9999], HOUSE));
+        refuses(&build::append(LIB_PLAYLIST, 1001, SMART));
+        refuses(&build::append(LIB_PLAYLIST, 1001, DJ));
+        refuses(&build::append(LIB_PLAYLIST, 9999, HOUSE));
+        // A list of tracks: Music refuses it, and so does the check.
+        let list = Desc::List(vec![build::library_track(LIB_PLAYLIST, 1003), build::library_track(LIB_PLAYLIST, 1004)]);
+        assert_eq!(refuses(&event(CORE, DUPLICATE, Some(list), vec![(TO, build::user_playlist(HOUSE))])), Refusal::Shape("duplicate source"));
         refuses(&event(CORE, DUPLICATE, Some(build::library_track(LIB_PLAYLIST, 1001)), vec![]));
         refuses(&event(CORE, DUPLICATE, Some(build::entry(HOUSE, 201)), vec![(TO, build::user_playlist(EMPTY))]));
         // move: folders stay put; only into a writable folder.
@@ -1642,7 +1645,7 @@ mod tests {
         let ctx = context(&facts);
         let valid = [
             build::remove_entries(HOUSE, &[201, 203]),
-            build::append(LIB_PLAYLIST, &[1003], HOUSE),
+            build::append(LIB_PLAYLIST, 1003, HOUSE),
             build::delete_empty_playlist(EMPTY),
             build::delete_empty_folder(EMPTY_FOLDER),
             build::make(USER_PLAYLIST, "New", Some(DJ)),

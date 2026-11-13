@@ -31,7 +31,7 @@ use crate::music_firewall::{build, check_change, check_read, AppleEvent, Context
 use crate::music_shadow::{plan, read_facts, Ids, Known, Outcome, RealMusic};
 
 /// The events the run sends.
-const STEPS: usize = 17;
+const STEPS: usize = 19;
 
 /// The artist every dummy track has.
 pub const SANDBOX_ARTIST: &str = "rbxport sandbox";
@@ -517,16 +517,19 @@ fn sandbox_run() {
     );
     let a = Run::made(&reply);
     // 2–3. Append three dummies, then the first again: always at the end?
-    run.step(
-        "append dummies 1–3 to sandbox A",
-        0,
-        |f, ids| build::append(f.library_playlist, &[ids.tracks[&d[0]], ids.tracks[&d[1]], ids.tracks[&d[2]]], ids.playlists[&a]),
-        |e| entries_of(e, a) == Some(vec![d[0], d[1], d[2]]),
-    );
+    // One track per event: Music refuses a list.
+    for n in 0..3 {
+        run.step(
+            &format!("append dummy {} to sandbox A", n + 1),
+            0,
+            |f, ids| build::append(f.library_playlist, ids.tracks[&d[n]], ids.playlists[&a]),
+            |e| entries_of(e, a) == Some(d[..=n].to_vec()),
+        );
+    }
     run.step(
         "append dummy 1 again: a second copy, at the end",
         0,
-        |f, ids| build::append(f.library_playlist, &[ids.tracks[&d[0]]], ids.playlists[&a]),
+        |f, ids| build::append(f.library_playlist, ids.tracks[&d[0]], ids.playlists[&a]),
         |e| entries_of(e, a) == Some(vec![d[0], d[1], d[2], d[0]]),
     );
     // 4. Spike 3: remove only the second copy.
@@ -614,14 +617,14 @@ fn sandbox_run() {
     run.step(
         "append dummy 13 to sandbox B",
         0,
-        |f, ids| build::append(f.library_playlist, &[ids.tracks[&new]], ids.playlists[&b]),
+        |f, ids| build::append(f.library_playlist, ids.tracks[&new], ids.playlists[&b]),
         |e| entries_of(e, b) == Some(vec![new]),
     );
     // 15. Dummy 1 into B, so it is in a ticked playlist and its details may be set.
     run.step(
         "append dummy 1 to sandbox B",
         0,
-        |f, ids| build::append(f.library_playlist, &[ids.tracks[&d[0]]], ids.playlists[&b]),
+        |f, ids| build::append(f.library_playlist, ids.tracks[&d[0]], ids.playlists[&b]),
         |e| entries_of(e, b) == Some(vec![new, d[0]]),
     );
     // 16–17. Details on a dummy.

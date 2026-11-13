@@ -208,6 +208,11 @@ mod native {
             -1,
             0,
         );
+        // The attributes AppleScript sends with every event: no subject, and
+        // its default considerations. Music handled `duplicate` worse without
+        // them (-1708 where AppleScript got -10006, 2026-11-13).
+        out.setAttributeDescriptor_forKeyword(&NSAppleEventDescriptor::nullDescriptor(), os(*b"subj"));
+        out.setAttributeDescriptor_forKeyword(&NSAppleEventDescriptor::descriptorWithInt32(65_536), os(*b"csig"));
         if let Some(direct) = &event.direct {
             let direct = encode(direct)?;
             out.setParamDescriptor_forKeyword(&direct, os(DIRECT));
@@ -358,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_built_event_carries_its_parameters_and_its_one_target() {
-        let event = ops::append(2, &[1001, 1002], 11);
+        let event = ops::append(2, 1001, 11);
         let built = build(&event, MusicProcess { pid: 4242, launched_ms: 1 }).unwrap();
         assert_eq!(built.eventClass(), u32::from_be_bytes(CORE));
         assert_eq!(built.eventID(), u32::from_be_bytes(DUPLICATE));
@@ -371,6 +376,10 @@ mod tests {
         assert_eq!(decoded, event);
         let target = built.attributeDescriptorForKeyword(u32::from_be_bytes(*b"addr")).unwrap();
         assert_eq!(target.descriptorType(), u32::from_be_bytes(*b"kpid"));
+        // AppleScript's attributes, as Music expects them.
+        let subject = built.attributeDescriptorForKeyword(u32::from_be_bytes(*b"subj")).unwrap();
+        assert_eq!(subject.descriptorType(), u32::from_be_bytes(*b"null"));
+        assert_eq!(built.attributeDescriptorForKeyword(u32::from_be_bytes(*b"csig")).unwrap().int32Value(), 65_536);
     }
 
     /// A change that passed the firewall can be described, bound to the

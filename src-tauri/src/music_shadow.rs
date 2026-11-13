@@ -639,7 +639,7 @@ mod tests {
         }
         if let Some(track) = tracks.first() {
             let track = ids.tracks[track];
-            planned.push(plan(&music, &facts, &ids, "append its first track again", &build::append(facts.library_playlist, &[track], id)));
+            planned.push(plan(&music, &facts, &ids, "append its first track again", &build::append(facts.library_playlist, track, id)));
             planned.push(plan(
                 &music,
                 &facts,
