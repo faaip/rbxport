@@ -109,6 +109,9 @@ pub enum FolderEntry {
 #[derive(Debug, Default)]
 pub struct FolderView {
     pub entries: Vec<FolderEntry>,
+    /// For each entry, its place in the list of files the view was opened
+    /// with: which listed file it shows, however the view is sorted.
+    pub origin: Vec<usize>,
     files: Vec<LooseFile>,
     /// True when the listing was cut at its cap, so the caller can say so.
     pub truncated: bool,
@@ -249,10 +252,13 @@ impl Library {
             }
         }
 
+        // Each entry with its place in `files`, carried through the filter and
+        // the sort, so a caller can tell which listed file a row came from.
+        let mut tagged: Vec<(FolderEntry, usize)> = view.entries.drain(..).enumerate().map(|(at, entry)| (entry, at)).collect();
         let query = fold(spec.query.trim());
         if !query.is_empty() {
             let files = &view.files;
-            view.entries.retain(|entry| match *entry {
+            tagged.retain(|(entry, _)| match *entry {
                 FolderEntry::Track(row) => self.row_matches_in(row, &query, field),
                 FolderEntry::File(index) => {
                     files.get(index).is_some_and(|file| {
@@ -284,7 +290,7 @@ impl Library {
                     // which is first.
                     FolderEntry::File(_) => 0,
                 };
-                view.entries.sort_by_key(key);
+                tagged.sort_by_key(|(entry, _)| key(entry));
             }
             SortColumn::KeyCamelot => {
                 let key = |entry: &FolderEntry| match *entry {
@@ -293,31 +299,30 @@ impl Library {
                     // is last for a key.
                     FolderEntry::File(_) => u32::MAX,
                 };
-                view.entries.sort_by_key(key);
+                tagged.sort_by_key(|(entry, _)| key(entry));
             }
             SortColumn::Key => {
                 let name = |entry: &FolderEntry| match *entry {
                     FolderEntry::Track(row) => self.key_name(row),
                     FolderEntry::File(_) => "",
                 };
-                view.entries.sort_by(|a, b| crate::key::cmp_names(name(a), name(b)));
+                tagged.sort_by(|(a, _), (b, _)| crate::key::cmp_names(name(a), name(b)));
             }
             // Only this folder's files are read, not the whole library's.
             SortColumn::FileCreated => {
                 let files = &view.files;
-                let mut keyed: Vec<(Option<i64>, FolderEntry)> = view
-                    .entries
+                let mut keyed: Vec<(Option<i64>, (FolderEntry, usize))> = tagged
                     .iter()
-                    .map(|&entry| {
+                    .map(|&(entry, at)| {
                         let created = match entry {
                             FolderEntry::Track(row) => self.file_created(row),
                             FolderEntry::File(index) => files.get(index).and_then(|f| crate::file_time::created_secs(&f.path)),
                         };
-                        (created, entry)
+                        (created, (entry, at))
                     })
                     .collect();
                 keyed.sort_by_key(|&(created, _)| created);
-                view.entries = keyed.into_iter().map(|(_, entry)| entry).collect();
+                tagged = keyed.into_iter().map(|(_, tagged)| tagged).collect();
             }
             column => {
                 let files = &view.files;
@@ -338,18 +343,18 @@ impl Library {
                     SortColumn::DateAdded | SortColumn::ReleaseDate | SortColumn::DateCreated => text.to_owned(),
                     _ => fold(text),
                 };
-                let mut keyed: Vec<(String, FolderEntry)> = view
-                    .entries
+                let mut keyed: Vec<(String, (FolderEntry, usize))> = tagged
                     .iter()
-                    .map(|entry| (folded(key(entry)), *entry))
+                    .map(|&(entry, at)| (folded(key(&entry)), (entry, at)))
                     .collect();
                 keyed.sort_by(|a, b| a.0.cmp(&b.0));
-                view.entries = keyed.into_iter().map(|(_, entry)| entry).collect();
+                tagged = keyed.into_iter().map(|(_, tagged)| tagged).collect();
             }
         }
         if spec.descending {
-            view.entries.reverse();
+            tagged.reverse();
         }
+        (view.entries, view.origin) = tagged.into_iter().unzip();
         view
     }
 
@@ -438,6 +443,27 @@ mod tests {
         assert_eq!(view.entries, [FolderEntry::Track(1), FolderEntry::File(1), FolderEntry::Track(0), FolderEntry::File(0)]);
         let down = lib.open_folder(listed(&["zzz.mp3", "Café Del Mar.mp3", "bbb.mp3", "zebra.mp3"]), &spec(SortColumn::Title, true, ""));
         assert_eq!(down.entries, [FolderEntry::File(0), FolderEntry::Track(0), FolderEntry::File(1), FolderEntry::Track(1)]);
+    }
+
+    /// Copies of one file keep their listing order among themselves under
+    /// every sort, reverse it when descending, and each row knows which
+    /// listed file it shows (`origin`), as the iTunes section's Remove needs.
+    #[test]
+    fn copies_of_one_file_keep_their_order_and_reverse_when_descending() {
+        let lib = library();
+        let files = || listed(&["dup.mp3", "zebra.mp3", "dup.mp3", "Café Del Mar.mp3", "dup.mp3"]);
+        for column in [SortColumn::TrackNo, SortColumn::Title, SortColumn::Bpm, SortColumn::Key, SortColumn::FileCreated, SortColumn::Artist] {
+            let up = lib.open_folder(files(), &spec(column, false, ""));
+            let copies: Vec<_> = up.entries.iter().filter(|e| matches!(e, FolderEntry::File(_))).copied().collect();
+            assert_eq!(copies, [FolderEntry::File(0), FolderEntry::File(1), FolderEntry::File(2)], "{column:?}");
+            let down = lib.open_folder(files(), &spec(column, true, ""));
+            let copies: Vec<_> = down.entries.iter().filter(|e| matches!(e, FolderEntry::File(_))).copied().collect();
+            assert_eq!(copies, [FolderEntry::File(2), FolderEntry::File(1), FolderEntry::File(0)], "{column:?}");
+            // Each row says which listed file it shows: the copies are at 0, 2 and 4.
+            let origins: Vec<usize> = down.entries.iter().zip(&down.origin).filter(|(e, _)| matches!(e, FolderEntry::File(_))).map(|(_, at)| *at).collect();
+            assert_eq!(origins, [4, 2, 0], "{column:?}");
+            assert_eq!(down.origin.len(), down.entries.len());
+        }
     }
 
     #[test]

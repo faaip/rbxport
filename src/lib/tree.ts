@@ -326,7 +326,7 @@ export function sourceOf(nodes: readonly TreeNode[], selectedId: string | null):
 }
 
 /** Whether a node belongs to the iTunes section: its heading or a Music.app list. */
-export function isItunesKind(kind: TreeNode["kind"]): boolean {
+export function isItunesKind(kind: TreeNode["kind"]): kind is "itunes" | "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist" {
   return kind === "itunes" || isItunesList(kind) || kind === "itunesFolder";
 }
 

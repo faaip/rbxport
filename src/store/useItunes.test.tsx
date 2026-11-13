@@ -32,6 +32,7 @@ vi.mock("@/ipc/client", () => ({
       held.calls.push(`library:${reload}`);
       return Promise.resolve({ generation: 1, nodes: [] });
     },
+    itunesLinkOpen: (ticks: string[]) => Promise.resolve({ mode: "readOnly", ticks, paused: false, alerts: [], journal: "" }),
     itunesWatch: (on: boolean) => {
       held.calls.push(`watch:${on}`);
       return Promise.resolve(on && held.heard);

@@ -1105,6 +1105,32 @@ export interface Backend {
   itunesWatch(on: boolean): Promise<boolean>;
   /** A change in Music was read; the payload is the new generation. */
   onItunesChanged(listener: (generation: number) => void): () => void;
+  /**
+   * Opens the iTunes link's own store when the section is turned on. The
+   * first time, it is made from the window's old ticks (`legacyTicks`);
+   * after that the backend's ticks are the only ones.
+   */
+  itunesLinkOpen(legacyTicks: readonly string[]): Promise<MusicLinkState>;
+  /** The link's state now, as a read of Music may have changed its alerts. */
+  itunesLinkState(): Promise<MusicLinkState>;
+  itunesSetTicks(ticks: readonly string[]): Promise<MusicLinkState>;
+  /** Shadow mode asks Music which library is open and records it. */
+  itunesSetMode(mode: MusicLinkState["mode"]): Promise<MusicLinkState>;
+  /** Pause iTunes Edits: refuses every edit until unpaused. */
+  itunesPause(on: boolean): Promise<MusicLinkState>;
+  /** That Was Me: clears a shrink alert. */
+  itunesClearAlert(id: string): Promise<MusicLinkState>;
+  /** One edit, checked and logged (shadow mode). Nothing is sent to Music. */
+  itunesEdit(request: MusicEditRequest): Promise<MusicEditReport>;
+  /** Reveals the iTunes edit log in Finder. */
+  itunesShowLog(): Promise<void>;
+  /** The entries of every row showing one of `ids` in an open single-playlist iTunes view. */
+  itunesViewEntries(viewId: number, ids: readonly string[]): Promise<MusicViewEntries>;
+  /**
+   * What each dragged track (collection id or `file:` id) is in Music, and
+   * whether `playlist` (a node id) already holds it.
+   */
+  itunesMatchTracks(ids: readonly string[], playlist: string | null): Promise<MusicTrackMatch[]>;
 
   /**
    * The libraries on a stick, Device Library first, each with its playlist
@@ -2229,6 +2255,8 @@ export interface MusicNode {
   count: number;
   /** Entries without one (Apple Music catalog, not downloaded), left out of the view. */
   notDownloaded: number;
+  /** What an edit of this node must still find in Music. Sent back as is. */
+  expected: MusicExpected | null;
 }
 
 /** Music.app's library as the iTunes section reads it. */
@@ -2237,6 +2265,94 @@ export interface MusicLibrary {
   generation: number;
   /** Depth first, in Music's order. */
   nodes: MusicNode[];
+  /** What an edit at Music's top level must still find. */
+  top?: MusicExpected | null;
+}
+
+/**
+ * The state an iTunes edit was asked from, which Music must still hold when
+ * the edit is checked (docs/plans/music-app-live-link.md §9.2). Ids are
+ * persistent IDs in hex, without the `music:` of a node id.
+ */
+export type MusicExpected =
+  | { kind: "playlist"; id: string; name: string; parent: string | null; count: number; order: string }
+  | { kind: "folder"; id: string; name: string; parent: string | null; children: string[] }
+  | { kind: "top"; children: string[] };
+
+/** One entry of a Music playlist: its place among all its entries, and its track. */
+export interface MusicEntry {
+  position: number;
+  track: string;
+}
+
+/** One edit of Music's playlists. */
+export type MusicEdit =
+  | { kind: "append"; playlist: string; tracks: string[] }
+  | { kind: "remove"; playlist: string; entries: MusicEntry[] }
+  | { kind: "createPlaylist"; parent: string | null; name: string }
+  | { kind: "createFolder"; parent: string | null; name: string }
+  | { kind: "rename"; id: string; name: string }
+  | { kind: "move"; id: string; into: string }
+  | { kind: "deletePlaylist"; id: string }
+  | { kind: "deleteFolder"; id: string };
+
+export interface MusicEditRequest {
+  /** Unique per request: one sent twice is refused. */
+  request: string;
+  edit: MusicEdit;
+  /** One per object the edit touches; a Create's is its parent's (or the top's). */
+  expected: MusicExpected[];
+  confirmed?: { count: number; typedName?: string | null } | null;
+}
+
+export type MusicEditVerdict =
+  /** Shadow mode: every check ran; nothing was sent. */
+  | { kind: "checked"; sound: boolean }
+  | { kind: "refused"; reason: string }
+  /** Confirm `count` first; `typed` asks for the playlist's name to be typed. */
+  | { kind: "needsConfirmation"; count: number; typed: boolean; text: string };
+
+export interface MusicEditReport {
+  what: string;
+  verdict: MusicEditVerdict;
+  checks: { name: string; passed: boolean; detail: string }[];
+  events: {
+    what: string;
+    aeprint: string;
+    check: { Ok: null } | { Err: string };
+    outcome: "matched" | "mismatch" | "unverified" | "dependsOnEarlier";
+  }[];
+  journal: string;
+}
+
+/** A ticked playlist that lost many entries, or vanished, in Music. */
+export interface MusicShrinkAlert {
+  id: string;
+  name: string;
+  before: number;
+  after: number | null;
+}
+
+/** The iTunes link's own state, held by the backend. */
+export interface MusicLinkState {
+  /** `shadow`: edits are checked and logged, never sent. */
+  mode: "readOnly" | "shadow";
+  /** Ticked node ids (`music:…`). */
+  ticks: string[];
+  paused: boolean;
+  alerts: MusicShrinkAlert[];
+  journal: string;
+}
+
+/** What a dragged track is in Music. */
+export type MusicTrackMatch = { kind: "track"; id: string; held: boolean } | { kind: "missing" } | { kind: "ambiguous" };
+
+/** The entries some rows of an open iTunes playlist show, and the state it was drawn from. */
+export interface MusicViewEntries {
+  expected: MusicExpected;
+  entries: MusicEntry[];
+  /** Selected tracks the playlist holds more than once: every copy is in `entries`. */
+  repeated: number;
 }
 
 /** `ParentID` of a playlist or folder at the top of the tree. */

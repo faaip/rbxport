@@ -74,6 +74,10 @@ import { MyTagPanel } from "@/views/browser/MyTagPanel";
 import { columnContextFor, useColumns, type ColumnContext } from "@/store/useColumns";
 import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
+import { useItunesEditing } from "@/store/useItunesEditing";
+import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
+import type { ConfirmLabels } from "@/ipc/confirmHost";
+import { TypedConfirm } from "@/views/tree/TypedConfirm";
 import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
 import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
 import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
@@ -1192,18 +1196,62 @@ function AppBody() {
     [tree, report, refuse, analysisPrefs.auto, analysis, jobs, t, resolveDuplicates],
   );
 
+  // Music's own playlists, edited through the iTunes link: checked and
+  // logged in shadow mode, never sent (docs/plans/music-app-live-link.md §9).
+  const confirmItunes = useCallback(
+    async (message: string, labels: ConfirmLabels) => (await getBackend()).confirm(message, { ...labels, yes: t(labels.yes), no: t(labels.no) }),
+    [t],
+  );
+  const itunesEdit = useItunesEditing({
+    itunes, report, refuse, ask: confirmItunes, askDuplicates,
+    untitled: { playlist: t("Untitled Playlist"), folder: t("Untitled Folder") },
+  });
+  /** The open list is one of Music's playlists, and edits to it are checked. */
+  const itunesPlaylistEditable = itunesEdit.editing && selectedNode?.kind === "itunesPlaylist";
+  const itunesFolders = useMemo(
+    () => itunes.nodes.filter((n) => n.kind === "itunesFolder").map((n) => ({ id: n.id, name: n.name })),
+    [itunes.nodes],
+  );
+  const itunesMenu = useCallback((node: TreeNode): ItunesMenuOptions => {
+    const link = itunes.link;
+    const parentOf = itunes.library?.nodes.find((n) => n.id === node.id)?.parentId ?? "";
+    return {
+      editing: itunesEdit.editing && !itunesEdit.busy,
+      paused: link?.paused === true,
+      folders: itunesFolders.filter((f) => f.id !== parentOf && f.id !== node.id),
+      alerts: (link?.alerts ?? []).map((a) => ({ id: `music:${a.id}`, name: a.name })),
+      emptyFolder: !(itunes.library?.nodes.some((n) => n.parentId === node.id) ?? true),
+    };
+  }, [itunes.link, itunes.library, itunesEdit.editing, itunesEdit.busy, itunesFolders]);
+  const onItunesAction = useCallback((action: ItunesTreeAction, node: TreeNode) => {
+    if (action.startsWith("itunesMoveTo:")) itunesEdit.moveTo(node, action.slice("itunesMoveTo:".length));
+    else if (action.startsWith("itunesThatWasMe:")) itunesEdit.clearAlert(action.slice("itunesThatWasMe:".length));
+    else if (action === "itunesNewPlaylist") itunesEdit.newPlaylist(node, false);
+    else if (action === "itunesNewFolder") itunesEdit.newPlaylist(node, true);
+    else if (action === "itunesDelete") itunesEdit.remove(node);
+    else if (action === "itunesShowLog") itunesEdit.showLog();
+    else if (action === "itunesPause") itunesEdit.pause(true);
+    else if (action === "itunesResume") itunesEdit.pause(false);
+  }, [itunesEdit]);
+
   const addDraggedTo = useCallback(
     (playlistId: string) => {
       const ids = draggedTracks?.ids;
       setDraggedTracks(null);
       if (!ids || ids.length === 0) return;
+      // Music's own playlists: Library Protection guards the library, not
+      // Music (R17), so it does not refuse these.
+      if (playlistId.startsWith("music:")) {
+        itunesEdit.append(playlistId, ids);
+        return;
+      }
       if (advancedPrefs.protectLibrary) {
         refuse(refusal(true));
         return;
       }
       addTracksTo(playlistId, ids);
     },
-    [draggedTracks, refuse, advancedPrefs.protectLibrary, addTracksTo],
+    [draggedTracks, refuse, advancedPrefs.protectLibrary, addTracksTo, itunesEdit],
   );
 
   // Preferences › Playlists' Ask me for a dropped folder whose name a list
@@ -3433,6 +3481,10 @@ function AppBody() {
           onOpenSync={openSyncManager}
           onChooseItunesPlaylists={() => setChoosingItunes(true)}
           onReloadItunes={itunes.reload}
+          itunesMenu={itunesMenu}
+          onItunesAction={onItunesAction}
+          onItunesRename={itunesEdit.rename}
+          itunesDroppable={itunesEdit.editing}
           onCreateSmartPlaylist={createSmartPlaylistIn}
           onEditSmartPlaylist={editSmartPlaylist}
           onAddArtwork={addPlaylistArtwork}
@@ -3486,6 +3538,7 @@ function AppBody() {
           onShowInformation={showInformation}
           onShowInFinder={revealTrack}
           onRemoveFromPlaylist={removeFromPlaylist}
+          onRemoveFromItunes={itunesPlaylistEditable ? itunesEdit.removeTracks : undefined}
           onRemoveFromHistory={removeFromHistory}
           onResetPlayCount={resetPlayCount}
           onConvertMemoryCues={convertMemoryCues}
@@ -3512,7 +3565,7 @@ function AppBody() {
           onSelectedRow={setSelectedRow}
           onDragTracks={setDraggedTracks}
           dragging={draggedTracks !== null}
-          onDropTracks={selectedNode?.kind === "playlist" ? addDraggedTo : undefined}
+          onDropTracks={selectedNode?.kind === "playlist" || itunesPlaylistEditable ? addDraggedTo : undefined}
           onDragError={refuse}
           onDropFiles={importDroppedFilesIntoOpen}
           players={deckCount(layout)}
@@ -3686,13 +3739,22 @@ function AppBody() {
         <ChoosePlaylists
           library={itunes.library}
           problem={itunes.problem}
-          ticked={viewPrefs.itunesPlaylists}
-          onSave={(itunesPlaylists) => {
-            prefs.update("view", { itunesPlaylists });
-            setChoosingItunes(false);
+          ticked={itunes.link?.ticks ?? []}
+          mode={itunes.link?.mode ?? "readOnly"}
+          onSave={(ticks, mode) => {
+            void (async () => {
+              if (!(await itunesEdit.setTicks(ticks))) return;
+              // Shadow mode asks Music which library is open; if that fails
+              // (Music closed, access declined) the dialog stays to try again.
+              if (mode !== itunes.link?.mode && !(await itunesEdit.setMode(mode))) return;
+              setChoosingItunes(false);
+            })();
           }}
           onCancel={() => setChoosingItunes(false)}
         />
+      ) : null}
+      {itunesEdit.typedPrompt ? (
+        <TypedConfirm prompt={itunesEdit.typedPrompt} />
       ) : null}
       {/* Before Preferences, so the import preferences it opens are drawn over it. */}
       {syncOpen ? (

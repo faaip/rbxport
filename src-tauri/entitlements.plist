@@ -27,5 +27,14 @@
   -->
   <key>com.apple.security.files.user-selected.read-write</key>
   <true/>
+
+  <!--
+    The iTunes section's edits are checked by asking Music about its
+    playlists through Apple Events; the hardened runtime refuses them without
+    this. It prompts nothing by itself: macOS asks only when rbxport first
+    sends Music an event (docs/plans/music-app-live-link.md §8a item 23).
+  -->
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
 </dict>
 </plist>

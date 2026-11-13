@@ -43,6 +43,7 @@ mod music_sender;
 mod music_shadow;
 #[cfg(all(test, target_os = "macos"))]
 mod music_sandbox;
+mod music_link;
 mod device_library;
 mod link;
 mod rx3_link;
@@ -737,6 +738,16 @@ pub fn run() {
             itunes_link::itunes_library,
             itunes_link::itunes_watch,
             music_backup::itunes_backup,
+            itunes_link::itunes_view_entries,
+            itunes_link::itunes_match_tracks,
+            music_link::app::itunes_link_open,
+            music_link::app::itunes_link_state,
+            music_link::app::itunes_set_ticks,
+            music_link::app::itunes_set_mode,
+            music_link::app::itunes_pause,
+            music_link::app::itunes_clear_alert,
+            music_link::app::itunes_edit,
+            music_link::app::itunes_show_log,
             device_library::device_libraries,
             device_library::device_playlist_edit,
             device_library::device_playlist_add_files,

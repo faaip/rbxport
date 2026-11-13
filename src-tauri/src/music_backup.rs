@@ -368,22 +368,27 @@ pub struct MusicBackupDto {
 /// One Music backup at a time.
 static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Takes a Music backup of the running library into `root`, one at a time.
+pub fn take(root: &Path) -> AppResult<(PathBuf, Manifest)> {
+    let _one = match RUNNING.try_lock() {
+        Ok(held) => held,
+        // A backup that failed by panicking is over.
+        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(AppError::new(ErrorKind::Conflict, "A Music backup is already running."));
+        }
+    };
+    let read = crate::itunes_link::read_export;
+    let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
+    create_in(root, &sources)
+}
+
 /// Takes a Music backup now, in the library backups' destination.
 #[tauri::command]
 pub async fn itunes_backup(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> AppResult<MusicBackupDto> {
     let destination = root(&state.backup_destination());
     crate::commands::blocking("itunes_backup", move || {
-        let _one = match RUNNING.try_lock() {
-            Ok(held) => held,
-            // A backup that failed by panicking is over.
-            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(AppError::new(ErrorKind::Conflict, "A Music backup is already running."));
-            }
-        };
-        let read = crate::itunes_link::read_export;
-        let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
-        let (path, manifest) = create_in(&destination, &sources)?;
+        let (path, manifest) = take(&destination)?;
         let (bundle_copied, mut note) = match &manifest.bundle {
             BundleOutcome::Copied { .. } => (true, None),
             BundleOutcome::Skipped { reason } => (false, Some(format!("The library bundle was not copied: {reason}."))),

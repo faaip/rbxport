@@ -425,18 +425,83 @@ export function shortcutMenu(): readonly MenuRow<ShortcutAction>[] {
   return [{ label: "Delete Shortcut", action: "deleteShortcut" }];
 }
 
-export type ItunesTreeAction = "itunesChoose" | "itunesReload";
+export type ItunesTreeAction =
+  | "itunesChoose" | "itunesReload"
+  | "itunesNewPlaylist" | "itunesNewFolder" | "itunesRename" | "itunesDelete"
+  | `itunesMoveTo:${string}`
+  | "itunesShowLog" | "itunesPause" | "itunesResume"
+  | `itunesThatWasMe:${string}`;
+
+/** What the iTunes menus offer: edits only while the link checks them (shadow mode). */
+export interface ItunesMenuOptions {
+  editing?: boolean;
+  paused?: boolean;
+  /** Ticked folders a playlist can be moved into. */
+  folders?: readonly MenuTarget[];
+  /** Playlists under a shrink alert, which That Was Me clears. */
+  alerts?: readonly MenuTarget[];
+  /** A folder with nothing in it, as rbxport last read: only that can be deleted. */
+  emptyFolder?: boolean;
+}
 
 /**
- * Right-clicking the iTunes heading. rekordbox's own iTunes node offers
- * "Reload iTunes Library" [static: rekordbox 6.8.5 strings]; Choose Playlists
- * is this app's, since only the playlists ticked there are shown.
+ * Right-clicking the iTunes heading, or one of Music's folders or playlists.
+ * rekordbox's own iTunes node offers "Reload iTunes Library" [static:
+ * rekordbox 6.8.5 strings]; Choose Playlists is this app's, since only the
+ * playlists ticked there are shown. The edits are this app's too
+ * (docs/plans/music-app-live-link.md §9.2); smart playlists take none.
  */
-export function itunesTreeMenu(): readonly MenuRow<ItunesTreeAction>[] {
+export function itunesTreeMenu(
+  kind: "itunes" | "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist" = "itunes",
+  options: ItunesMenuOptions = {},
+): readonly MenuRow<ItunesTreeAction>[] {
+  const { editing = false, paused = false, folders = [], alerts = [], emptyFolder = false } = options;
+  const create: MenuRow<ItunesTreeAction>[] = [
+    { label: "Create New Playlist", action: "itunesNewPlaylist" },
+    { label: "Create New Folder", action: "itunesNewFolder" },
+  ];
+  if (kind === "itunes") {
+    const rows: MenuRow<ItunesTreeAction>[] = [
+      { label: "Choose Playlists…", action: "itunesChoose" },
+      SEPARATOR,
+      { label: "Reload iTunes Library", action: "itunesReload" },
+    ];
+    if (alerts.length > 0) {
+      rows.push(SEPARATOR, {
+        label: "That Was Me",
+        action: null,
+        submenu: true,
+        items: alerts.map((a) => ({ label: a.name, action: `itunesThatWasMe:${a.id}` as const })),
+      });
+    }
+    if (editing) {
+      rows.push(SEPARATOR, ...create, SEPARATOR, { label: "Show iTunes Edit Log", action: "itunesShowLog" });
+    }
+    // A paused link can always be resumed, whatever the mode.
+    if (editing || paused) {
+      rows.push(paused ? { label: "Resume iTunes Edits", action: "itunesResume" } : { label: "Pause iTunes Edits", action: "itunesPause" });
+    }
+    return rows;
+  }
+  if (!editing || kind === "itunesSmartPlaylist") return [];
+  if (kind === "itunesFolder") {
+    return [
+      ...create,
+      SEPARATOR,
+      { label: "Rename", action: "itunesRename" },
+      { label: "Delete Folder", action: emptyFolder ? "itunesDelete" : null },
+    ];
+  }
   return [
-    { label: "Choose Playlists…", action: "itunesChoose" },
+    { label: "Rename", action: "itunesRename" },
+    {
+      label: "Move To Folder",
+      action: null,
+      submenu: true,
+      items: folders.map((f) => ({ label: f.name, action: `itunesMoveTo:${f.id}` as const })),
+    },
     SEPARATOR,
-    { label: "Reload iTunes Library", action: "itunesReload" },
+    { label: "Delete Playlist", action: "itunesDelete" },
   ];
 }
 

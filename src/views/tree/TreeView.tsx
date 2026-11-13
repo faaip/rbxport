@@ -13,9 +13,9 @@ import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import styles from "./TreeView.module.css";
 import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SmartListIcon } from "@/components/icons";
 import { ContextMenu } from "@/components/ContextMenu";
-import { deviceTreeMenu, itunesTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
+import { deviceTreeMenu, itunesTreeMenu, treeMenu, type ItunesMenuOptions, type ItunesTreeAction, type MenuTarget } from "@/lib/contextMenus";
 import {
-  branchIds, childrenOf, containerOf, emptySources, isItunesList, newlyClosed, nodesForSource, sourceOf,
+  branchIds, childrenOf, containerOf, emptySources, isItunesKind, isItunesList, newlyClosed, nodesForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
 } from "@/lib/tree";
 import { SourceRail } from "./SourceRail";
@@ -370,6 +370,7 @@ const Row = memo(function Row({
 /** The tree kinds a right-click opens a menu over. */
 const MENU_KINDS: ReadonlySet<TreeNode["kind"]> = new Set([
   "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist", "itunes",
+  "itunesFolder", "itunesPlaylist", "itunesSmartPlaylist",
 ]);
 
 /** A stick's own playlists and folders, which its menus and renames act on. */
@@ -443,6 +444,16 @@ export interface TreeViewProps {
   /** The iTunes heading's menu: Choose Playlists, and Reload iTunes Library. */
   onChooseItunesPlaylists?: () => void;
   onReloadItunes?: () => void;
+  /**
+   * Editing Music's playlists (docs/plans/music-app-live-link.md §9.2): what
+   * a node's menu offers, what its entries do, and a rename. Absent, or with
+   * editing off in the options, the iTunes section only reads.
+   */
+  itunesMenu?: (node: TreeNode) => ItunesMenuOptions;
+  onItunesAction?: (action: ItunesTreeAction, node: TreeNode) => void;
+  onItunesRename?: (node: TreeNode, name: string) => void;
+  /** Tracks in hand can be dropped on Music's playlists. */
+  itunesDroppable?: boolean;
   /** Create New Intelligent Playlist under the node, and Edit the Intelligent Playlist. */
   onCreateSmartPlaylist?: (parent: TreeNode) => void;
   onEditSmartPlaylist?: (node: TreeNode) => void;
@@ -487,6 +498,7 @@ export const TreeView = memo(function TreeView({
   draggingToDevice = false, onDropTracksOnDevice,
   onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
   onExpand, showCounts = false, onOpenSync, onChooseItunesPlaylists, onReloadItunes,
+  itunesMenu, onItunesAction, onItunesRename, itunesDroppable = false,
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
@@ -502,6 +514,11 @@ export const TreeView = memo(function TreeView({
   useEffect(() => onSearchingChange?.(searched), [searched, onSearchingChange]);
   /** The tree menu: where it is, and which node it was opened on. */
   const [menu, setMenu] = useState<{ x: number; y: number; node: TreeNode } | null>(null);
+  // Music's own menus, worked out once per opening.
+  const itunesRows = useMemo(
+    () => (menu && isItunesKind(menu.node.kind) ? itunesTreeMenu(menu.node.kind, itunesMenu?.(menu.node) ?? {}) : []),
+    [menu, itunesMenu],
+  );
 
   // The Playlist menu's commands (see `src/lib/commands.ts`), on the selected
   // node: the native menu's items run these, and the tree menu runs the same
@@ -541,12 +558,18 @@ export const TreeView = memo(function TreeView({
     if (!readOnly && !deviceBusy && onDeviceRename && (node.kind === "devicePlaylist" || node.kind === "deviceFolder")) {
       setRenamingId(node.id);
     }
-  }, [readOnly, onRenameNode, deviceBusy, onDeviceRename]);
+    // Music's own playlists rename while the link checks edits. Library
+    // Protection guards the library, not Music (R17), so it is not asked.
+    if (onItunesRename && itunesMenu?.(node).editing === true && (node.kind === "itunesPlaylist" || node.kind === "itunesFolder")) {
+      setRenamingId(node.id);
+    }
+  }, [readOnly, onRenameNode, deviceBusy, onDeviceRename, onItunesRename, itunesMenu]);
   const renameNode = useCallback((node: TreeNode, name: string) => {
     if (node.kind === "devicePlaylist" || node.kind === "deviceFolder") onDeviceRename?.(node, name);
+    else if (node.kind === "itunesPlaylist" || node.kind === "itunesFolder") onItunesRename?.(node, name);
     else onRenameNode?.(node, name);
-  }, [onRenameNode, onDeviceRename]);
-  const canRename = Boolean(onRenameNode) || Boolean(onDeviceRename);
+  }, [onRenameNode, onDeviceRename, onItunesRename]);
+  const canRename = Boolean(onRenameNode) || Boolean(onDeviceRename) || Boolean(onItunesRename);
   useEffect(() => {
     if (readOnly) endRename();
   }, [readOnly, endRename]);
@@ -729,17 +752,17 @@ export const TreeView = memo(function TreeView({
             open={!collapsed.has(node.id)}
             onSelect={onSelect}
             onToggle={onToggle}
-            droppable={Boolean(dragging) && node.kind === "playlist"}
+            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist"))}
             deviceDroppable={Boolean(dragging && canDropToDevicePlaylists && onDropDeviceTracks) && node.kind === "devicePlaylist"}
             onDropTracks={onDropTracks}
             onDropDeviceTracks={onDropDeviceTracks ? () => onDropDeviceTracks(node) : undefined}
             onDropFiles={onDropFiles}
             onMenu={(node, at) => setMenu({ ...at, node })}
             count={showCounts && (node.kind === "playlist" || node.kind === "devicePlaylist" || isItunesList(node.kind)) ? node.childCount : undefined}
-            renaming={!readOnly && node.id === renamingId}
-            onRename={readOnly ? undefined : renameNode}
+            renaming={node.id === renamingId && (!readOnly || isItunesKind(node.kind))}
+            onRename={readOnly && !isItunesKind(node.kind) ? undefined : renameNode}
             onRenameEnd={endRename}
-            onRenameStart={readOnly || !canRename ? undefined : beginRename}
+            onRenameStart={(readOnly && !isItunesKind(node.kind)) || !canRename ? undefined : beginRename}
             doubleClickToEdit={doubleClickToEdit}
             movable={
               Boolean(onMoveNode) &&
@@ -769,16 +792,23 @@ export const TreeView = memo(function TreeView({
 
       </div>
 
-      {menu && menu.node.kind === "itunes" ? (
-        <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          rows={itunesTreeMenu()}
-          label="iTunes"
-          context={{ inPlaylist: false, hasFile: false, readOnly: false }}
-          onChoose={(action) => (action === "itunesChoose" ? onChooseItunesPlaylists : onReloadItunes)?.()}
-          onClose={() => setMenu(null)}
-        />
+      {menu && isItunesKind(menu.node.kind) ? (
+        itunesRows.length === 0 ? null : (
+          <ContextMenu
+            x={menu.x}
+            y={menu.y}
+            rows={itunesRows}
+            label={menu.node.kind === "itunes" ? "iTunes" : menu.node.kind === "itunesFolder" ? "Folder" : "Playlist"}
+            context={{ inPlaylist: false, hasFile: false, readOnly: false }}
+            onChoose={(action) => {
+              if (action === "itunesChoose") onChooseItunesPlaylists?.();
+              else if (action === "itunesReload") onReloadItunes?.();
+              else if (action === "itunesRename") beginRename(menu.node);
+              else onItunesAction?.(action, menu.node);
+            }}
+            onClose={() => setMenu(null)}
+          />
+        )
       ) : menu && isDeviceMenuKind(menu.node.kind) ? (
         <ContextMenu
           x={menu.x}

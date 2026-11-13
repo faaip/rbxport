@@ -99,7 +99,7 @@ fn bad_hex<E: serde::de::Error>(text: &str) -> E {
     E::custom(format!("not a persistent ID: {text}"))
 }
 
-mod hex_id {
+pub(crate) mod hex_id {
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[allow(clippy::trivially_copy_pass_by_ref, reason = "serde's `with` passes a reference to the field")]
@@ -113,7 +113,7 @@ mod hex_id {
     }
 }
 
-mod hex_option {
+pub(crate) mod hex_option {
     use serde::{Deserialize, Deserializer, Serializer};
 
     #[allow(clippy::ref_option, reason = "serde's `with` passes a reference to the field")]
@@ -129,7 +129,7 @@ mod hex_option {
     }
 }
 
-mod hex_list {
+pub(crate) mod hex_list {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(ids: &[u64], s: S) -> Result<S::Ok, S::Error> {
@@ -218,6 +218,14 @@ fn current() -> Option<(u64, Arc<MusicSnapshot>)> {
     SNAPSHOT.lock().ok().and_then(|held| held.clone())
 }
 
+/// The newest read, reading Music first if there is none.
+pub(crate) fn snapshot() -> AppResult<Arc<MusicSnapshot>> {
+    if current().is_none() {
+        refresh()?;
+    }
+    current().map(|(_, snapshot)| snapshot).ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music's library has not been read."))
+}
+
 /// Reads Music's library and keeps it. The new generation when it differs
 /// from the last read, which is what the window is told about.
 fn refresh() -> AppResult<Option<u64>> {
@@ -228,6 +236,9 @@ fn refresh() -> AppResult<Option<u64>> {
         return Ok(None);
     }
     let generation = GENERATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Some((_, last)) = held.as_ref() {
+        crate::music_link::app::observe(last, &fresh);
+    }
     *held = Some((generation, Arc::new(fresh)));
     Ok(Some(generation))
 }
@@ -236,6 +247,11 @@ fn forget() {
     if let Ok(mut held) = SNAPSHOT.lock() {
         *held = None;
     }
+    // The paths the edits held go with the read.
+    if let Ok(mut held) = FILES.lock() {
+        *held = None;
+    }
+    VIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
 /// Every playlist and folder, and with [`Detail::Tracks`] each track's
@@ -267,6 +283,8 @@ pub struct MusicNodeDto {
     /// Entries without one, which the view leaves out; Choose Playlists says
     /// how many.
     pub not_downloaded: u32,
+    /// What an edit of this node must find in Music (§9.2).
+    pub expected: Option<crate::music_link::Expected>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +294,8 @@ pub struct MusicLibraryDto {
     pub generation: u64,
     /// Depth first, in Music's order.
     pub nodes: Vec<MusicNodeDto>,
+    /// What an edit at the top level must find in Music.
+    pub top: Option<crate::music_link::Expected>,
 }
 
 /// Each playlist's parent if it is a folder we hold, and the playlists under
@@ -292,6 +312,7 @@ fn children_of(snapshot: &MusicSnapshot) -> HashMap<Option<u64>, Vec<&MusicPlayl
 
 fn library_dto(snapshot: &MusicSnapshot, generation: u64) -> MusicLibraryDto {
     let children = children_of(snapshot);
+    let mut expected = crate::music_link::Expected::all(snapshot);
     let mut nodes = Vec::with_capacity(snapshot.playlists.len());
     let mut stack: Vec<(&MusicPlaylist, Option<u64>, u32)> =
         children.get(&None).map(|top| top.iter().rev().map(|p| (*p, None, 0)).collect()).unwrap_or_default();
@@ -311,12 +332,13 @@ fn library_dto(snapshot: &MusicSnapshot, generation: u64) -> MusicLibraryDto {
             depth,
             count: u32::try_from(local).unwrap_or(u32::MAX),
             not_downloaded: u32::try_from(playlist.items.len() - local).unwrap_or(u32::MAX),
+            expected: expected.remove(&playlist.id),
         });
         if let Some(below) = children.get(&Some(playlist.id)) {
             stack.extend(below.iter().rev().map(|child| (*child, Some(playlist.id), depth + 1)));
         }
     }
-    MusicLibraryDto { generation, nodes }
+    MusicLibraryDto { generation, nodes, top: crate::music_link::Expected::of(snapshot, None) }
 }
 
 /// The local files of a playlist, in Music's order; of a folder, every
@@ -348,8 +370,7 @@ fn files_of(snapshot: &MusicSnapshot, id: u64) -> Vec<(String, PathBuf)> {
             continue;
         }
         if let Some(Some(path)) = snapshot.files.get(track) {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            out.push((name, path.clone()));
+            out.push((file_name(path), path.clone()));
         }
     }
     out
@@ -368,7 +389,7 @@ pub async fn itunes_library(reload: bool) -> AppResult<MusicLibraryDto> {
             refresh()?;
         }
         Ok(current().map_or_else(
-            || MusicLibraryDto { generation: 0, nodes: Vec::new() },
+            || MusicLibraryDto { generation: 0, nodes: Vec::new(), top: None },
             |(generation, snapshot)| library_dto(&snapshot, generation),
         ))
     })
@@ -448,12 +469,258 @@ pub async fn itunes_watch<R: tauri::Runtime>(app: tauri::AppHandle<R>, on: bool)
 /// Opens a Music playlist, or every playlist of a folder, as a view: its
 /// local files in Music's order, matched against the Collection.
 pub async fn open_view(state: &State<'_, Arc<AppState>>, playlist: String, spec: &ViewSpecDto) -> AppResult<ViewHandleDto> {
-    crate::explorer::open_files(state, spec, move || {
-        let files = match (parse_node_id(&playlist), current()) {
-            (Some(id), Some((_, snapshot))) => files_of(&snapshot, id),
-            _ => Vec::new(),
+    let snapshot = current().map(|(_, snapshot)| snapshot);
+    let id = parse_node_id(&playlist);
+    // A single playlist's rows remember their entries, for Remove: the
+    // view is built from these very entries, so a row's origin is its entry.
+    let single = match (id, &snapshot) {
+        (Some(id), Some(snapshot)) => snapshot
+            .playlists
+            .iter()
+            .find(|p| p.id == id && p.kind == MusicPlaylistKind::Playlist)
+            .and_then(|p| Some(ItunesView { expected: crate::music_link::Expected::of(snapshot, Some(id))?, entries: entries_of(snapshot, p) })),
+        _ => None,
+    };
+    let files = match (&single, id, snapshot) {
+        (Some(view), _, _) => view.entries.iter().map(|e| (file_name(&e.path), e.path.clone())).collect(),
+        (None, Some(id), Some(snapshot)) => files_of(&snapshot, id),
+        _ => Vec::new(),
+    };
+    let handle = crate::explorer::open_files(state, spec, move || (files, false)).await?;
+    let mut views = VIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    views.retain(|(open, _)| *open != handle.view_id);
+    if let Some(view) = single {
+        views.push((handle.view_id, Arc::new(view)));
+        while views.len() > KEPT_VIEWS {
+            views.remove(0);
+        }
+    }
+    Ok(handle)
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// An open view of one playlist: the state it was drawn from, and the
+/// entries it was built from, in Music's order.
+struct ItunesView {
+    expected: crate::music_link::Expected,
+    entries: Vec<SourceEntry>,
+}
+
+/// One entry with a file here: its place among all the playlist's entries
+/// (those without a file count), its track, and its file.
+struct SourceEntry {
+    position: u32,
+    track: u64,
+    path: PathBuf,
+}
+
+/// Views of single playlists, by view id. A view the app has let go of is
+/// found missing in its own registry first.
+static VIEWS: Mutex<Vec<(u32, Arc<ItunesView>)>> = Mutex::new(Vec::new());
+const KEPT_VIEWS: usize = 16;
+
+fn entries_of(snapshot: &MusicSnapshot, playlist: &MusicPlaylist) -> Vec<SourceEntry> {
+    playlist
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(at, track)| match snapshot.files.get(track) {
+            Some(Some(path)) => Some(SourceEntry { position: u32::try_from(at).ok()?, track: *track, path: path.clone() }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The entries some rows of an open playlist view show, and the state the
+/// view was drawn from: what Remove from Playlist sends.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewEntriesDto {
+    pub expected: crate::music_link::Expected,
+    pub entries: Vec<crate::music_link::Entry>,
+    /// Selected tracks the playlist holds more than once: every copy is in
+    /// `entries`, so the window asks before removing them all.
+    pub repeated: u32,
+}
+
+/// The entries the rows showing a chosen track (`chosen`) stand for, in
+/// view order, through each row's `origin`; and how many chosen tracks
+/// appear on more than one row.
+fn chosen_entries(
+    view: &rbl_index::folder::FolderView,
+    sources: &[SourceEntry],
+    chosen: impl Fn(&rbl_index::folder::FolderEntry) -> Option<String>,
+) -> Option<(Vec<crate::music_link::Entry>, u32)> {
+    let mut entries = Vec::new();
+    let mut copies: HashMap<String, u32> = HashMap::new();
+    for (entry, origin) in view.entries.iter().zip(&view.origin) {
+        if let Some(key) = chosen(entry) {
+            let source = sources.get(*origin)?;
+            entries.push(crate::music_link::Entry { position: source.position, track: source.track });
+            *copies.entry(key).or_default() += 1;
+        }
+    }
+    let repeated = u32::try_from(copies.values().filter(|n| **n > 1).count()).unwrap_or(u32::MAX);
+    Some((entries, repeated))
+}
+
+/// The entries of every row of an open single-playlist view showing one of
+/// `ids` (collection ids, or `file:` ids for loose files). The table selects
+/// by track, so every copy of a selected track is removed.
+#[tauri::command]
+pub async fn itunes_view_entries(state: State<'_, Arc<AppState>>, view_id: u32, ids: Vec<String>) -> AppResult<ViewEntriesDto> {
+    use rbl_index::folder::FolderEntry;
+    let gone = || AppError::new(ErrorKind::NotFound, "Only a single iTunes playlist's tracks can be removed from it.");
+    let view = VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(id, _)| *id == view_id)
+        .map(|(_, v)| Arc::clone(v))
+        .ok_or_else(gone)?;
+    let folder = state.folder_view(view_id).ok_or_else(gone)?;
+    let library = state.library()?;
+    blocking("itunes_view_entries", move || {
+        let mut rows: HashSet<u32> = HashSet::new();
+        let mut files: HashSet<&std::path::Path> = HashSet::new();
+        for id in &ids {
+            match rbl_index::folder::loose_path(id) {
+                Some(path) => {
+                    files.insert(path);
+                }
+                None => rows.extend(library.row_of(id)),
+            }
+        }
+        let (entries, repeated) = chosen_entries(&folder, &view.entries, |entry| match *entry {
+            FolderEntry::Track(row) => rows.contains(&row).then(|| format!("row {row}")),
+            FolderEntry::File(index) => folder.file(index).filter(|f| files.contains(f.path.as_path())).map(|f| f.path.display().to_string()),
+        })
+        .ok_or_else(gone)?;
+        if entries.is_empty() {
+            return Err(AppError::new(ErrorKind::NotFound, "Those tracks are no longer in the list."));
+        }
+        Ok(ViewEntriesDto { expected: view.expected.clone(), entries, repeated })
+    })
+    .await
+}
+
+/// Every library track with a file here, by its file, NFC: read once per
+/// library generation, as matching a drop needs.
+static FILES: Mutex<Option<(u64, Arc<FileIndex>)>> = Mutex::new(None);
+
+/// Music tracks by their file's path, NFC.
+type FileIndex = HashMap<PathBuf, Vec<u64>>;
+
+fn file_index() -> AppResult<Arc<FileIndex>> {
+    let generation = current().map_or(0, |(g, _)| g);
+    if let Some((at, index)) = FILES.lock().ok().and_then(|held| held.clone()) {
+        if at == generation {
+            return Ok(index);
+        }
+    }
+    let mut index: HashMap<PathBuf, Vec<u64>> = HashMap::new();
+    for (track, path) in native::all_files()? {
+        index.entry(rbl_core::durable::nfc_path(&path)).or_default().push(track);
+    }
+    let index = Arc::new(index);
+    if let Ok(mut held) = FILES.lock() {
+        *held = Some((generation, Arc::clone(&index)));
+    }
+    Ok(index)
+}
+
+/// What a dropped file is in Music.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TrackMatch {
+    /// `held`: the playlist asked about already has this track.
+    Track { id: String, held: bool },
+    /// Music has no track for this file.
+    Missing,
+    /// More than one Music track has this file: which to add is unclear.
+    Ambiguous,
+}
+
+/// Matches files to Music tracks: by path in NFC, then by the same file
+/// (device, inode and size) for a path spelled another way (§8a item 4).
+#[cfg(unix)]
+fn match_files(index: &HashMap<PathBuf, Vec<u64>>, paths: &[PathBuf]) -> Vec<TrackMatch> {
+    use std::os::unix::fs::MetadataExt as _;
+    // A path spelled another way still has the same file name, nearly
+    // always: only Music's files of that name are looked at for the inode.
+    let mut by_name: Option<HashMap<std::ffi::OsString, Vec<&PathBuf>>> = None;
+    paths
+        .iter()
+        .map(|path| {
+            if path.as_os_str().is_empty() {
+                return TrackMatch::Missing;
+            }
+            let found = index.get(&rbl_core::durable::nfc_path(path)).cloned().or_else(|| {
+                let meta = std::fs::metadata(path).ok()?;
+                let names = by_name.get_or_insert_with(|| {
+                    let mut out: HashMap<std::ffi::OsString, Vec<&PathBuf>> = HashMap::new();
+                    for file in index.keys() {
+                        if let Some(name) = file.file_name() {
+                            out.entry(name.to_ascii_lowercase()).or_default().push(file);
+                        }
+                    }
+                    out
+                });
+                let same = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.size()) == (meta.dev(), meta.ino(), meta.size());
+                let name = rbl_core::durable::nfc_path(path).file_name()?.to_ascii_lowercase();
+                let tracks: Vec<u64> = names
+                    .get(&name)?
+                    .iter()
+                    .filter(|file| std::fs::metadata(file).is_ok_and(|m| same(&m)))
+                    .flat_map(|file| index.get(*file).into_iter().flatten().copied())
+                    .collect();
+                (!tracks.is_empty()).then_some(tracks)
+            });
+            match found.as_deref() {
+                Some([one]) => TrackMatch::Track { id: hex(*one), held: false },
+                Some([]) | None => TrackMatch::Missing,
+                Some(_) => TrackMatch::Ambiguous,
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn match_files(_index: &HashMap<PathBuf, Vec<u64>>, paths: &[PathBuf]) -> Vec<TrackMatch> {
+    paths.iter().map(|_| TrackMatch::Missing).collect()
+}
+
+/// The Music track each dragged track is, for adding to an iTunes playlist:
+/// Collection tracks by id, loose files by their `file:` id.
+#[tauri::command]
+pub async fn itunes_match_tracks(state: State<'_, Arc<AppState>>, ids: Vec<String>, playlist: Option<String>) -> AppResult<Vec<TrackMatch>> {
+    let library = state.library().ok();
+    let playlist = playlist.as_deref().and_then(parse_node_id);
+    blocking("itunes_match_tracks", move || {
+        let paths: Vec<PathBuf> = ids
+            .iter()
+            .map(|id| match (&library, rbl_index::folder::loose_path(id)) {
+                (_, Some(path)) => path.to_path_buf(),
+                (Some(library), None) => library.audio_path_of(id).map(PathBuf::from).unwrap_or_default(),
+                (None, None) => PathBuf::new(),
+            })
+            .collect();
+        let index = file_index()?;
+        let mut matches = match_files(&index, &paths);
+        // Which the playlist already holds, for the Add / Skip question.
+        let held: HashSet<u64> = match (playlist, current()) {
+            (Some(id), Some((_, snapshot))) => snapshot.playlists.iter().find(|p| p.id == id).map(|p| p.items.iter().copied().collect()).unwrap_or_default(),
+            _ => HashSet::new(),
         };
-        (files, false)
+        for m in &mut matches {
+            if let TrackMatch::Track { id, held: is_held } = m {
+                *is_held = parse_hex(id).is_some_and(|t| held.contains(&t));
+            }
+        }
+        Ok(matches)
     })
     .await
 }
@@ -554,6 +821,27 @@ mod native {
                 files.entry(track).or_insert_with(|| file_of(item));
             });
             MusicSnapshot { playlists, files }
+        })
+    }
+
+    /// Every library track with a file on this Mac, by persistent ID: the
+    /// whole library, not only tracks in a playlist.
+    pub fn all_files() -> AppResult<Vec<(u64, PathBuf)>> {
+        with_library(|library| {
+            let mut out = Vec::new();
+            // SAFETY: ITLibrary's `allMediaItems` and ITLibMediaItem's
+            // `persistentID`, read-only, with the declared types.
+            unsafe {
+                let items: Retained<NSArray<AnyObject>> = msg_send![library, allMediaItems];
+                out.reserve(items.len());
+                for item in &items {
+                    if let Some(path) = file_of(&item) {
+                        let id: Retained<NSNumber> = msg_send![&*item, persistentID];
+                        out.push((id.unsignedLongLongValue(), path));
+                    }
+                }
+            }
+            out
         })
     }
 
@@ -790,6 +1078,10 @@ mod native {
         Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
     }
 
+    pub fn all_files() -> AppResult<Vec<(u64, std::path::PathBuf)>> {
+        Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
+    }
+
     pub fn read_export(_detail: super::Detail) -> AppResult<super::LibraryExport> {
         Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
     }
@@ -808,6 +1100,57 @@ mod native {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_file_matches_its_music_track_by_path_or_by_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("Music");
+        std::fs::create_dir(&music).unwrap();
+        let a = music.join("a.mp3");
+        let b = music.join("b.mp3");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        // Track 1 has a.mp3 (in no playlist: the index is library-wide); two tracks share b.mp3.
+        let index: FileIndex = [(rbl_core::durable::nfc_path(&a), vec![1]), (rbl_core::durable::nfc_path(&b), vec![2, 3])].into_iter().collect();
+        // The same file through another spelling of its folder.
+        let alias = dir.path().join("Alias");
+        std::os::unix::fs::symlink(&music, &alias).unwrap();
+        let got = match_files(&index, &[a.clone(), b.clone(), music.join("c.mp3"), alias.join("a.mp3"), PathBuf::new()]);
+        assert_eq!(
+            got,
+            [
+                TrackMatch::Track { id: hex(1), held: false },
+                TrackMatch::Ambiguous,
+                TrackMatch::Missing,
+                TrackMatch::Track { id: hex(1), held: false },
+                TrackMatch::Missing,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_names_its_own_entry_and_a_repeated_track_is_counted() {
+        use crate::music_link::Entry;
+        use rbl_index::folder::{FolderEntry, FolderView};
+        let source = |position, track| SourceEntry { position, track, path: PathBuf::from("/m/x.mp3") };
+        // Music's order: track 1 at 0, track 2 at 1, a cloud-only entry at 2, track 2 again at 3.
+        let sources = vec![source(0, 1), source(1, 2), source(3, 2)];
+        // Sorted by title, descending: the second copy first.
+        let mut view = FolderView::default();
+        view.entries = vec![FolderEntry::Track(7), FolderEntry::Track(7), FolderEntry::Track(5)];
+        view.origin = vec![2, 1, 0];
+        let only = |want: u32| move |e: &FolderEntry| matches!(*e, FolderEntry::Track(r) if r == want).then(|| format!("row {want}"));
+        assert_eq!(chosen_entries(&view, &sources, only(5)), Some((vec![Entry { position: 0, track: 1 }], 0)));
+        assert_eq!(
+            chosen_entries(&view, &sources, only(7)),
+            Some((vec![Entry { position: 3, track: 2 }, Entry { position: 1, track: 2 }], 1))
+        );
+        // A row the sources cannot have made is no answer at all.
+        view.origin = vec![9, 1, 0];
+        assert_eq!(chosen_entries(&view, &sources, only(7)), None);
+    }
+
 
     fn snapshot() -> MusicSnapshot {
         let mut files = HashMap::new();

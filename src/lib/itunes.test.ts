@@ -6,11 +6,11 @@ import { itunesNodes } from "./itunes";
 const library: MusicLibrary = {
   generation: 1,
   nodes: [
-    { id: "music:1", parentId: "", name: "DJ", kind: "folder", depth: 0, count: 0, notDownloaded: 0 },
-    { id: "music:2", parentId: "music:1", name: "HOUSE", kind: "playlist", depth: 1, count: 900, notDownloaded: 12 },
-    { id: "music:3", parentId: "music:1", name: "Crates", kind: "folder", depth: 1, count: 0, notDownloaded: 0 },
-    { id: "music:4", parentId: "music:3", name: "Disco", kind: "smart", depth: 2, count: 500, notDownloaded: 0 },
-    { id: "music:5", parentId: "", name: "Listening", kind: "playlist", depth: 0, count: 40, notDownloaded: 3 },
+    { id: "music:1", parentId: "", name: "DJ", kind: "folder", depth: 0, count: 0, notDownloaded: 0, expected: { kind: "top", children: [] } },
+    { id: "music:2", parentId: "music:1", name: "HOUSE", kind: "playlist", depth: 1, count: 900, notDownloaded: 12, expected: { kind: "top", children: [] } },
+    { id: "music:3", parentId: "music:1", name: "Crates", kind: "folder", depth: 1, count: 0, notDownloaded: 0, expected: { kind: "top", children: [] } },
+    { id: "music:4", parentId: "music:3", name: "Disco", kind: "smart", depth: 2, count: 500, notDownloaded: 0, expected: { kind: "top", children: [] } },
+    { id: "music:5", parentId: "", name: "Listening", kind: "playlist", depth: 0, count: 40, notDownloaded: 3, expected: { kind: "top", children: [] } },
   ],
 };
 
@@ -27,7 +27,7 @@ describe("the iTunes section", () => {
       ...library,
       nodes: [
         ...library.nodes.slice(0, 4),
-        { id: "music:9", parentId: "music:3", name: "New on phone", kind: "playlist", depth: 2, count: 1, notDownloaded: 0 },
+        { id: "music:9", parentId: "music:3", name: "New on phone", kind: "playlist", depth: 2, count: 1, notDownloaded: 0, expected: { kind: "top", children: [] } },
         ...library.nodes.slice(4),
       ],
     };

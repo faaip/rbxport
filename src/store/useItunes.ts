@@ -8,10 +8,10 @@
  * again (macOS 13+); where there is none (11 and 12), the window coming to
  * the front does — an event either way, never a timer.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
-import type { MusicLibrary, TreeNode } from "@/ipc/types";
+import type { MusicLibrary, MusicLinkState, TreeNode } from "@/ipc/types";
 import { errorMessage } from "@/lib/errorMessage";
 import { ITUNES_AVAILABLE, itunesNodes } from "@/lib/itunes";
 
@@ -27,6 +27,11 @@ function setWatch(on: boolean): Promise<boolean> {
   return next;
 }
 
+/** Whether two answers say the same: a new object for the same state redraws nothing. */
+function sameLink(a: MusicLinkState, b: MusicLinkState): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 export interface Itunes {
   /** The section's nodes, or none while it is off. */
   nodes: TreeNode[];
@@ -38,19 +43,42 @@ export interface Itunes {
   revision: number;
   /** Reads Music's library again now. */
   reload: () => void;
+  /**
+   * The link's own state, held by the backend: the ticks, the edit mode and
+   * any shrink alerts. Null until the section has been turned on.
+   */
+  link: MusicLinkState | null;
+  /** Replaces the link state with the backend's newer answer. */
+  setLink: (link: MusicLinkState) => void;
 }
 
-export function useItunes(wanted: boolean, ticked: readonly string[]): Itunes {
+/**
+ * `legacyTicks` are the ticks the window kept before the backend held them:
+ * handed over once, when the backend's store is first made, and not read
+ * again after that (docs/plans/music-app-live-link.md §9.2).
+ */
+export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itunes {
   const enabled = ITUNES_AVAILABLE && wanted;
   const [library, setLibrary] = useState<MusicLibrary | null>(null);
   const [problem, setProblem] = useState("");
+  const [link, setLink] = useState<MusicLinkState | null>(null);
+  const legacy = useRef(legacyTicks);
+  legacy.current = legacyTicks;
+  const opened = useRef(false);
 
   const read = useCallback(async (reload: boolean) => {
     const backend = await getBackend();
     try {
-      const next = await backend.itunesLibrary(reload);
+      // A read can raise or clear a shrink alert, which the link holds; the
+      // link is opened once, then only asked how it is.
+      const [next, state] = await Promise.all([
+        backend.itunesLibrary(reload),
+        opened.current ? backend.itunesLinkState() : backend.itunesLinkOpen(legacy.current),
+      ]);
+      opened.current = true;
       setProblem("");
       setLibrary((current) => (current?.generation === next.generation ? current : next));
+      setLink((current) => (current && sameLink(current, state) ? current : state));
     } catch (e) {
       setProblem(errorMessage(e));
     }
@@ -60,6 +88,8 @@ export function useItunes(wanted: boolean, ticked: readonly string[]): Itunes {
     if (!enabled) {
       setLibrary(null);
       setProblem("");
+      setLink(null);
+      opened.current = false;
       return;
     }
     let live = true;
@@ -86,13 +116,14 @@ export function useItunes(wanted: boolean, ticked: readonly string[]): Itunes {
     };
   }, [enabled, read]);
 
-  const tickedSet = useMemo(() => new Set(ticked), [ticked]);
+  const ticks = link?.ticks;
+  const tickedSet = useMemo(() => new Set(ticks ?? []), [ticks]);
   const nodes = useMemo(() => (enabled ? itunesNodes(library, tickedSet) : []), [enabled, library, tickedSet]);
   const reload = useCallback(() => void read(true), [read]);
   const revision = library?.generation ?? 0;
 
   return useMemo(
-    () => ({ nodes, library, problem, revision, reload }),
-    [nodes, library, problem, revision, reload],
+    () => ({ nodes, library, problem, revision, reload, link, setLink }),
+    [nodes, library, problem, revision, reload, link],
   );
 }

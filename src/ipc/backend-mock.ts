@@ -16,7 +16,7 @@ import { shiftByGridBeats } from "@/lib/player";
 
 import type {
   AppErrorDto, Backend, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
-  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, MusicLibrary, RelatedCriterion, RowDto, SortKey,
+  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, MusicEditReport, MusicLibrary, MusicLinkState, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
@@ -273,12 +273,21 @@ const EXPLORER_FILES: ReadonlyMap<string, readonly (number | string)[]> = new Ma
 const MUSIC_LIBRARY: MusicLibrary = {
   generation: 1,
   nodes: [
-    { id: "music:0000000000000010", parentId: "", name: "DJ", kind: "folder", depth: 0, count: 0, notDownloaded: 0 },
-    { id: "music:0000000000000011", parentId: "music:0000000000000010", name: "HOUSE", kind: "playlist", depth: 1, count: 3, notDownloaded: 1 },
-    { id: "music:0000000000000012", parentId: "music:0000000000000010", name: "Disco", kind: "smart", depth: 1, count: 2, notDownloaded: 0 },
-    { id: "music:0000000000000013", parentId: "", name: "Listening", kind: "playlist", depth: 0, count: 1, notDownloaded: 0 },
+    { id: "music:0000000000000010", parentId: "", name: "DJ", kind: "folder", depth: 0, count: 0, notDownloaded: 0,
+      expected: { kind: "folder", id: "0000000000000010", name: "DJ", parent: null, children: ["0000000000000011", "0000000000000012"] } },
+    { id: "music:0000000000000011", parentId: "music:0000000000000010", name: "HOUSE", kind: "playlist", depth: 1, count: 3, notDownloaded: 1,
+      expected: { kind: "playlist", id: "0000000000000011", name: "HOUSE", parent: "0000000000000010", count: 4, order: "0" } },
+    { id: "music:0000000000000012", parentId: "music:0000000000000010", name: "Disco", kind: "smart", depth: 1, count: 2, notDownloaded: 0,
+      expected: { kind: "playlist", id: "0000000000000012", name: "Disco", parent: "0000000000000010", count: 2, order: "0" } },
+    { id: "music:0000000000000013", parentId: "", name: "Listening", kind: "playlist", depth: 0, count: 1, notDownloaded: 0,
+      expected: { kind: "playlist", id: "0000000000000013", name: "Listening", parent: null, count: 1, order: "0" } },
   ],
+  top: { kind: "top", children: ["0000000000000010", "0000000000000013"] },
 };
+
+/** The mock's iTunes link: read-only until shadow mode is chosen. */
+let musicLink: MusicLinkState = { mode: "readOnly", ticks: [], paused: false, alerts: [], journal: "/tmp/music-journal.jsonl" };
+let musicLinkOpen = false;
 const MUSIC_FOLDER = "/Users/me/Music/iTunes/iTunes Media/Music";
 const MUSIC_FILES: ReadonlyMap<string, readonly (number | string)[]> = new Map([
   ["music:0000000000000011", [1, "Unanalysed Groove.mp3", 2]],
@@ -3767,6 +3776,28 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesLibrary: () => wait({ ...MUSIC_LIBRARY, nodes: MUSIC_LIBRARY.nodes.map((node) => ({ ...node })) }),
     itunesWatch: () => wait(true),
     onItunesChanged: () => () => undefined,
+    itunesLinkOpen: (legacyTicks) => {
+      if (!musicLinkOpen) musicLink = { ...musicLink, ticks: [...legacyTicks] };
+      musicLinkOpen = true;
+      return wait({ ...musicLink });
+    },
+    itunesLinkState: () => wait({ ...musicLink }),
+    itunesSetTicks: (ticks) => wait((musicLink = { ...musicLink, ticks: [...ticks] })),
+    itunesSetMode: (mode) => wait((musicLink = { ...musicLink, mode })),
+    itunesPause: (paused) => wait((musicLink = { ...musicLink, paused })),
+    itunesClearAlert: (id) => wait((musicLink = { ...musicLink, alerts: musicLink.alerts.filter((a) => a.id !== id) })),
+    itunesEdit: (request) => wait<MusicEditReport>(
+      (request.edit.kind === "deletePlaylist" || request.edit.kind === "deleteFolder") && !request.confirmed
+        ? { what: request.edit.kind, verdict: { kind: "needsConfirmation", count: 1, typed: false, text: "Delete it? It is also removed from your iPhone and other devices." }, checks: [], events: [], journal: musicLink.journal }
+        : { what: request.edit.kind, verdict: { kind: "checked", sound: true }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
+    ),
+    itunesShowLog: () => wait(undefined),
+    itunesViewEntries: (_viewId, ids) => wait({
+      expected: MUSIC_LIBRARY.nodes[1]!.expected!,
+      entries: ids.map((_, position) => ({ position, track: "00000000000000A0" })),
+      repeated: 0,
+    }),
+    itunesMatchTracks: (ids) => wait(ids.map((id, i) => (id.startsWith("file:") ? { kind: "missing" as const } : { kind: "track" as const, id: `00000000000000B${i}`, held: false }))),
     explorerChildren: (path) => {
       const names = [...(EXPLORER_CHILDREN.get(path) ?? [])];
       // The stick's PIONEER folder stands in for one the cap cut: the real

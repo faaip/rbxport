@@ -938,6 +938,11 @@ export interface TrackTableProps {
   onShowInformation?: (row: RowDto) => void;
   onShowInFinder?: (row: RowDto) => void;
   onRemoveFromPlaylist?: RemoveTracks;
+  /**
+   * Remove from Playlist over an open Music playlist: the backend finds the
+   * entries the view's rows show (docs/plans/music-app-live-link.md §9.2).
+   */
+  onRemoveFromItunes?: ((viewId: number, ids: readonly string[]) => Promise<boolean>) | undefined;
   onRemoveFromHistory?: RemoveTracks;
   onResetPlayCount?: (ids: readonly string[]) => void;
   /** Convert Memory Cues to Hot Cues, on the row under the pointer. */
@@ -1120,7 +1125,7 @@ export const TrackTable = memo(function TrackTable({
   columns: layoutColumns, onColumnMove, onColumnResize, onColumnToggle, onColumnAutoSize,
   onColumnAutoSizeAll, onFocusedRow, onDragTracks, dragging = false, onDropTracks, onDropFiles, onDragError, onRate, onComment, onReorder, onRenumber, subBrowser = false, onEditField, onEditColor, onEditBlocked, seed, onFirstRows,
   libraryGeneration, pendingEdits, pendingRows = 0, onSelectedTracks, onAnalyse,
-  onShowInformation, onShowInFinder, onRemoveFromPlaylist, onRemoveFromHistory, onResetPlayCount,
+  onShowInformation, onShowInFinder, onRemoveFromPlaylist: onRemoveFromLibraryPlaylist, onRemoveFromItunes, onRemoveFromHistory, onResetPlayCount,
   onRemoveFromCollection, onAutoRelocate, onRelocate, onConvertMemoryCues, readOnly = false,
   onImportToCollection, onAnalysisLock, onAddToPlaylist, onAddToTagList, onRemoveFromTagList, onExportTrack, onReloadTag,
   playlists = [], devices = [], deviceMenu,
@@ -1142,6 +1147,15 @@ export const TrackTable = memo(function TrackTable({
   const band = previewBand(rowH);
   const extraColumns = useMemo(() => EXTRA_COLUMNS.filter((key) => columns.some((column) => column.key === key)), [columns]);
   const view = useTrackView(spec, libraryGeneration, pendingEdits, seed, extraColumns);
+  // An open Music playlist removes through the iTunes link, by its view.
+  const itunesList = spec.source.kind === "itunes" && onRemoveFromItunes !== undefined;
+  const viewId = view.viewId;
+  const onRemoveFromPlaylist = useMemo<RemoveTracks | undefined>(
+    () => (spec.source.kind === "itunes"
+      ? onRemoveFromItunes && ((ids) => onRemoveFromItunes(viewId, ids))
+      : onRemoveFromLibraryPlaylist),
+    [spec.source.kind, onRemoveFromItunes, onRemoveFromLibraryPlaylist, viewId],
+  );
   const played = usePlayedTracks();
   const { keyDisplay, previewCueMarkers, tooltips } = preferences.view;
   // The keys the Keyboard pane's preset and the person's own changes give.
@@ -2055,8 +2069,9 @@ export const TrackTable = memo(function TrackTable({
     if (isTyping(target) || target?.closest('[role="tree"], [role="dialog"], [role="menu"], button, [role="slider"], [role="spinbutton"]')) return;
     // A key the person bound to something else in the Keyboard pane is theirs.
     if (dispatch(event, platform, target, keyOverrides) !== null) return;
-    const action = deleteKeyAction(spec.source.kind);
-    if (action === null || selection.ids.size === 0 || hasLooseId(selection.ids)) return;
+    const action = itunesList ? "removeFromPlaylist" : deleteKeyAction(spec.source.kind);
+    // A loose file is one of an iTunes playlist's own entries; elsewhere it is not the list's.
+    if (action === null || selection.ids.size === 0 || (!itunesList && hasLooseId(selection.ids))) return;
     event.preventDefault();
     if (event.repeat || removing.current) return;
     if (readOnly) {
@@ -2270,7 +2285,7 @@ export const TrackTable = memo(function TrackTable({
           }
           return;
         }
-        if (dragging && onDropTracks && spec.source.kind === "playlist") {
+        if (dragging && onDropTracks && (spec.source.kind === "playlist" || spec.source.kind === "itunes")) {
           e.preventDefault();
           e.dataTransfer.dropEffect = "copy";
           setFileOver(true);
@@ -2296,9 +2311,9 @@ export const TrackTable = memo(function TrackTable({
           }
           return;
         }
-        if (dragging && onDropTracks && spec.source.kind === "playlist") {
+        if (dragging && onDropTracks && (spec.source.kind === "playlist" || spec.source.kind === "itunes")) {
           e.preventDefault();
-          onDropTracks(spec.source.id);
+          onDropTracks(spec.source.kind === "playlist" ? spec.source.id : spec.source.playlist);
           return;
         }
         if (!e.dataTransfer.types.includes("Files") && e.dataTransfer.files.length === 0) return;
@@ -2513,7 +2528,7 @@ export const TrackTable = memo(function TrackTable({
           title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
           label="Track"
           context={{
-            inPlaylist: spec.source.kind === "playlist",
+            inPlaylist: spec.source.kind === "playlist" || itunesList,
             inHistory: spec.source.kind === "history",
             hasFile: true,
             loose: hasLooseId(selection.ids),

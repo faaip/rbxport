@@ -15,6 +15,15 @@
   <key>NSAppleMusicUsageDescription</key>
   <string>rbxport reads your Music library to show its playlists in the iTunes section.</string>
 
+  <!--
+    Explain the Automation prompt for Music, asked only when shadow mode is
+    chosen in Choose Playlists: rbxport then reads Music through Apple Events
+    to check edits (docs/plans/music-app-live-link.md §9.2). Without this key
+    macOS refuses the events.
+  -->
+  <key>NSAppleEventsUsageDescription</key>
+  <string>rbxport asks Music about its playlists to check edits you make in the iTunes section.</string>
+
   <!-- Turn on Cocoa Scripting and point it at the bundled dictionary. -->
   <key>NSAppleScriptEnabled</key>
   <true/>

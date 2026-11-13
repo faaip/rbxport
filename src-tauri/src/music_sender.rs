@@ -23,7 +23,7 @@ use crate::music_firewall::{Desc, MusicProcess};
 pub const READ_TIMEOUT_SECONDS: f64 = 10.0;
 
 #[cfg(target_os = "macos")]
-pub use native::{describe, music_process, send_read};
+pub use native::{describe, music_process, music_version, send_read};
 #[cfg(all(test, target_os = "macos"))]
 pub use native::send_change;
 
@@ -241,6 +241,21 @@ mod native {
         (pid > 0).then_some(MusicProcess { pid, launched_ms })
     }
 
+    /// The running Music's own version (`CFBundleShortVersionString`), read
+    /// from its bundle; None without a running Music.
+    pub fn music_version() -> Option<String> {
+        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(MUSIC));
+        let app = apps.iter().find(|app| !app.isTerminated())?;
+        let bundle = app.bundleURL()?.path()?.to_string();
+        let info = std::path::Path::new(&bundle).join("Contents/Info.plist");
+        let out = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(&info)
+            .output()
+            .ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
     /// Sends a read to one Music process and answers its result.
     pub fn send_read(read: &CheckedRead<'_>, to: MusicProcess) -> AppResult<Desc> {
         send(read.event(), to, READ_TIMEOUT_SECONDS, "read")
@@ -278,6 +293,11 @@ mod native {
 
 #[cfg(not(target_os = "macos"))]
 pub fn music_process() -> Option<MusicProcess> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn music_version() -> Option<String> {
     None
 }
 

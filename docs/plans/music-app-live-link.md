@@ -818,3 +818,22 @@ Names are compared after NFC normalisation. Requests get the expected state from
    - The undo wiring from §9.3.
    - An allowlist of playlist pids, for rollout steps 1 and 2 (§8c item 4d). Clearing it is general use.
 4. **Its own Opus review and green light.**
+
+### 9.6 P4a as built (2026-11-13)
+
+Built in shadow mode only. /simplify ran, then two Opus code reviews, ending GREEN. Differences from §9.2:
+
+- **Remove of a track that appears more than once.** The track table selects by track, not by row, so selecting one copy of a repeated track names every copy. The window says so and asks first ("…in HOUSE more than once. Remove every copy?"). Each row still maps to its exact entry, through `FolderView::origin`. True per-row selection, with a backend check, comes before P4b.
+- **Move** is a "Move To Folder" menu, not a drag. There is no "This can't be undone yet" note.
+- **Deferred to P4b:**
+  - the Progress / Stop UI (shadow sends nothing);
+  - ticking a new top-level playlist automatically (shadow creates nothing);
+  - asking for Automation access with `AEDeterminePermissionToAutomateTarget` (today the identity read in Choose Playlists triggers the prompt);
+  - letting a Music edit through while Library Protection greys the track table's Remove (R17);
+  - making an unreadable journal block edits rather than only warn.
+- **Smaller limits:**
+  - The menu's Remove is greyed for loose rows; the Delete key works.
+  - New UI strings aren't translated yet.
+  - Append reads each track's cloud status one at a time.
+  - The `itunesPlaylists` preference stays, as the one-time source when the backend's ticks are first made.
+- **Test caveat:** the source test for the "real-Music tests are ignored and read an env var" rule splits on `#[test]`, so an attribute written just before the next test can land in the wrong block.

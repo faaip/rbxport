@@ -3,12 +3,14 @@
  * shows. A ticked folder covers what is in it now and what is put in it
  * later, so its children are drawn ticked and cannot be unticked alone.
  *
- * Read-only toward Music: ticking only decides what this window shows.
+ * Ticking only decides what this window shows. The edit mode below it
+ * decides whether rbxport checks edits to Music's playlists: in this build
+ * they are checked and logged, never sent (docs/plans/music-app-live-link.md §9).
  */
 import { useEffect, useState } from "react";
 
 import dialog from "@/components/ConfirmDialog.module.css";
-import type { MusicLibrary } from "@/ipc/types";
+import type { MusicLibrary, MusicLinkState } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
 import { tickedRoots } from "@/lib/itunes";
 import { toggle } from "@/lib/tree";
@@ -19,13 +21,15 @@ export interface ChoosePlaylistsProps {
   /** Why Music could not be read, or empty. */
   problem: string;
   ticked: readonly string[];
-  onSave: (ticked: string[]) => void;
+  mode: MusicLinkState["mode"];
+  onSave: (ticked: string[], mode: MusicLinkState["mode"]) => void;
   onCancel: () => void;
 }
 
-export function ChoosePlaylists({ library, problem, ticked, onSave, onCancel }: ChoosePlaylistsProps) {
+export function ChoosePlaylists({ library, problem, ticked, mode, onSave, onCancel }: ChoosePlaylistsProps) {
   const t = useTranslation();
   const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set(ticked));
+  const [editMode, setEditMode] = useState(mode);
   const nodes = library?.nodes ?? [];
 
   useEffect(() => {
@@ -46,7 +50,7 @@ export function ChoosePlaylists({ library, problem, ticked, onSave, onCancel }: 
   // A tick under a ticked folder is dropped, since the folder covers it; a
   // tick whose playlist Music does not list right now is kept, so a list
   // that vanished in an iCloud hiccup comes back ticked.
-  const save = () => onSave([...picked].filter((id) => !covered.has(id)));
+  const save = () => onSave([...picked].filter((id) => !covered.has(id)), editMode);
 
   return (
     <div className={dialog.backdrop} role="presentation">
@@ -77,6 +81,17 @@ export function ChoosePlaylists({ library, problem, ticked, onSave, onCancel }: 
             </label>
           ))}
         </div>
+        <fieldset className={styles.mode}>
+          <legend>{t("Editing these playlists")}</legend>
+          <label>
+            <input type="radio" name="itunes-mode" checked={editMode === "readOnly"} onChange={() => setEditMode("readOnly")} />
+            {t("Read-only")}
+          </label>
+          <label>
+            <input type="radio" name="itunes-mode" checked={editMode === "shadow"} onChange={() => setEditMode("shadow")} />
+            {t("Check edits without sending them to Music (shadow mode)")}
+          </label>
+        </fieldset>
         <div className={dialog.buttons}>
           <button type="button" className={dialog.button} onClick={onCancel}>{t("Cancel")}</button>
           <button type="button" className={`${dialog.button} ${dialog.primary}`} onClick={save}>{t("OK")}</button>

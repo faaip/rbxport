@@ -1,0 +1,113 @@
+/**
+ * Edits of Music's playlists from the iTunes section, as the window builds
+ * and reports them (docs/plans/music-app-live-link.md §9).
+ *
+ * Pure functions, so the requests and notes are testable without a backend.
+ * In this build every edit is checked and logged in shadow mode and nothing
+ * is sent to Music; the notes say so.
+ */
+import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicTrackMatch } from "@/ipc/types";
+
+/** A node id (`music:…`) as the persistent ID an edit names. */
+export function musicHex(nodeId: string): string {
+  return nodeId.startsWith("music:") ? nodeId.slice("music:".length) : nodeId;
+}
+
+/** A fresh request: its id is new each time, so a retry is a new request. */
+export function editRequest(
+  edit: MusicEdit,
+  expected: readonly MusicExpected[],
+  confirmed?: MusicEditRequest["confirmed"],
+): MusicEditRequest {
+  return { request: crypto.randomUUID(), edit, expected: [...expected], confirmed: confirmed ?? null };
+}
+
+/** What a shadow-mode report says to the person: what would happen, and whether every check held. */
+export function shadowNote(report: MusicEditReport): { text: string; failed: boolean } {
+  const verdict = report.verdict;
+  switch (verdict.kind) {
+    case "refused":
+      return { text: `Not changed: ${verdict.reason}`, failed: true };
+    case "needsConfirmation":
+      return { text: verdict.text, failed: false };
+    case "checked": {
+      const failedCheck = report.checks.find((c) => !c.passed);
+      const failedEvent = report.events.find((e) => "Err" in e.check || e.outcome === "mismatch");
+      const why = failedCheck
+        ? `A check failed: ${failedCheck.detail}`
+        : failedEvent
+          ? `An event did not check out: ${"Err" in failedEvent.check ? failedEvent.check.Err : failedEvent.what}`
+          : "All checks matched.";
+      return {
+        text: `Shadow mode: checked, not sent. Music would ${report.what}. ${why}`,
+        failed: !verdict.sound,
+      };
+    }
+  }
+}
+
+/** What a drop of tracks onto an iTunes playlist comes to. */
+export interface AppendPlan {
+  /** Every track Music has, in drop order, a track dropped twice twice. */
+  tracks: string[];
+  /** Duplicates: copies the playlist already holds, and second drops of one track. */
+  held: string[];
+  /** Tracks the playlist already holds. */
+  inPlaylist: string[];
+  /** Dragged tracks Music has no track for. */
+  missing: number;
+  /** Dragged tracks more than one Music track shares a file with. */
+  ambiguous: number;
+}
+
+export function appendPlan(matches: readonly MusicTrackMatch[]): AppendPlan {
+  const plan: AppendPlan = { tracks: [], held: [], inPlaylist: [], missing: 0, ambiguous: 0 };
+  const dropped = new Set<string>();
+  for (const match of matches) {
+    if (match.kind === "track") {
+      // Two dragged files that are one Music track: the second is a
+      // duplicate too, asked about like one the playlist already holds.
+      if (match.held || dropped.has(match.id)) plan.held.push(match.id);
+      if (match.held && !plan.inPlaylist.includes(match.id)) plan.inPlaylist.push(match.id);
+      dropped.add(match.id);
+      plan.tracks.push(match.id);
+    } else if (match.kind === "missing") {
+      plan.missing += 1;
+    } else {
+      plan.ambiguous += 1;
+    }
+  }
+  return plan;
+}
+
+/** Why a drop is refused before anything is asked of Music, or null. */
+export function appendRefusal(plan: AppendPlan): string | null {
+  if (plan.ambiguous > 0) {
+    return plan.ambiguous === 1
+      ? "One track's file belongs to more than one Music track, so which to add is unclear."
+      : `${plan.ambiguous} tracks' files belong to more than one Music track, so which to add is unclear.`;
+  }
+  if (plan.missing > 0) {
+    return plan.missing === 1
+      ? "1 track isn't in Music yet. Adding new files to Music comes later."
+      : `${plan.missing} tracks aren't in Music yet. Adding new files to Music comes later.`;
+  }
+  if (plan.tracks.length === 0) return "Nothing to add.";
+  return null;
+}
+
+/**
+ * The tracks to append after the Add / Skip question. Add takes every one as
+ * dropped; Skip leaves out what the playlist holds and adds a track dropped
+ * twice once.
+ */
+export function tracksToAppend(plan: AppendPlan, addDuplicates: boolean): string[] {
+  if (addDuplicates) return plan.tracks;
+  const holds = new Set(plan.inPlaylist);
+  const added = new Set<string>();
+  return plan.tracks.filter((id) => {
+    if (holds.has(id) || added.has(id)) return false;
+    added.add(id);
+    return true;
+  });
+}

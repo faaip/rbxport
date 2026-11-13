@@ -15,6 +15,8 @@ import { planFetches } from "@/lib/virtual";
 export interface TrackView {
   /** Row count of the current view. */
   count: number;
+  /** The backend's id for the open view; 0 before one is open. */
+  viewId: number;
   /** Identity of the current view's data; changes whenever rows must be refetched. */
   token: CacheToken;
   loading: boolean;
@@ -391,6 +393,7 @@ export function useTrackView(
   return useMemo(
     () => ({
       count: rows ? seedCount : state.count,
+      viewId: state.viewId,
       token,
       // Loading is a change of source, where there is nothing to draw until
       // the open answers. The same source fetched again — an edit, a sort,
@@ -405,7 +408,7 @@ export function useTrackView(
       idsInRange,
       recheckMissing,
     }),
-    [rows, seedCount, state.count, state.sourceKey, state.totals, state.error, token, sourceKey, rowAt, fresh, ensureRange, idsInRange, recheckMissing],
+    [rows, seedCount, state.count, state.viewId, state.sourceKey, state.totals, state.error, token, sourceKey, rowAt, fresh, ensureRange, idsInRange, recheckMissing],
   );
 }
 

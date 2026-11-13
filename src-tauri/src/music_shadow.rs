@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::itunes_link::{hex, parse_hex};
 use crate::music_firewall::code::{
-    CLASS, FOLDER_PLAYLIST, FORM_ID, GENIUS, ID, KIND, LIBRARY_PLAYLIST, LIBRARY_SOURCE, NAME, PARENT, PERSISTENT_ID, PLAYLIST,
+    CLASS, CLOUD_STATUS, FOLDER_PLAYLIST, FORM_ID, GENIUS, ID, KIND, LIBRARY_PLAYLIST, LIBRARY_SOURCE, NAME, PARENT, PERSISTENT_ID, PLAYLIST,
     PROPERTY, SMART, SOURCE, SPECIAL_KIND, TRACK, USER_PLAYLIST,
 };
 use crate::music_firewall::{
@@ -124,6 +124,9 @@ pub struct Ids {
     pub tracks: HashMap<u64, i64>,
     /// Each playlist's entries in order: (entry id, track persistent ID).
     pub entries: HashMap<u64, Vec<(i64, u64)>>,
+    /// Every playlist in the library with its parent, when a folder was
+    /// read (that read needs them all).
+    pub tree: Option<Vec<LiveNode>>,
     by_playlist: HashMap<i64, u64>,
     by_track: HashMap<i64, u64>,
     by_entry: HashMap<(i64, i64), u64>,
@@ -216,7 +219,7 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
         // setting are read, no track's title, artist or album may change.
         files_stay_put: HashSet::new(),
     };
-    let mut parents: Option<Vec<u64>> = None;
+    let mut tree: Option<Vec<LiveNode>> = None;
     for pid in playlists {
         let found = build::whose(PLAYLIST, source_ref(), PERSISTENT_ID, Desc::Text(hex(*pid)));
         let id = one("playlist with that persistent ID", r.get(ID, found)?)?;
@@ -233,10 +236,10 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             // missed something cannot make a full folder look empty. Music
             // has no working `whose parent`, so the Apple Event side asks
             // every playlist for its parent, once per call.
-            if parents.is_none() {
-                parents = Some(read_parents(&r, source)?);
+            if tree.is_none() {
+                tree = Some(read_tree_with(&r, source)?);
             }
-            let read = parents.as_ref().map_or(0, |all| all.iter().filter(|parent| **parent == *pid).count());
+            let read = tree.as_ref().map_or(0, |all| all.iter().filter(|node| node.parent == Some(*pid)).count());
             let listed = known.children.get(pid).copied().ok_or_else(|| {
                 AppError::new(ErrorKind::Conflict, "rbxport's own read of the library does not know this folder.")
             })?;
@@ -291,29 +294,94 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             facts.settable.extend(entries.iter().filter_map(|(_, track)| ids.tracks.get(track)));
         }
     }
+    ids.tree = tree;
     ids.index();
     Ok((facts, ids))
 }
 
-/// The parent folder of every playlist in the library, by persistent ID;
-/// playlists with no parent are left out. One read lists the playlists, then
-/// one read per playlist asks for its parent's persistent ID: Music answers
-/// "no such object" for a playlist at the top.
-fn read_parents(r: &Reader<'_>, source: i64) -> AppResult<Vec<u64>> {
+/// One playlist of the library as an Apple Event read gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveNode {
+    pub pid: u64,
+    pub parent: Option<u64>,
+    pub class: Code,
+    pub special_kind: Code,
+}
+
+/// Every playlist in the library, with its parent. Three reads list the
+/// playlists' persistent IDs, classes and special kinds, then one read per
+/// playlist asks for its parent's persistent ID: Music has no working
+/// `whose parent`, and answers "no such object" for a playlist at the top.
+/// The list is counted before and after, so the reads describe one state.
+fn read_tree_with(r: &Reader<'_>, source: i64) -> AppResult<Vec<LiveNode>> {
     let source_ref = || build::by_id(SOURCE, source, Desc::Null);
-    let ids = ints("the playlists", r.get(ID, build::every(PLAYLIST, source_ref()))?)?;
-    let mut parents = Vec::new();
-    for id in ids {
-        let of = build::property(PARENT, build::by_id(PLAYLIST, id, source_ref()));
-        match r.get(PERSISTENT_ID, of) {
-            Ok(Desc::Text(text)) => parents.push(parse_hex(&text).ok_or_else(|| unexpected("a parent's persistent ID", &Desc::Text(text)))?),
-            Ok(other) => return Err(unexpected("a parent's persistent ID", &other)),
-            // Only Music's "no such object" for this very read means "no parent".
-            Err(e) if e.kind == ErrorKind::NotFound && e.detail.as_deref().is_some_and(|d| d.starts_with("error -1728")) => {}
-            Err(e) => return Err(e),
-        }
+    let every = || build::every(PLAYLIST, source_ref());
+    let before = r.count(PLAYLIST, source_ref())?;
+    let ids = ints("the playlists", r.get(ID, every())?)?;
+    let pids = list(r.get(PERSISTENT_ID, every())?);
+    let classes = list(r.get(CLASS, every())?);
+    let kinds = list(r.get(SPECIAL_KIND, every())?);
+    if [pids.len(), classes.len(), kinds.len()].iter().any(|n| *n != ids.len()) || i64::try_from(ids.len()).ok() != Some(before) {
+        return Err(AppError::new(ErrorKind::Conflict, "Music's playlists changed while they were read."));
     }
-    Ok(parents)
+    let mut nodes = Vec::with_capacity(ids.len());
+    for (((id, pid), class), kind) in ids.into_iter().zip(pids).zip(classes).zip(kinds) {
+        let pid = match &pid {
+            Desc::Text(text) => parse_hex(text),
+            _ => None,
+        }
+        .ok_or_else(|| unexpected("a persistent ID", &pid))?;
+        let parent = read_parent(r, build::by_id(PLAYLIST, id, source_ref()))?;
+        nodes.push(LiveNode { pid, parent, class: code_of("a playlist's class", class)?, special_kind: code_of("a special kind", kind)? });
+    }
+    if r.count(PLAYLIST, source_ref())? != before {
+        return Err(AppError::new(ErrorKind::Conflict, "Music's playlists changed while they were read."));
+    }
+    Ok(nodes)
+}
+
+/// Every playlist in the library, with its parent, from `facts`' Music.
+pub fn read_tree(music: &dyn Music, facts: &Facts) -> AppResult<Vec<LiveNode>> {
+    read_tree_with(&Reader { music, process: facts.process }, facts.library_source)
+}
+
+/// A playlist's or folder's name and parent folder, by its `id`.
+pub fn read_name_and_parent(music: &dyn Music, facts: &Facts, id: i64) -> AppResult<(String, Option<u64>)> {
+    let r = Reader { music, process: facts.process };
+    let at = || build::by_id(PLAYLIST, id, build::by_id(SOURCE, facts.library_source, Desc::Null));
+    let name = match r.get(NAME, at())? {
+        Desc::Text(text) => text,
+        other => return Err(unexpected("a playlist's name", &other)),
+    };
+    Ok((name, read_parent(&r, at())?))
+}
+
+/// The persistent ID of `playlist`'s parent folder, or None at the top:
+/// only Music's "no such object" for this very read means "no parent".
+fn read_parent(r: &Reader<'_>, playlist: Desc) -> AppResult<Option<u64>> {
+    match r.get(PERSISTENT_ID, build::property(PARENT, playlist)) {
+        Ok(Desc::Text(text)) => Ok(Some(parse_hex(&text).ok_or_else(|| unexpected("a parent's persistent ID", &Desc::Text(text)))?)),
+        Ok(other) => Err(unexpected("a parent's persistent ID", &other)),
+        Err(e) if e.kind == ErrorKind::NotFound && e.detail.as_deref().is_some_and(|d| d.starts_with("error -1728")) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A library track's `cloud status`, by its `id`.
+pub fn read_cloud_status(music: &dyn Music, facts: &Facts, track: i64) -> AppResult<Code> {
+    let r = Reader { music, process: facts.process };
+    code_of("a cloud status", r.get(CLOUD_STATUS, build::library_track(facts.library_playlist, track))?)
+}
+
+/// The library source's persistent ID: the library's identity (§8c item 5).
+pub fn read_library_identity(music: &dyn Music) -> AppResult<u64> {
+    let process = music.process().ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music is not open."))?;
+    let r = Reader { music, process };
+    let found = r.get(PERSISTENT_ID, build::whose(SOURCE, Desc::Null, KIND, Desc::Enum(LIBRARY_SOURCE)))?;
+    match list(found).as_slice() {
+        [Desc::Text(text)] => parse_hex(text).ok_or_else(|| unexpected("the library's persistent ID", &Desc::Text(text.clone()))),
+        other => Err(AppError::new(ErrorKind::Conflict, "Music answered the library's persistent ID unexpectedly.").with_detail(format!("{other:?}"))),
+    }
 }
 
 /// One reference a change names, and what Music says it is.
@@ -371,7 +439,7 @@ fn shown(desc: AppResult<Desc>) -> Result<String, String> {
 }
 
 /// Sends a read with each reference in `event` and reports what it is.
-fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids) -> Vec<Probe> {
+fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids, seen: &mut HashSet<Desc>) -> Vec<Probe> {
     let mut refs = Vec::new();
     if let Some(direct) = &event.direct {
         references(direct, &mut refs);
@@ -379,8 +447,7 @@ fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids
     for (_, value) in &event.params {
         references(value, &mut refs);
     }
-    let mut seen = HashSet::new();
-    refs.retain(|r| seen.insert(*r));
+    refs.retain(|r| seen.insert((*r).clone()));
     let r = Reader { music, process };
     refs.into_iter()
         .filter(|desc| !matches!(desc, Desc::Object(spec) if spec.class == SOURCE))
@@ -442,12 +509,18 @@ impl Planned {
 
 /// Checks and probes one planned change, logs it, and does not send it.
 pub fn plan(music: &dyn Music, facts: &Facts, ids: &Ids, what: &str, event: &AppleEvent) -> Planned {
+    plan_probing(music, facts, ids, what, event, &mut HashSet::new())
+}
+
+/// [`plan`], probing only references not in `seen`, and adding them: one
+/// edit of many events probes each object once.
+pub fn plan_probing(music: &dyn Music, facts: &Facts, ids: &Ids, what: &str, event: &AppleEvent, seen: &mut HashSet<Desc>) -> Planned {
     let context = Context { facts, target: facts.process, now: Instant::now() };
     let (check, aeprint) = match check_change(event, &context) {
         Ok(change) => (Ok(()), crate::music_sender::describe(&change)),
         Err(refusal) => (Err(refusal.to_string()), String::new()),
     };
-    let probes = probe(music, event, facts.process, ids);
+    let probes = probe(music, event, facts.process, ids, seen);
     let planned = Planned { what: what.to_owned(), aeprint, check, probes };
     tracing::info!(target: "music_shadow", what, check = ?planned.check, sound = planned.sound(), "planned, not sent: {}", planned.aeprint);
     planned
@@ -517,6 +590,9 @@ mod tests {
             Ok(match (property, of.class, of.form, key) {
                 (ID, SOURCE, FORM_TEST, _) => Desc::List(vec![Desc::Int(SRC)]),
                 (ID, PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Int(HOUSE), Desc::Int(DJ)]),
+                (PERSISTENT_ID, PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Text(hex(HOUSE_PID)), Desc::Text(hex(DJ_PID))]),
+                (CLASS, PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Type(USER_PLAYLIST), Desc::Type(FOLDER_PLAYLIST)]),
+                (SPECIAL_KIND, PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Enum(SPECIAL_NONE), Desc::Enum(SPECIAL_FOLDER)]),
                 (ID, LIBRARY_PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Int(LIB)]),
                 (ID, PLAYLIST, FORM_TEST, _) => {
                     let Desc::Typed { fields, .. } = &of.key else { panic!() };
