@@ -108,6 +108,7 @@ pub mod code {
     pub const PARENT: Code = *b"pPlP";
     /// A source's `kind`.
     pub const KIND: Code = *b"pKnd";
+    pub const CLOUD_STATUS: Code = *b"pClS";
 
     // Enumerators.
     pub const SPECIAL_NONE: Code = *b"kNon";
@@ -386,7 +387,8 @@ fn params<'e>(event: &'e AppleEvent, allowed: &[Code]) -> Result<HashMap<Code, &
 
 /// The properties rbxport reads: ids, names and kinds, nothing that makes
 /// Music fetch anything (artwork data, lyrics) or work hard.
-const READABLE: [Code; 9] = [
+const READABLE: [Code; 10] = [
+    code::CLOUD_STATUS,
     code::ID,
     code::PERSISTENT_ID,
     code::CLASS,

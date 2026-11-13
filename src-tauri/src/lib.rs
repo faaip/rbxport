@@ -41,6 +41,8 @@ mod music_backup;
 mod music_sender;
 #[cfg_attr(not(test), expect(dead_code, reason = "the iTunes edit UI that plans through it lands in phase 2 (P4)"))]
 mod music_shadow;
+#[cfg(all(test, target_os = "macos"))]
+mod music_sandbox;
 mod device_library;
 mod link;
 mod rx3_link;

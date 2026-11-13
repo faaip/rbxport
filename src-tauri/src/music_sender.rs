@@ -24,6 +24,8 @@ pub const READ_TIMEOUT_SECONDS: f64 = 10.0;
 
 #[cfg(target_os = "macos")]
 pub use native::{describe, music_process, send_read};
+#[cfg(all(test, target_os = "macos"))]
+pub use native::send_change;
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -236,22 +238,31 @@ mod native {
 
     /// Sends a read to one Music process and answers its result.
     pub fn send_read(read: &CheckedRead<'_>, to: MusicProcess) -> AppResult<Desc> {
+        send(read.event(), to, READ_TIMEOUT_SECONDS, "read")
+    }
+
+    /// Sends one change, in test builds only: the sandbox spikes
+    /// (`music_sandbox.rs`) are the only code that may, and the app cannot.
+    /// Music must still be the process the change was checked against.
+    #[cfg(test)]
+    pub fn send_change(change: &CheckedChange<'_>) -> AppResult<Desc> {
+        send(change.event(), change.target(), 30.0, "change")
+    }
+
+    fn send(event: &AppleEvent, to: MusicProcess, timeout: f64, what: &str) -> AppResult<Desc> {
         if music_process() != Some(to) {
             return Err(AppError::new(ErrorKind::Conflict, "Music was quit or relaunched since it was read."));
         }
-        let apple_event = build(read.event(), to)
-            .ok_or_else(|| AppError::new(ErrorKind::Internal, "The read for Music could not be built."))?;
+        let apple_event = build(event, to)
+            .ok_or_else(|| AppError::new(ErrorKind::Internal, format!("The {what} for Music could not be built.")))?;
         let options = NSAppleEventSendOptions::WaitForReply | NSAppleEventSendOptions::NeverInteract;
-        let reply = apple_event.sendEventWithOptions_timeout_error(options, READ_TIMEOUT_SECONDS).map_err(|e| {
-            AppError::new(ErrorKind::Conflict, "Music did not answer a read.").with_detail(format!(
-                "{} ({})",
-                e.localizedDescription(),
-                e.code()
-            ))
+        let reply = apple_event.sendEventWithOptions_timeout_error(options, timeout).map_err(|e| {
+            AppError::new(ErrorKind::Conflict, format!("Music did not answer a {what}."))
+                .with_detail(format!("{} ({})", e.localizedDescription(), e.code()))
         })?;
         if let Some(number) = reply.paramDescriptorForKeyword(os(ERROR_NUMBER)) {
             let text = reply.paramDescriptorForKeyword(os(ERROR_TEXT)).and_then(|t| t.stringValue()).map(|s| s.to_string());
-            return Err(AppError::new(ErrorKind::Conflict, "Music refused a read.")
+            return Err(AppError::new(ErrorKind::Conflict, format!("Music refused a {what}."))
                 .with_detail(format!("error {}{}", number.int32Value(), text.map(|t| format!(": {t}")).unwrap_or_default())));
         }
         Ok(reply.paramDescriptorForKeyword(os(DIRECT)).map_or(Desc::Null, |d| decode(&d)))
