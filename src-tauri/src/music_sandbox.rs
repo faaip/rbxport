@@ -217,6 +217,24 @@ fn sandbox_subscriptions() {
     println!("{} subscription playlists: {ids:?}", ids.len());
 }
 
+/// Reads the facts of the folders named, as a step will; sends only reads.
+/// `RBXPORT_SANDBOX_FOLDERS=<pid>,<pid> cargo test --lib sandbox_folder_facts -- --ignored --nocapture`.
+#[test]
+#[ignore = "reads the real Music library through Apple Events"]
+fn sandbox_folder_facts() {
+    let Ok(folders) = std::env::var("RBXPORT_SANDBOX_FOLDERS") else { return };
+    let pids: Vec<u64> = folders.split(',').map(|f| crate::itunes_link::parse_hex(f.trim()).unwrap()).collect();
+    let export = read_export(Detail::Entries).unwrap();
+    let known = Known::from_playlists(&export.playlists, pids.iter().copied().collect());
+    let started = Instant::now();
+    let (facts, ids) = read_facts(&RealMusic, &pids, &[], &known).expect("facts");
+    println!("read in {:?}", started.elapsed());
+    for pid in &pids {
+        let p = &facts.playlists[&ids.playlists[pid]];
+        println!("{} {}: class {} child_count {} (iTunesLibrary {})", hex(*pid), playlist(&export, *pid).unwrap().name, crate::music_firewall::show(p.class), p.child_count, known.children[pid]);
+    }
+}
+
 fn ask(question: &str) -> bool {
     print!("{question} [y/N] ");
     std::io::stdout().flush().unwrap();

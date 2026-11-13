@@ -262,7 +262,9 @@ mod native {
         })?;
         if let Some(number) = reply.paramDescriptorForKeyword(os(ERROR_NUMBER)) {
             let text = reply.paramDescriptorForKeyword(os(ERROR_TEXT)).and_then(|t| t.stringValue()).map(|s| s.to_string());
-            return Err(AppError::new(ErrorKind::Conflict, format!("Music refused a {what}."))
+            // errAENoSuchObject: what was named does not exist.
+            let kind = if number.int32Value() == -1728 { ErrorKind::NotFound } else { ErrorKind::Conflict };
+            return Err(AppError::new(kind, format!("Music refused a {what}."))
                 .with_detail(format!("error {}{}", number.int32Value(), text.map(|t| format!(": {t}")).unwrap_or_default())));
         }
         Ok(reply.paramDescriptorForKeyword(os(DIRECT)).map_or(Desc::Null, |d| decode(&d)))

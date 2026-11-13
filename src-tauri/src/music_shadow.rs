@@ -209,6 +209,7 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
         // setting are read, no track's title, artist or album may change.
         files_stay_put: HashSet::new(),
     };
+    let mut parents: Option<Vec<u64>> = None;
     for pid in playlists {
         let found = build::whose(PLAYLIST, source_ref(), PERSISTENT_ID, Desc::Text(hex(*pid)));
         let id = one("playlist with that persistent ID", r.get(ID, found)?)?;
@@ -221,10 +222,14 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             playlist.genius = boolean("genius", r.get(GENIUS, at())?)?;
         }
         if class == FOLDER_PLAYLIST {
-            // Two reads must agree a folder is empty: a `whose parent` that
-            // matched nothing by mistake must not make a full one look empty.
-            let children = build::whose(PLAYLIST, source_ref(), PARENT, at());
-            let read = ints("a folder's playlists", r.get(ID, children)?)?.len();
+            // Two reads must agree on what a folder holds, so a read that
+            // missed something cannot make a full folder look empty. Music
+            // has no working `whose parent`, so the Apple Event side asks
+            // every playlist for its parent, once per call.
+            if parents.is_none() {
+                parents = Some(read_parents(&r, source)?);
+            }
+            let read = parents.as_ref().map_or(0, |all| all.iter().filter(|parent| **parent == *pid).count());
             let listed = known.children.get(pid).copied().ok_or_else(|| {
                 AppError::new(ErrorKind::Conflict, "rbxport's own read of the library does not know this folder.")
             })?;
@@ -269,6 +274,27 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
     }
     ids.index();
     Ok((facts, ids))
+}
+
+/// The parent folder of every playlist in the library, by persistent ID;
+/// playlists with no parent are left out. One read lists the playlists, then
+/// one read per playlist asks for its parent's persistent ID: Music answers
+/// "no such object" for a playlist at the top.
+fn read_parents(r: &Reader<'_>, source: i64) -> AppResult<Vec<u64>> {
+    let source_ref = || build::by_id(SOURCE, source, Desc::Null);
+    let ids = ints("the playlists", r.get(ID, build::every(PLAYLIST, source_ref()))?)?;
+    let mut parents = Vec::new();
+    for id in ids {
+        let of = build::property(PARENT, build::by_id(PLAYLIST, id, source_ref()));
+        match r.get(PERSISTENT_ID, of) {
+            Ok(Desc::Text(text)) => parents.push(parse_hex(&text).ok_or_else(|| unexpected("a parent's persistent ID", &Desc::Text(text)))?),
+            Ok(other) => return Err(unexpected("a parent's persistent ID", &other)),
+            // Only Music's "no such object" for this very read means "no parent".
+            Err(e) if e.kind == ErrorKind::NotFound && e.detail.as_deref().is_some_and(|d| d.starts_with("error -1728")) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(parents)
 }
 
 /// One reference a change names, and what Music says it is.
@@ -458,16 +484,23 @@ mod tests {
                 _ => None,
             };
             let text = |t: &str| Ok(Desc::Text(t.to_owned()));
+            // `persistent ID of parent of playlist id N`: HOUSE is in DJ; DJ is at the top.
+            if property == PERSISTENT_ID && of.class == PROPERTY {
+                let owner = spec_of(&of.container);
+                return match owner.key {
+                    Desc::Int(HOUSE) => text(&hex(DJ_PID)),
+                    _ => Err(AppError::new(ErrorKind::NotFound, "no parent").with_detail("error -1728")),
+                };
+            }
             Ok(match (property, of.class, of.form, key) {
                 (ID, SOURCE, FORM_TEST, _) => Desc::List(vec![Desc::Int(SRC)]),
+                (ID, PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Int(HOUSE), Desc::Int(DJ)]),
                 (ID, LIBRARY_PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Int(LIB)]),
                 (ID, PLAYLIST, FORM_TEST, _) => {
                     let Desc::Typed { fields, .. } = &of.key else { panic!() };
                     match &fields[2].1 {
                         Desc::Text(t) if *t == hex(HOUSE_PID) => Desc::List(vec![Desc::Int(HOUSE)]),
                         Desc::Text(t) if *t == hex(DJ_PID) => Desc::List(vec![Desc::Int(DJ)]),
-                        // Children of DJ: HOUSE.
-                        Desc::Object(_) => Desc::List(vec![Desc::Int(HOUSE)]),
                         _ => Desc::List(vec![]),
                     }
                 }
