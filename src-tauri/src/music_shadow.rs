@@ -165,6 +165,8 @@ pub struct Known {
     pub ticked: HashSet<u64>,
     /// The playlists in each folder, by persistent ID.
     pub children: HashMap<u64, usize>,
+    /// The entries of each playlist, hidden ones included, by persistent ID.
+    pub entries: HashMap<u64, usize>,
 }
 
 impl Known {
@@ -178,7 +180,12 @@ impl Known {
         for parent in playlists.iter().filter_map(|p| p.parent) {
             *children.entry(parent).or_default() += 1;
         }
-        Self { ticked, children }
+        let entries = playlists
+            .iter()
+            .filter(|p| p.kind != crate::itunes_link::MusicPlaylistKind::Folder)
+            .map(|p| (p.id, p.items.len()))
+            .collect();
+        Self { ticked, children, entries }
     }
 }
 
@@ -239,10 +246,22 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             }
             playlist.child_count = read.max(listed) as u64;
         } else {
-            let entry_ids = ints("a playlist's entries", r.get(ID, build::every(TRACK, at()))?)?;
-            let entry_tracks = list(r.get(PERSISTENT_ID, build::every(TRACK, at()))?);
-            playlist.track_count = u64::try_from(r.count(TRACK, at())?).unwrap_or(0);
-            if entry_ids.len() != entry_tracks.len() || playlist.track_count != entry_ids.len() as u64 {
+            // Counted first: Music answers "no such object" for every track of
+            // an empty playlist rather than an empty list. Counted again after,
+            // so the entries read are the playlist's whole, unchanged content.
+            let counted = r.count(TRACK, at())?;
+            let (entry_ids, entry_tracks) = if counted == 0 {
+                (Vec::new(), Vec::new())
+            } else {
+                (ints("a playlist's entries", r.get(ID, build::every(TRACK, at()))?)?, list(r.get(PERSISTENT_ID, build::every(TRACK, at()))?))
+            };
+            // An empty count is what lets a playlist be deleted: iTunesLibrary
+            // must not list entries in it.
+            if counted == 0 && known.entries.get(pid).copied().unwrap_or(0) > 0 {
+                return Err(AppError::new(ErrorKind::Conflict, "Music's two reads disagree about whether this playlist is empty."));
+            }
+            playlist.track_count = u64::try_from(counted).unwrap_or(0);
+            if r.count(TRACK, at())? != counted || entry_ids.len() != entry_tracks.len() || playlist.track_count != entry_ids.len() as u64 {
                 return Err(AppError::new(ErrorKind::Conflict, "The playlist changed while it was read."));
             }
             let mut entries = Vec::with_capacity(entry_ids.len());
@@ -452,6 +471,8 @@ mod tests {
     const LIB: i64 = 65;
     const HOUSE: i64 = 900;
     const DJ: i64 = 901;
+    const EMPTY: i64 = 902;
+    const EMPTY_PID: u64 = 0xCCCC;
     const HOUSE_PID: u64 = 0xAAAA;
     const DJ_PID: u64 = 0xBBBB;
     const SONG_PID: u64 = 0x1111;
@@ -474,7 +495,8 @@ mod tests {
             self.sent.borrow_mut().push(event.clone());
             let direct = event.direct.as_ref().unwrap();
             if event.id != GET {
-                return Ok(Desc::Int(2));
+                let empty = matches!(direct, Desc::Object(spec) if spec.key == Desc::Int(EMPTY));
+                return Ok(Desc::Int(if empty { 0 } else { 2 }));
             }
             let prop = spec_of(direct);
             let Desc::Type(property) = prop.key else { panic!() };
@@ -501,14 +523,19 @@ mod tests {
                     match &fields[2].1 {
                         Desc::Text(t) if *t == hex(HOUSE_PID) => Desc::List(vec![Desc::Int(HOUSE)]),
                         Desc::Text(t) if *t == hex(DJ_PID) => Desc::List(vec![Desc::Int(DJ)]),
+                        Desc::Text(t) if *t == hex(EMPTY_PID) => Desc::List(vec![Desc::Int(EMPTY)]),
                         _ => Desc::List(vec![]),
                     }
                 }
                 (ID, TRACK, FORM_TEST, _) => Desc::List(vec![Desc::Int(SONG)]),
                 (CLASS, PLAYLIST, _, Some(DJ)) => Desc::Type(FOLDER_PLAYLIST),
-                (SPECIAL_KIND, _, _, Some(HOUSE)) => Desc::Enum(SPECIAL_NONE),
+                (SPECIAL_KIND, _, _, Some(HOUSE | EMPTY)) => Desc::Enum(SPECIAL_NONE),
                 (SPECIAL_KIND, _, _, Some(DJ)) => Desc::Enum(SPECIAL_FOLDER),
                 (SMART | GENIUS, _, _, _) => Desc::Bool(false),
+                // Music's answer for every track of an empty playlist.
+                (ID | PERSISTENT_ID, TRACK, FORM_INDEX, _) if matches!(&of.container, Desc::Object(c) if c.key == Desc::Int(EMPTY)) => {
+                    return Err(AppError::new(ErrorKind::NotFound, "Music refused a read.").with_detail("error -1728"));
+                }
                 (ID, TRACK, FORM_INDEX, _) => Desc::List(vec![Desc::Int(70), Desc::Int(71)]),
                 (PERSISTENT_ID, TRACK, FORM_INDEX, _) => Desc::List(vec![Desc::Text(hex(SONG_PID)), Desc::Text(hex(SONG_PID))]),
                 (PERSISTENT_ID, TRACK, FORM_ID, Some(70 | 71 | SONG)) => return text(&hex(SONG_PID)),
@@ -526,7 +553,7 @@ mod tests {
     fn facts_come_from_reads_and_a_planned_change_is_probed_but_never_sent() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
         let ticked: HashSet<u64> = [HOUSE_PID, DJ_PID].into_iter().collect();
-        let known = Known { ticked, children: [(DJ_PID, 1)].into_iter().collect() };
+        let known = Known { ticked, children: [(DJ_PID, 1)].into_iter().collect(), entries: HashMap::new() };
         let (facts, ids) = read_facts(&music, &[HOUSE_PID, DJ_PID], &[SONG_PID], &known).unwrap();
         assert_eq!(facts.library_source, SRC);
         assert_eq!(facts.library_playlist, LIB);
@@ -553,10 +580,23 @@ mod tests {
     fn a_folder_the_two_reads_disagree_about_is_refused() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
         let ticked: HashSet<u64> = [DJ_PID].into_iter().collect();
-        let known = Known { ticked: ticked.clone(), children: [(DJ_PID, 3)].into_iter().collect() };
+        let known = Known { ticked: ticked.clone(), children: [(DJ_PID, 3)].into_iter().collect(), entries: HashMap::new() };
         assert!(read_facts(&music, &[DJ_PID], &[], &known).is_err());
-        let unknown = Known { ticked, children: HashMap::new() };
+        let unknown = Known { ticked, children: HashMap::new(), entries: HashMap::new() };
         assert!(read_facts(&music, &[DJ_PID], &[], &unknown).is_err());
+    }
+
+    #[test]
+    fn an_empty_playlist_reads_as_empty() {
+        let music = Fake { sent: RefCell::new(Vec::new()) };
+        let known = Known { ticked: [EMPTY_PID].into_iter().collect(), children: HashMap::new(), entries: [(EMPTY_PID, 0)].into_iter().collect() };
+        let (facts, ids) = read_facts(&music, &[EMPTY_PID], &[], &known).unwrap();
+        let empty = &facts.playlists[&EMPTY];
+        assert_eq!((empty.track_count, empty.entries.len()), (0, 0));
+        assert_eq!(ids.entries[&EMPTY_PID], vec![]);
+        // Counted empty by Apple Event, listed with entries by iTunesLibrary: refused.
+        let disagree = Known { entries: [(EMPTY_PID, 4)].into_iter().collect(), ..known };
+        assert!(read_facts(&music, &[EMPTY_PID], &[], &disagree).is_err());
     }
 
     #[test]
