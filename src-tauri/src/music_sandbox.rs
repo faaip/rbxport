@@ -233,6 +233,10 @@ fn sandbox_folder_facts() {
         let p = &facts.playlists[&ids.playlists[pid]];
         println!("{} {}: class {} child_count {} (iTunesLibrary {})", hex(*pid), playlist(&export, *pid).unwrap().name, crate::music_firewall::show(p.class), p.child_count, known.children[pid]);
     }
+    // Plans (never sends) step 1 against the first folder, as the run would.
+    let event = build::make(USER_PLAYLIST, "sandbox A", Some(ids.playlists[&pids[0]]));
+    let planned = plan(&RealMusic, &facts, &ids, "step 1, planned only", &event);
+    println!("step 1 planned: check {:?}, sound {}, probes {:?}", planned.check, planned.sound(), planned.probes.iter().map(|p| (p.reference.clone(), p.outcome())).collect::<Vec<_>>());
 }
 
 fn ask(question: &str) -> bool {
