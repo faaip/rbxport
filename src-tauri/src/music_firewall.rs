@@ -232,8 +232,6 @@ pub struct Facts {
 
 /// How old the facts may be when an event built from them is sent.
 pub const MAX_FACT_AGE: Duration = Duration::from_secs(10);
-/// The most references one event may carry.
-pub const MAX_REFS: usize = 5000;
 
 /// Where and when an event is about to be sent.
 #[derive(Debug, Clone, Copy)]
@@ -271,7 +269,6 @@ pub enum Refusal {
     File(PathBuf),
     /// A title, artist or album change Music could follow by moving the file.
     MovesFile(i64),
-    TooMany,
 }
 
 pub(crate) fn show(code: Code) -> String {
@@ -294,7 +291,6 @@ impl fmt::Display for Refusal {
             Self::Value(p) => write!(f, "the value for '{}' is out of range", show(*p)),
             Self::File(path) => write!(f, "{} may not be added to Music", path.display()),
             Self::MovesFile(id) => write!(f, "changing track {id} could make Music move its file"),
-            Self::TooMany => write!(f, "the change names more than {MAX_REFS} items"),
         }
     }
 }
@@ -448,16 +444,6 @@ fn by_id(desc: &Desc, class: Code) -> Option<(i64, &Desc)> {
     }
 }
 
-/// The items of a direct object that is one reference or a list of them.
-fn items(desc: &Desc) -> Result<Vec<&Desc>, Refusal> {
-    match desc {
-        Desc::List(list) if list.is_empty() => Err(Refusal::Shape("empty list")),
-        Desc::List(list) if list.len() > MAX_REFS => Err(Refusal::TooMany),
-        Desc::List(list) => Ok(list.iter().collect()),
-        one => Ok(vec![one]),
-    }
-}
-
 /// The object of `end of X`, or `desc` itself.
 fn end_of(desc: &Desc) -> &Desc {
     match desc {
@@ -550,12 +536,11 @@ impl Gate<'_> {
             let folder = self.writable_folder(id)?;
             return if folder.child_count == 0 { Ok(()) } else { Err(Refusal::NotEmpty(id)) };
         }
-        for item in items(direct)? {
-            let (entry, from) = by_id(item, code::TRACK).ok_or(Refusal::Shape("delete target"))?;
-            let playlist = self.playlist_ref(from).ok_or(Refusal::Shape("delete target"))?;
-            if !self.writable_playlist(playlist)?.entries.contains(&entry) {
-                return Err(Refusal::NotAnEntry { playlist, entry });
-            }
+        // One entry per event: Music refuses a list here (-1708, 2026-11-13).
+        let (entry, from) = by_id(direct, code::TRACK).ok_or(Refusal::Shape("delete target"))?;
+        let playlist = self.playlist_ref(from).ok_or(Refusal::Shape("delete target"))?;
+        if !self.writable_playlist(playlist)?.entries.contains(&entry) {
+            return Err(Refusal::NotAnEntry { playlist, entry });
         }
         Ok(())
     }
@@ -662,15 +647,14 @@ impl Gate<'_> {
     fn add(&self, event: &AppleEvent) -> Result<(), Refusal> {
         params(event, &[])?;
         let direct = event.direct.as_ref().ok_or(Refusal::Shape("direct object"))?;
-        for item in items(direct)? {
-            let Desc::File(path) = item else { return Err(Refusal::Shape("file")) };
-            let listing = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| NOT_ADDABLE.contains(&e.to_ascii_lowercase().as_str()));
-            if listing || !self.facts.addable.contains(path) {
-                return Err(Refusal::File(path.clone()));
-            }
+        // One file per event, as for every other change.
+        let Desc::File(path) = direct else { return Err(Refusal::Shape("file")) };
+        let listing = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| NOT_ADDABLE.contains(&e.to_ascii_lowercase().as_str()));
+        if listing || !self.facts.addable.contains(path) {
+            return Err(Refusal::File(path.clone()));
         }
         Ok(())
     }
@@ -704,7 +688,7 @@ fn track_value(field: Code, value: &Desc) -> Result<(), Refusal> {
 /// shapes are the ones [`check`] knows.
 pub mod build {
     use super::{code, AppleEvent, Code, Desc, ObjectSpecifier};
-    use std::path::PathBuf;
+    use std::path::Path;
 
     pub fn by_id(class: Code, id: i64, container: Desc) -> Desc {
         Desc::Object(Box::new(ObjectSpecifier { class, form: code::FORM_ID, key: Desc::Int(id), container }))
@@ -737,14 +721,6 @@ pub mod build {
 
     fn event(class: Code, id: Code, direct: Option<Desc>, params: Vec<(Code, Desc)>) -> AppleEvent {
         AppleEvent { class, id, direct, params }
-    }
-
-    fn one_or_list(mut refs: Vec<Desc>) -> Desc {
-        if refs.len() == 1 {
-            refs.remove(0)
-        } else {
-            Desc::List(refs)
-        }
     }
 
     /// kAEAll as typeAbsoluteOrdinal carries it: an `OSType`, so a number in
@@ -781,9 +757,9 @@ pub mod build {
         event(code::CORE, code::COUNT, Some(of), vec![(code::NEW, Desc::Type(class))])
     }
 
-    pub fn remove_entries(playlist: i64, entries: &[i64]) -> AppleEvent {
-        let refs = entries.iter().map(|e| entry(playlist, *e)).collect();
-        event(code::CORE, code::DELETE, Some(one_or_list(refs)), vec![])
+    /// Removes one entry from a playlist: Music takes one per `delete`.
+    pub fn remove_entry(playlist: i64, entry_id: i64) -> AppleEvent {
+        event(code::CORE, code::DELETE, Some(entry(playlist, entry_id)), vec![])
     }
 
     /// Appends one track: Music takes one per `duplicate`.
@@ -822,9 +798,9 @@ pub mod build {
         event(code::CORE, code::SET, Some(property(field, library_track(library_playlist, track))), vec![(code::DATA, value)])
     }
 
-    pub fn add_files(files: &[PathBuf]) -> AppleEvent {
-        let refs = files.iter().map(|f| Desc::File(f.clone())).collect();
-        event(code::HOOK, code::ADD, Some(one_or_list(refs)), vec![])
+    /// Adds one file to the library, never to a playlist.
+    pub fn add_file(file: &Path) -> AppleEvent {
+        event(code::HOOK, code::ADD, Some(Desc::File(file.to_path_buf())), vec![])
     }
 
     pub fn export_xml(of: Desc) -> AppleEvent {
@@ -838,6 +814,7 @@ mod tests {
     use super::build::{self, by_id};
     use super::code::*;
     use super::*;
+    use std::path::Path;
 
     const LIB_SOURCE: i64 = 1;
     const LIB_PLAYLIST: i64 = 2;
@@ -1257,8 +1234,8 @@ mod tests {
         let fake = Fake::new();
         let facts = fake.facts();
         let events = vec![
-            build::remove_entries(HOUSE, &[202]),
-            build::remove_entries(HOUSE, &[201, 203]),
+            build::remove_entry(HOUSE, 202),
+            build::remove_entry(HOUSE, 203),
             build::append(LIB_PLAYLIST, 1003, HOUSE),
             build::append(LIB_PLAYLIST, 1005, EMPTY),
             build::delete_empty_playlist(EMPTY),
@@ -1271,7 +1248,7 @@ mod tests {
             build::set_track_field(LIB_PLAYLIST, 1001, RATING, Desc::Int(80)),
             build::set_track_field(LIB_PLAYLIST, 1002, COMMENT, Desc::Text(String::new())),
             build::set_track_field(LIB_PLAYLIST, 1001, BPM, Desc::Int(124)),
-            build::add_files(&[PathBuf::from("/Users/me/Music/new.aiff")]),
+            build::add_file(Path::new("/Users/me/Music/new.aiff")),
             build::export_xml(build::user_playlist(HOUSE)),
             build::export_xml(build::by_id(LIBRARY_PLAYLIST, LIB_PLAYLIST, Desc::Null)),
             // Through the library source instead of the application.
@@ -1290,7 +1267,7 @@ mod tests {
         assert!(check(&read, None).is_ok());
         let count = event(CORE, COUNT, Some(spec(TRACK, FORM_INDEX, all_key(), build::user_playlist(HOUSE))), vec![(NEW, Desc::Type(TRACK))]);
         assert!(check(&count, None).is_ok());
-        assert_eq!(check(&build::remove_entries(HOUSE, &[202]), None).unwrap_err(), Refusal::NoFacts);
+        assert_eq!(check(&build::remove_entry(HOUSE, 202), None).unwrap_err(), Refusal::NoFacts);
         // A read with a stray parameter is not one rbxport sends.
         let odd = event(CORE, GET, Some(build::user_playlist(HOUSE)), vec![(DATA, Desc::Int(1))]);
         assert!(check(&odd, None).is_err());
@@ -1452,10 +1429,10 @@ mod tests {
             vec![(NEW, Desc::Type(USER_PLAYLIST)), (PROPERTIES, Desc::Record(vec![(NAME, Desc::Text("x".into())), (*b"pSmt", Desc::Bool(true))]))],
         ));
         // add: never a playlist or library file, even one listed as addable.
-        assert_eq!(refuses(&build::add_files(&[PathBuf::from("/Users/me/Music/list.m3u8")])), Refusal::File(PathBuf::from("/Users/me/Music/list.m3u8")));
+        assert_eq!(refuses(&build::add_file(Path::new("/Users/me/Music/list.m3u8"))), Refusal::File(PathBuf::from("/Users/me/Music/list.m3u8")));
         // add: only allowlisted files, never to a playlist.
-        assert_eq!(refuses(&build::add_files(&[PathBuf::from("/Users/me/Music")])), Refusal::File(PathBuf::from("/Users/me/Music")));
-        let mut to_playlist = build::add_files(&[PathBuf::from("/Users/me/Music/new.aiff")]);
+        assert_eq!(refuses(&build::add_file(Path::new("/Users/me/Music"))), Refusal::File(PathBuf::from("/Users/me/Music")));
+        let mut to_playlist = build::add_file(Path::new("/Users/me/Music/new.aiff"));
         to_playlist.params.push((TO, build::user_playlist(HOUSE)));
         refuses(&to_playlist);
         // export: never to a file.
@@ -1502,13 +1479,14 @@ mod tests {
     #[test]
     fn facts_must_be_fresh_and_from_the_same_music() {
         let facts = Fake::new().facts();
-        let e = build::remove_entries(HOUSE, &[202]);
+        let e = build::remove_entry(HOUSE, 202);
         let relaunched = Context { facts: &facts, target: MusicProcess { pid: 700, launched_ms: 2_000 }, now: facts.read_at };
         assert_eq!(check(&e, Some(&relaunched)).unwrap_err(), Refusal::WrongProcess);
         let late = Context { facts: &facts, target: PROCESS, now: facts.read_at + MAX_FACT_AGE + Duration::from_millis(1) };
         assert_eq!(check(&e, Some(&late)).unwrap_err(), Refusal::StaleFacts);
-        let too_many: Vec<i64> = (0..=MAX_REFS as i64).collect();
-        assert_eq!(refuses(&build::remove_entries(HOUSE, &too_many)), Refusal::TooMany);
+        // One entry per event: a list is refused, as Music refuses it.
+        let list = Desc::List(vec![build::entry(HOUSE, 201), build::entry(HOUSE, 203)]);
+        assert_eq!(refuses(&event(CORE, DELETE, Some(list), vec![])), Refusal::Shape("delete target"));
     }
 
     /// A small deterministic generator, so the random cases repeat exactly.
@@ -1644,7 +1622,7 @@ mod tests {
         let facts = fake.facts();
         let ctx = context(&facts);
         let valid = [
-            build::remove_entries(HOUSE, &[201, 203]),
+            build::remove_entry(HOUSE, 201),
             build::append(LIB_PLAYLIST, 1003, HOUSE),
             build::delete_empty_playlist(EMPTY),
             build::delete_empty_folder(EMPTY_FOLDER),
@@ -1652,7 +1630,7 @@ mod tests {
             build::rename(build::user_playlist(HOUSE), "H"),
             build::move_into(EMPTY, DJ),
             build::set_track_field(LIB_PLAYLIST, 1001, RATING, Desc::Int(60)),
-            build::add_files(&[PathBuf::from("/Users/me/Music/new.aiff")]),
+            build::add_file(Path::new("/Users/me/Music/new.aiff")),
             build::export_xml(build::user_playlist(HOUSE)),
         ];
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);

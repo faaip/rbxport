@@ -31,7 +31,7 @@ use crate::music_firewall::{build, check_change, check_read, AppleEvent, Context
 use crate::music_shadow::{plan, read_facts, Ids, Known, Outcome, RealMusic};
 
 /// The events the run sends.
-const STEPS: usize = 19;
+const STEPS: usize = 20;
 
 /// The artist every dummy track has.
 pub const SANDBOX_ARTIST: &str = "rbxport sandbox";
@@ -293,6 +293,8 @@ struct Run {
     added: Option<u64>,
     add_file: PathBuf,
     events: usize,
+    /// The first step to send; earlier ones were done in an earlier run.
+    from: usize,
 }
 
 impl Run {
@@ -331,15 +333,21 @@ impl Run {
     /// One event: snapshot, facts, check and probe, approval, a fresh read
     /// that must rebuild the same event, send, read back, and the diffs.
     /// `grows` is how many tracks the library gains (1 for `add`, else 0).
-    /// Answers Music's reply.
+    /// Answers Music's reply, or `None` for a step skipped as done in an
+    /// earlier run (a sent `delete` answers `Some(Desc::Null)`).
     fn step(
         &mut self,
         title: &str,
         grows: i64,
         build_event: impl Fn(&Facts, &Ids) -> AppleEvent,
         expect: impl Fn(&LibraryExport) -> bool,
-    ) -> Desc {
+    ) -> Option<Desc> {
         let number = self.events + 1;
+        if number < self.from {
+            self.events += 1;
+            println!("=== step {number} of {STEPS}: {title}: done in an earlier run, skipped ===");
+            return None;
+        }
         println!("\n=== step {number} of {STEPS}: {title} ===");
         let before = snapshot();
         let (facts, ids) = self.facts(&before.export);
@@ -397,7 +405,7 @@ impl Run {
             self.check_outside(&before, &fresh, count + grows, label);
         }
         println!("step {number} OK");
-        reply
+        Some(reply)
     }
 
     fn check_outside(&self, before: &Snapshot, facts: &Facts, count: i64, label: &str) {
@@ -406,6 +414,24 @@ impl Run {
         assert!(changes.is_empty(), "STOPPED: {label}, something outside the sandbox changed:\n{}", changes.join("\n"));
         assert_eq!(Self::library_count(facts), count, "STOPPED: {label}, the library has the wrong number of tracks");
         println!("  {label}: nothing outside the sandbox changed; the library has {count} tracks");
+    }
+
+    /// What a step made: from Music's reply, or, for a step done in an
+    /// earlier run, the one playlist in the sandbox with one of `names`;
+    /// `None` when an earlier run has deleted it since. More than one
+    /// stops the run.
+    fn made_or_found(&self, reply: Option<&Desc>, names: &[&str]) -> Option<u64> {
+        if let Some(reply) = reply {
+            return Some(Self::made(reply));
+        }
+        let now = read_export(Detail::Entries).unwrap();
+        let inside = sandbox_playlists(&now.playlists, self.folder);
+        let found: Vec<u64> = now.playlists.iter().filter(|p| inside.contains(&p.id) && names.contains(&p.name.as_str())).map(|p| p.id).collect();
+        assert!(found.len() <= 1, "STOPPED: resuming found {} of {names:?} in the sandbox", found.len());
+        if let Some(id) = found.first() {
+            println!("  (found {} from the earlier run)", hex(*id));
+        }
+        found.first().copied()
     }
 
     /// The persistent ID of what a `make` or `add` answered.
@@ -459,8 +485,15 @@ fn sandbox_run() {
     let start = read_export(Detail::Tracks).expect("iTunesLibrary read");
     let sandbox = playlist(&start, folder).expect("no playlist or folder with that persistent ID");
     assert_eq!(sandbox.kind, MusicPlaylistKind::Folder, "RBXPORT_SANDBOX_FOLDER must be a folder");
+    // Resuming from step N continues what an earlier run left in the sandbox.
+    let from: usize = std::env::var("RBXPORT_SANDBOX_FROM").ok().and_then(|m| m.parse().ok()).unwrap_or(1);
+    assert!((1..=STEPS).contains(&from), "RBXPORT_SANDBOX_FROM must be 1–{STEPS}");
     let inside = sandbox_playlists(&start.playlists, folder);
-    assert_eq!(inside.len(), 1, "start with an empty sandbox folder");
+    if from == 1 {
+        assert_eq!(inside.len(), 1, "start with an empty sandbox folder");
+    } else {
+        println!("Resuming at step {from}: steps 1–{} were done in an earlier run.", from - 1);
+    }
     let mut dummies: Vec<(String, u64)> = start
         .tracks
         .iter()
@@ -504,7 +537,7 @@ fn sandbox_run() {
     assert!(noise.is_empty(), "STOPPED: Music changed on its own; find out why first:\n{}", noise.join("\n"));
     println!("no noise");
 
-    let mut run = Run { music: RealMusic, folder, updating, dummies: dummies.iter().map(|(_, id)| *id).collect(), added: None, add_file, events: 0 };
+    let mut run = Run { music: RealMusic, folder, updating, dummies: dummies.iter().map(|(_, id)| *id).collect(), added: None, add_file, events: 0, from };
     let d = run.dummies.clone();
     let entries_of = |export: &LibraryExport, id: u64| playlist(export, id).map(|p| p.items.clone());
 
@@ -515,44 +548,47 @@ fn sandbox_run() {
         |_, ids| build::make(USER_PLAYLIST, "sandbox A", Some(ids.playlists[&folder])),
         |e| e.playlists.iter().any(|p| p.name == "sandbox A" && p.parent == Some(folder)),
     );
-    let a = Run::made(&reply);
+    let a = run.made_or_found(reply.as_ref(), &["sandbox A", "sandbox A renamed"]);
+    // A step that needs A when it is gone stops, in its own planning,
+    // before anything is sent.
+    let a = || a.expect("STOPPED: sandbox A is not in the sandbox");
     // 2–3. Append three dummies, then the first again: always at the end?
     // One track per event: Music refuses a list.
     for n in 0..3 {
         run.step(
             &format!("append dummy {} to sandbox A", n + 1),
             0,
-            |f, ids| build::append(f.library_playlist, ids.tracks[&d[n]], ids.playlists[&a]),
-            |e| entries_of(e, a) == Some(d[..=n].to_vec()),
+            |f, ids| build::append(f.library_playlist, ids.tracks[&d[n]], ids.playlists[&a()]),
+            |e| entries_of(e, a()) == Some(d[..=n].to_vec()),
         );
     }
     run.step(
         "append dummy 1 again: a second copy, at the end",
         0,
-        |f, ids| build::append(f.library_playlist, ids.tracks[&d[0]], ids.playlists[&a]),
-        |e| entries_of(e, a) == Some(vec![d[0], d[1], d[2], d[0]]),
+        |f, ids| build::append(f.library_playlist, ids.tracks[&d[0]], ids.playlists[&a()]),
+        |e| entries_of(e, a()) == Some(vec![d[0], d[1], d[2], d[0]]),
     );
     // 4. Spike 3: remove only the second copy.
     run.step(
         "remove only the second copy of dummy 1 (the last entry)",
         0,
-        |_, ids| build::remove_entries(ids.playlists[&a], &[ids.entries[&a].last().unwrap().0]),
-        |e| entries_of(e, a) == Some(vec![d[0], d[1], d[2]]),
+        |_, ids| build::remove_entry(ids.playlists[&a()], ids.entries[&a()].last().unwrap().0),
+        |e| entries_of(e, a()) == Some(vec![d[0], d[1], d[2]]),
     );
     run.step(
         "remove dummy 2",
         0,
         |_, ids| {
-            let entry = ids.entries[&a].iter().find(|(_, t)| *t == d[1]).unwrap().0;
-            build::remove_entries(ids.playlists[&a], &[entry])
+            let entry = ids.entries[&a()].iter().find(|(_, t)| *t == d[1]).unwrap().0;
+            build::remove_entry(ids.playlists[&a()], entry)
         },
-        |e| entries_of(e, a) == Some(vec![d[0], d[2]]),
+        |e| entries_of(e, a()) == Some(vec![d[0], d[2]]),
     );
     run.step(
         "rename sandbox A to \"sandbox A renamed\"",
         0,
-        |_, ids| build::rename(build::user_playlist(ids.playlists[&a]), "sandbox A renamed"),
-        |e| playlist(e, a).is_some_and(|p| p.name == "sandbox A renamed"),
+        |_, ids| build::rename(build::user_playlist(ids.playlists[&a()]), "sandbox A renamed"),
+        |e| playlist(e, a()).is_some_and(|p| p.name == "sandbox A renamed"),
     );
     // 7–8. A folder inside the sandbox, and a move into it.
     let reply = run.step(
@@ -561,31 +597,50 @@ fn sandbox_run() {
         |_, ids| build::make(FOLDER_PLAYLIST, "sandbox sub", Some(ids.playlists[&folder])),
         |e| e.playlists.iter().any(|p| p.name == "sandbox sub" && p.parent == Some(folder)),
     );
-    let sub = Run::made(&reply);
+    let sub = run.made_or_found(reply.as_ref(), &["sandbox sub"]);
+    let sub = || sub.expect("STOPPED: sandbox sub is not in the sandbox");
     run.step(
         "move sandbox A into sandbox sub",
         0,
-        |_, ids| build::move_into(ids.playlists[&a], ids.playlists[&sub]),
-        |e| playlist(e, a).is_some_and(|p| p.parent == Some(sub)),
+        |_, ids| build::move_into(ids.playlists[&a()], ids.playlists[&sub()]),
+        |e| playlist(e, a()).is_some_and(|p| p.parent == Some(sub())),
     );
-    // 9–11. A delete is: remove every entry, then delete the empty playlist.
-    run.step(
-        "remove every entry of sandbox A",
-        0,
-        |_, ids| build::remove_entries(ids.playlists[&a], &ids.entries[&a].iter().map(|(e, _)| *e).collect::<Vec<_>>()),
-        |e| entries_of(e, a) == Some(vec![]),
-    );
-    run.step("delete the empty sandbox A", 0, |_, ids| build::delete_empty_playlist(ids.playlists[&a]), |e| playlist(e, a).is_none());
-    let process_before = crate::music_sender::music_process();
-    wait_for_enter("\nQuit Music, open it again (Music has shown a deleted playlist's ghost before), then press Enter.");
-    let relaunched = crate::music_sender::music_process().expect("STOPPED: Music is not open");
-    assert_ne!(Some(relaunched), process_before, "STOPPED: Music was not relaunched");
-    assert!(playlist(&read_export(Detail::Entries).unwrap(), a).is_none(), "STOPPED: the deleted sandbox A came back after the relaunch");
-    run.step("delete the empty folder sandbox sub", 0, |_, ids| build::delete_empty_folder(ids.playlists[&sub]), |e| playlist(e, sub).is_none());
+    // 11–13. A delete is: remove every entry, one per event (Music takes no
+    // list), then delete the empty playlist.
+    for (n, left) in [(0, vec![d[2]]), (2, vec![])] {
+        run.step(
+            &format!("remove dummy {} from sandbox A", n + 1),
+            0,
+            |_, ids| {
+                let entry = ids.entries[&a()].iter().find(|(_, t)| *t == d[n]).expect("the entry").0;
+                build::remove_entry(ids.playlists[&a()], entry)
+            },
+            |e| entries_of(e, a()) == Some(left.clone()),
+        );
+    }
+    let deleted = run.step("delete the empty sandbox A", 0, |_, ids| build::delete_empty_playlist(ids.playlists[&a()]), |e| playlist(e, a()).is_none());
+    // Only right after this run deleted A: a skipped delete needs no relaunch.
+    if deleted.is_some() {
+        let process_before = crate::music_sender::music_process();
+        wait_for_enter("\nQuit Music, open it again (Music has shown a deleted playlist's ghost before), then press Enter.");
+        let relaunched = crate::music_sender::music_process().expect("STOPPED: Music is not open");
+        assert_ne!(Some(relaunched), process_before, "STOPPED: Music was not relaunched");
+        assert!(playlist(&read_export(Detail::Entries).unwrap(), a()).is_none(), "STOPPED: the deleted sandbox A came back after the relaunch");
+    }
+    run.step("delete the empty folder sandbox sub", 0, |_, ids| build::delete_empty_folder(ids.playlists[&sub()]), |e| playlist(e, sub()).is_none());
     // 12. `add` to the library only; S14: wait until iCloud knows the file.
     let file = run.add_file.clone();
-    let reply = run.step("add dummy 13 to the library (no playlist)", 1, move |_, _| build::add_files(std::slice::from_ref(&file)), |_| true);
-    let new = Run::made(&reply);
+    let reply = run.step("add dummy 13 to the library (no playlist)", 1, move |_, _| build::add_file(&file), |_| true);
+    let new = if let Some(reply) = &reply {
+        Run::made(reply)
+    } else {
+        // Done in an earlier run: dummy 13 is found in sandbox B, the only
+        // place a read of the playlists can see it.
+        let now = read_export(Detail::Tracks).unwrap();
+        let found: Vec<u64> = now.tracks.iter().filter(|(_, t)| t.artist == SANDBOX_ARTIST && t.title.ends_with(" 13")).map(|(id, _)| *id).collect();
+        assert_eq!(found.len(), 1, "STOPPED: resuming needs dummy 13 in a playlist, found {}", found.len());
+        found[0]
+    };
     run.added = Some(new);
     println!("waiting for iCloud to know dummy 13 (S14)…");
     let started = Instant::now();
@@ -613,7 +668,7 @@ fn sandbox_run() {
         |_, ids| build::make(USER_PLAYLIST, "sandbox B", Some(ids.playlists[&folder])),
         |e| e.playlists.iter().any(|p| p.name == "sandbox B" && p.parent == Some(folder)),
     );
-    let b = Run::made(&reply);
+    let b = run.made_or_found(reply.as_ref(), &["sandbox B"]).expect("STOPPED: sandbox B is not in the sandbox");
     run.step(
         "append dummy 13 to sandbox B",
         0,

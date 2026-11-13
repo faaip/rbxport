@@ -564,7 +564,7 @@ mod tests {
         assert!(facts.settable.contains(&SONG));
 
         // Remove one of the two copies: allowed, and its reference resolves to the song.
-        let remove = plan(&music, &facts, &ids, "remove", &build::remove_entries(HOUSE, &[71]));
+        let remove = plan(&music, &facts, &ids, "remove", &build::remove_entry(HOUSE, 71));
         assert!(remove.sound(), "{remove:?}");
         assert!(remove.aeprint.contains("delo"), "{}", remove.aeprint);
         // Deleting the folder: refused, since a playlist is in it.
@@ -635,7 +635,7 @@ mod tests {
         let entries = &ids.entries[&pid];
         let mut planned = Vec::new();
         if let Some((entry, _)) = entries.first() {
-            planned.push(plan(&music, &facts, &ids, "remove the first entry", &build::remove_entries(id, &[*entry])));
+            planned.push(plan(&music, &facts, &ids, "remove the first entry", &build::remove_entry(id, *entry)));
         }
         if let Some(track) = tracks.first() {
             let track = ids.tracks[track];
@@ -650,9 +650,9 @@ mod tests {
         }
         planned.push(plan(&music, &facts, &ids, "rename it", &build::rename(build::user_playlist(id), &format!("{} (shadow)", playlist.name))));
         planned.push(plan(&music, &facts, &ids, "delete it while it has entries (must be refused)", &build::delete_empty_playlist(id)));
-        let all: Vec<i64> = entries.iter().map(|(e, _)| *e).collect();
-        if !all.is_empty() {
-            planned.push(plan(&music, &facts, &ids, "remove every entry (step 1 of a delete)", &build::remove_entries(id, &all)));
+        // Emptying a playlist is one remove per entry.
+        for (entry, _) in entries {
+            planned.push(plan(&music, &facts, &ids, "remove an entry (emptying it, before a delete)", &build::remove_entry(id, *entry)));
         }
         let mut sound = true;
         for p in &planned {
