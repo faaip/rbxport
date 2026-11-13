@@ -652,3 +652,169 @@ The raw check refuses any `M` that isn't in this allowlist.
 - **Existing issues found along the way** (separate from this feature):
   - The Sync Manager's iTunes import writes master.db with Library Protection on, because `canImportItunes` checks only for rekordbox.
   - The Devices tree greys a stick's Create, Rename and Delete under protection, but not drops, and the backend ignores protection for sticks.
+
+---
+
+## 9. P4 plan: playlist edits and undo (2026-11-13, revised after the first Opus review)
+
+### 9.1 Decisions (interview on 2026-11-13)
+
+- **Shadow first.** The first P4 build has the full edit UI, but runs in shadow mode only. Each edit is planned, checked and probed with reads, then logged. Nothing is sent. Sending is a separate step (P4b), taken after a few days of shadow use and its own review.
+- **Operations:** add and remove tracks; create a playlist or folder; rename; move a playlist into a folder; delete a playlist or an empty folder; ⌘Z Undo and Redo. Undo is wired in P4b, since nothing in shadow can be undone (§9.3).
+- **Wait for Music.** No optimistic overlay (this replaces §2 item 2). The tree and list change only once Music has confirmed the change, the read-back matches, **and** the iTunesLibrary snapshot shows it. Until then the playlist is busy. In shadow mode nothing changes, and a note says what would have been sent.
+- **No new files.** Only tracks Music already has can be added. Dropping a file Music lacks is refused with a note. Adding files stays in P5 (R11, S14).
+- **Library Protection and a running rekordbox do not block Music edits** (R17, §4.8). They guard master.db, and P4 writes nothing there.
+
+### 9.2 P4a, shadow (this build)
+
+**The binary cannot send a change.** `music_sender::send_change` stays `#[cfg(all(test, target_os = "macos"))]` in P4a. Shadow mode is therefore not a runtime promise: the app build has no code path that sends a change event. Three tests hold this:
+- a source test fails if `send_change` is named anywhere outside `music_sender.rs` and `music_sandbox.rs`;
+- pipeline tests use a fake Music only;
+- any test that builds `RealMusic` is `#[ignore]` and also needs an env var.
+
+**Modes**, owned by the backend, not the window: `ReadOnly` (the default, as today) and `Shadow`, persisted in the link store. `Send` exists only in P4b. A persisted `Shadow` never turns into `Send` without a new, explicit opt-in.
+
+**The backend owns the ticked set** (§2 item 3). The ticks move from the window's `itunesPlaylists` preference into a small link-store file in the app-support folder.
+- The link store is created only when the section is turned on, never at app start (R19).
+- The move runs only when the link store does not exist yet.
+- After the move, ticks change only through a backend command. The old preference is no longer read, and it comes out of the preferences snapshot test (§8a item 24). S2 and the firewall's allowlist (`Known.ticked`) come only from the backend. New Playlist at the top level ticks the new playlist in the backend.
+
+**The edit type.** A new `music_link.rs` holds it:
+
+```
+MusicEdit = Append { playlist, tracks: [track pid] }
+          | Remove { playlist, entries: [(position, track pid)] }   // positions in Music's full order
+          | CreatePlaylist { parent: Option<folder pid>, name }
+          | CreateFolder   { parent: Option<folder pid>, name }
+          | Rename { id, name }
+          | Move { id, into: folder pid }                           // a playlist, never a folder
+          | DeletePlaylist { id }
+          | DeleteFolder { id }                                     // empty only
+```
+
+**Expected state, not a generation.** `generation` is global, and only the newest snapshot is kept, so it can't serve as a precondition. Each request carries the **expected state** of what it touches, taken from the snapshot the window was showing:
+- **A playlist:** persistent ID, name, parent, full entry count (including cloud-only entries), and a hash of its ordered track pids.
+- **A folder:** persistent ID, name, parent, and its ordered child pids.
+- **The top level:** its ordered child pids.
+- **Child lists** on both sides, the snapshot and the live read, list only user playlists and folders, filtered the same way, so built-in lists never cause a mismatch.
+
+Names are compared after NFC normalisation. Requests get the expected state from two places:
+- **`MusicNodeDto`** carries each node's expected state, built from the same snapshot as the tree. Every request from the tree sends it: rename, delete, a drop onto a node. A Move sends both the playlist's and the destination folder's state.
+- **The view handle** stores the expected state of a list view when it opens, for drops into the list and for Remove.
+
+**Create** carries its parent's expected child list. That, together with a request id the journal refuses to see twice, stops a request sent twice from making two playlists. The same expected state also stops a drop sent twice from adding twice.
+
+**The command** is `itunes_edit(edit, expected, confirmed)`. One serial worker runs it (S11) and never takes `edit_gate` (§8a item 19). The steps:
+
+1. **Mode and kill switch.** In `ReadOnly`, the edit is refused. *Pause* (S10) is checked here and again before every event.
+2. **Library and version gate.**
+   - The Music version and macOS build must be the tested ones (1.5.6, 24G517; §8c item 3).
+   - The library identity must match the one recorded at link time: the library source's persistent ID plus `library-url` (§8a item 1, §8c item 5).
+   - In shadow mode, a failure here is reported as a failed check, and the remaining steps still run, so the log shows everything.
+3. **Target (S2).** The target must be ticked (backend set), a user playlist or folder, not smart, Genius or subscription, with no special kind. Music must be running: P4a does not launch it, and says "Open Music to edit its playlists". A Move's subject must be a playlist, and its destination a ticked folder.
+4. **Shrink lock (§8a item 12).** Each library read compares every ticked playlist with a baseline. The baseline is the previous read plus **expectations**.
+   - Only events in mode `Send` whose outcome is *sent and read back* add an expectation. Shadow, refused and aborted events never do. A shadow delete of HOUSE must not hide a real vanish of HOUSE.
+   - An expectation is cleared as soon as a library read shows it, or after 2 min (matching the re-reads). After that, any difference alerts. A playlist alerts if it loses more than max(20, 10 %) of its entries, or more than half of at least 4, or vanishes beyond that baseline. It is then read-only until *That was me* or recovery. In P4a this state is in memory; P4b persists it.
+5. **S8 count.** The thresholds are: remove more than max(20, 10 %) of a playlist's entries; delete a playlist with more than 50 entries; or delete a folder. Any of these needs `confirmed = <count>` from the one confirmation (§8c item 1). Without it, the backend answers "needs confirmation" with the count and the text.
+   - More than 2 playlist deletes in 24 h needs a **stronger** confirmation (typing the playlist's name) and a backup from the last hour. The delete count is kept in the link store, so it survives restarts.
+6. **Backups (S7).** A Matched Music backup set is needed from this app session and from the last 24 h. Otherwise one is taken first ("Backing up Music…", about 20 s). A failure refuses the edit and says why. This step runs in shadow mode too, and the journal counts backups that were not Matched (for example while iCloud is busy), so it shows whether this gate would block real use.
+7. **Precondition (S5).** A live Apple Event read of `{id, persistent ID}` of every entry of the target, compared with `expected`. On a mismatch the edit is refused with "HOUSE changed in Music since you started. Your edit wasn't applied." and the library is read again.
+   - **Remove** maps each `(position, track pid)` to an entry id from this same read. The pid at that position must match.
+   - **Append** reads `cloud status` for every track. A track whose status isn't settled is refused with "Waiting for iCloud" (S14, §8a item 10).
+8. **S8 again,** on the fresh read. If the count grew past what was confirmed, the edit is refused with *Try Again*.
+9. **Events, in chunks.** One event per track or entry, as the sandbox showed (§8c item 5). Events are checked in chunks of at most 20. Before each event, if the facts are more than 5 s old, the chunk ends there and the facts are refreshed. Facts therefore never reach `MAX_FACT_AGE`, whatever the reads cost.
+   - **Removes go from the last entry backwards,** for `DeletePlaylist` and for a multi-entry Remove. For a `DeletePlaylist`, undoing an edit that stopped partway restores the exact order. A partial Remove of scattered entries re-adds them at the end (Q2).
+   - **Each chunk (P4b):** re-read the target's count and entry ids, and check that it equals the expected state after the chunks before it. Then refresh the facts, then `check_change` each event in the chunk. Any refusal stops the edit there.
+   - **The final delete of a `DeletePlaylist`** is checked only after a re-read shows count 0, once iTunesLibrary agrees, because `read_facts` refuses while the two disagree.
+   - **In shadow mode,** nothing was sent, so each chunk's re-read is compared with the *original* expected state. That still catches iCloud changing the target mid-edit. Each chunk gets fresh real facts, and the earlier events are then applied to a copy of them. Events checked this way, and the final delete, are journalled as *Unverified (depends on earlier events)*.
+   - Each distinct reference is probed once per edit, not once per event.
+10. **Journal (S6, §8a item 5).** `music-journal.jsonl` in the app-support folder, fsynced after each line:
+    - a **begin** line, before any probe or send: the edit; the expected state; the affected playlists' full state (pid, name, parent, ordered entry pids); the mode;
+    - one line per event, with its AEPrint, its outcome (shadow: Matched, Mismatch or Unverified; P4b: sent, answer, read-back);
+    - an **end** line.
+    - At startup, a begin line in mode `Send` with no end line marks that playlist *indeterminate* until a fresh read settles it. A shadow begin with no end is logged and ignored. In P4b, whatever did get applied becomes an undoable entry (for example "Remove 7 entries").
+    - The format is defined and tested in P4a.
+11. **Shadow report.** The window gets what would have been sent, and whether every check and probe matched. Nothing is recorded in the history.
+
+**Rows carry their entry.** `files_of` returns `(position, track pid, path)`. The list view keeps that per-row metadata through sorting and search. Remove sends the metadata, never a view index. A folder's combined view has no Remove. Cloud-only entries are not rows, but they do count toward positions.
+
+**Drop matching** uses a library-wide index from path to track pid, read from iTunesLibrary: NFC first, then device and inode (§8a item 4). The index covers every library track, including tracks in no playlist. Two Music tracks with the same path are refused as ambiguous.
+
+**UI (wait for Music):**
+- **Context menus.**
+  - The iTunes heading: New Playlist and New Folder, made at Music's top level and ticked automatically.
+  - A folder: New Playlist, New Folder (inside), Rename, Delete Folder. Delete Folder is enabled from the snapshot, so the menu opens instantly. The pipeline then reads live that the folder has no children of any kind (smart, unticked, Genius, built-in), and a refusal says what it found.
+  - A playlist: Rename, Delete Playlist.
+  - Smart and subscription playlists stay read-only.
+- **Drops.**
+  - Collection or Explorer tracks dropped on an iTunes playlist, in the tree or its open list, are appended.
+  - Tracks Music lacks are refused with "N tracks aren't in Music yet".
+  - Duplicates get the same Add / Skip question as stick playlists.
+  - Dragging a playlist onto a folder moves it there. Folders aren't draggable.
+  - Moving a top-level playlist into a folder is allowed, with the note "This can't be undone yet": the move back to the top level is unverified until spike P4-1.
+- **Remove from Playlist** in a single-playlist list, from the menu or the Delete key.
+- **Progress.** A long edit shows "Adding 37 of 200" with *Stop*. A `DeletePlaylist` has no Stop, so a playlist is never left half-empty on the phone. Stop ends the edit cleanly after the current event, and what was done is journalled (and undoable in P4b). Other edits are refused while one runs.
+- **Shadow note.** A non-modal note, for example: "Shadow mode: checked, not sent. Music would remove 2 entries from HOUSE. All checks matched." It offers *Show Log*, which reveals the journal. If a check failed, the note says which one.
+- **Delete confirmations** name the full count and the stakes: "Delete HOUSE (64 tracks, 12 not downloaded)? It is also removed from your iPhone and other devices." Each delete has one dialog, which doubles as the S8 confirmation.
+- **The mode** is chosen in *Choose Playlists…*, as *Read-only* or *Check edits without sending (shadow)*. Choosing shadow asks for Automation access to Music (§4.10), off the main thread, with `AEDeterminePermissionToAutomateTarget`.
+- **R19.** None of this shows while the section is off. In `ReadOnly`, the edit menus are absent, and drops onto iTunes are refused as today.
+
+**Bundle:** `NSAppleEventsUsageDescription` in `Info.plist`, and `com.apple.security.automation.apple-events` in `entitlements.plist` (§8a item 23).
+
+### 9.3 Undo (pure planning in P4a, wired in P4b)
+
+**In P4a,** undo is only pure functions, each tested against a fake Music: each inverse and its precondition. Nothing goes into `EditHistory`, because shadow changes nothing.
+
+**Inverses.** Each one is refused if its precondition fails, and the entry is then dropped (#506):
+
+| Edit | Undo | Its precondition |
+|---|---|---|
+| Append N | remove the entries that `duplicate` answered, by entry id | those exact entry ids are still the last N, and the rest is unchanged |
+| Remove | append the tracks at the end (Q2), with the S14 check | the playlist equals the state after the remove |
+| CreatePlaylist / CreateFolder | delete it | still empty, with the same name and parent |
+| Rename | rename back | the name is still the new one |
+| Move | move back into the old folder | it is still in the new folder. Back to the top level waits for spike P4-1 |
+| DeletePlaylist | recreate "HOUSE (restored 14:02)" in the old parent and append its entries in order, with the S14 check | the parent still exists. Entries whose track is gone are reported, never invented (§8a item 11) |
+| DeleteFolder | make an empty folder of that name in the old parent | the parent still exists |
+
+**P4b wiring.** These fix the problems the review found with the current history code:
+- **Music entries in `EditHistory`,** ordered with master.db entries by one sequence number.
+  - `clear`, `clear_redo`, `permanent_edit` and `wrote_outside_history` drop only master.db entries.
+  - A Music edit never clears master.db Redo, and the reverse holds too.
+  - Labels become `Cow<'static, str>`, for "Undo Remove from HOUSE (iTunes)".
+- **`step_history`** branches on a Music entry *before* taking `edit_gate`, and runs it async, through the same pipeline (S5, backups, firewall, journal), without the S8 count (§8c item 1).
+- `Stepped` gains a Music variant, so the iTunes view refreshes.
+- **Remapping after a recreate.** The new pid replaces the old one in the Undo and Redo stacks, the backend's ticked set, and any open view. If the old pid comes back (the ghost-playlist bug), nothing is remapped, the entry is dropped, and the user is told.
+- **Redo** reapplies the edit through the same path. Redo of a delete asks again.
+
+### 9.4 Tests (P4a)
+
+- **Shrink baseline.** A shadow-journalled delete followed by a real vanish still alerts. An expectation that has been used, or has timed out, never hides a later loss.
+- **The pipeline on a fake Music.** One test per refusal: mode, pause, version, library identity, S2, Move of a folder, shrink lock (none for an edit sent and read back in mode `Send` on the fake Music; a shadow-journalled edit still alerts), S8 without confirmation, S8 grown, the 24 h delete count, backup missing or failed, precondition mismatch, unsettled cloud status, a firewall refusal mid-chunk. Each refusal must come before the events it guards.
+- **Chunks.** A 100-entry Remove and a 60-entry DeletePlaylist on a fake Music, with simulated time and slow reads: no event is checked against facts older than 5 s; removes go last first; in shadow, chunk 2 compares with the original state. The final delete is checked only against count 0.
+- **Duplicate requests.** Create sent twice; a drop sent twice.
+- **Journal.** Begin before any probe; one line per event; end. A `Send` begin without an end marks the playlist indeterminate at startup; a shadow one is ignored.
+- **Rows.** A playlist holding one track twice, sorted by title: removing the second copy sends that copy's position and pid.
+- **Drop index.** A track in no playlist matches. Two tracks on one path are refused.
+- **Undo planning.** Each inverse is checked against its precondition.
+- **Shadow cannot send.** The source test and the `RealMusic` rule from §9.2.
+- **Firewall.** It is unchanged: no new change kinds. Its fuzz still runs.
+- **Frontend.** Menu entries per kind and mode; drop matching and the refusal note; Remove's metadata; progress and Stop; and R19 (nothing appears while off or in read-only).
+
+### 9.5 Before P4b (sending)
+
+1. **A few days of shadow use** on the real library. Every Mismatch, Unverified-for-another-reason, or non-Matched backup in the journal is explained.
+2. **Sandbox additions**, with `sandbox_run` driving the P4 pipeline rather than hand-built events:
+   - **P4-1:** move a playlist to the top level (find the specifier);
+   - each undo inverse from §9.3, including recreate-with-entries;
+   - a 3-entry `DeletePlaylist` as one multi-event edit;
+   - Stop halfway, and an injected failure halfway, each leaving a journalled, undoable partial result (or *indeterminate* for the failure).
+3. **P4b changes:**
+   - `send_change` is reachable only from the pipeline, in mode `Send`. The existing check in `send()` (Music is still the process the change was checked against) is kept, and gets a test.
+   - After each event: verify that exactly that entry went or came, and nothing else in the target changed. Anything else aborts and marks the playlist indeterminate.
+   - Read-back at the end, plus re-reads at 30 s and 2 min, with an alert on any mismatch.
+   - Launch Music hidden (R6, §8a item 23).
+   - Persist the shrink baseline and the per-checkpoint counts (§8c item 1).
+   - The undo wiring from §9.3.
+   - An allowlist of playlist pids, for rollout steps 1 and 2 (§8c item 4d). Clearing it is general use.
+4. **Its own Opus review and green light.**
