@@ -74,10 +74,12 @@ fn sandbox_playlists(playlists: &[MusicPlaylist], folder: u64) -> HashSet<u64> {
 }
 
 /// Everything that differs between two reads outside the sandbox: any
-/// playlist not in it (smart playlists' entries excepted, which Music
-/// changes on its own), any track not in it (play counts excepted), and
-/// any audio file not belonging to it. Empty when the sandbox kept to itself.
-fn outside_changes(before: &Snapshot, after: &Snapshot, folder: u64, tracks: &HashSet<u64>) -> Vec<String> {
+/// playlist not in it, any track not in it (play counts excepted), and any
+/// audio file not belonging to it. The entries of smart playlists and of
+/// `updating` ones (Apple Music playlists in the library, which Apple
+/// updates) may change; their name, folder and existence may not. Empty
+/// when the sandbox kept to itself.
+fn outside_changes(before: &Snapshot, after: &Snapshot, folder: u64, tracks: &HashSet<u64>, updating: &HashSet<u64>) -> Vec<String> {
     let mut out = Vec::new();
     // Inside: what was in the sandbox before, and what is new in it now. A
     // playlist from outside that moved in is not: its move is a change.
@@ -96,7 +98,11 @@ fn outside_changes(before: &Snapshot, after: &Snapshot, folder: u64, tracks: &Ha
             Some(q) if q.name != p.name || q.parent != p.parent || q.kind != p.kind => {
                 out.push(format!("playlist {} ({}) changed name, folder or kind", p.name, hex(*id)));
             }
-            Some(q) if q.kind != MusicPlaylistKind::Smart && q.items != p.items => {
+            // A sandbox track turning up in a playlist Apple updates is a leak.
+            Some(q) if updating.contains(id) && q.items.iter().chain(&p.items).any(|t| tracks.contains(t)) => {
+                out.push(format!("Apple Music playlist {} ({}) holds a sandbox track", p.name, hex(*id)));
+            }
+            Some(q) if q.kind != MusicPlaylistKind::Smart && !updating.contains(id) && q.items != p.items => {
                 out.push(format!("playlist {} ({}) changed entries: {} -> {}", p.name, hex(*id), p.items.len(), q.items.len()));
             }
             Some(_) => {}
@@ -200,6 +206,17 @@ fn sandbox_tones() {
     }
 }
 
+/// Reads the Apple Music playlists' IDs, as the run will; sends only reads.
+#[test]
+#[ignore = "reads the real Music library through Apple Events"]
+fn sandbox_subscriptions() {
+    if std::env::var_os("RBXPORT_SANDBOX_READ").is_none() {
+        return;
+    }
+    let ids: Vec<String> = subscription_playlists().into_iter().map(hex).collect();
+    println!("{} subscription playlists: {ids:?}", ids.len());
+}
+
 fn ask(question: &str) -> bool {
     print!("{question} [y/N] ");
     std::io::stdout().flush().unwrap();
@@ -215,10 +232,40 @@ fn wait_for_enter(message: &str) {
     std::io::stdin().lock().read_line(&mut line).unwrap();
 }
 
+/// The Apple Music playlists in the library (`subscription playlist`), by
+/// persistent ID: Apple changes their entries, rbxport never does.
+fn subscription_playlists() -> HashSet<u64> {
+    let process = crate::music_sender::music_process().expect("Music is not open");
+    let read = |event: &AppleEvent| crate::music_sender::send_read(&check_read(event).unwrap(), process).expect("read");
+    let library = Desc::Enum(crate::music_firewall::code::LIBRARY_SOURCE);
+    let source = match read(&build::get(build::property(
+        crate::music_firewall::code::ID,
+        build::whose(crate::music_firewall::code::SOURCE, Desc::Null, crate::music_firewall::code::KIND, library),
+    ))) {
+        Desc::List(ids) if ids.len() == 1 => ids[0].clone(),
+        Desc::Int(id) => Desc::Int(id),
+        other => panic!("STOPPED: the library source read as {other:?}"),
+    };
+    let Desc::Int(source) = source else { panic!("STOPPED: the library source read as {source:?}") };
+    let every = build::every(*b"cSuP", build::by_id(crate::music_firewall::code::SOURCE, source, Desc::Null));
+    let ids = match read(&build::get(build::property(PERSISTENT_ID, every))) {
+        Desc::List(items) => items,
+        Desc::Text(one) => vec![Desc::Text(one)],
+        other => panic!("STOPPED: subscription playlists read as {other:?}"),
+    };
+    ids.into_iter()
+        .map(|d| match d {
+            Desc::Text(text) => crate::itunes_link::parse_hex(&text).expect("a persistent ID"),
+            other => panic!("STOPPED: a persistent ID read as {other:?}"),
+        })
+        .collect()
+}
+
 /// The run's state between steps.
 struct Run {
     music: RealMusic,
     folder: u64,
+    updating: HashSet<u64>,
     /// The dummy tracks, in title order, and the track `add` brought in.
     dummies: Vec<u64>,
     added: Option<u64>,
@@ -333,7 +380,7 @@ impl Run {
 
     fn check_outside(&self, before: &Snapshot, facts: &Facts, count: i64, label: &str) {
         let after = snapshot();
-        let changes = outside_changes(before, &after, self.folder, &self.tracks());
+        let changes = outside_changes(before, &after, self.folder, &self.tracks(), &self.updating);
         assert!(changes.is_empty(), "STOPPED: {label}, something outside the sandbox changed:\n{}", changes.join("\n"));
         assert_eq!(Self::library_count(facts), count, "STOPPED: {label}, the library has the wrong number of tracks");
         println!("  {label}: nothing outside the sandbox changed; the library has {count} tracks");
@@ -419,15 +466,23 @@ fn sandbox_run() {
     assert_eq!(manifest.verified, crate::music_backup::Verification::Matched, "STOPPED: Music changed during the backup");
     println!("backup: {} ({} playlists, {} entries)", set.display(), manifest.playlists, manifest.entries);
 
+    let updating = subscription_playlists();
+    println!("Apple Music playlists in the library, whose entries Apple may change: {}", updating.len());
+    for id in &updating {
+        match playlist(&start, *id) {
+            Some(p) => println!("  {} ({})", p.name, hex(*id)),
+            None => println!("  {} is not in rbxport's read of the library: its entries are still checked", hex(*id)),
+        }
+    }
     println!("\nNoise check: reading Music now and again in {noise_minutes} min. Do not use Music or any synced device meanwhile.");
     let first = snapshot();
     std::thread::sleep(Duration::from_secs(noise_minutes * 60));
     let second = snapshot();
-    let noise = outside_changes(&first, &second, folder, &HashSet::new());
+    let noise = outside_changes(&first, &second, folder, &HashSet::new(), &updating);
     assert!(noise.is_empty(), "STOPPED: Music changed on its own; find out why first:\n{}", noise.join("\n"));
     println!("no noise");
 
-    let mut run = Run { music: RealMusic, folder, dummies: dummies.iter().map(|(_, id)| *id).collect(), added: None, add_file, events: 0 };
+    let mut run = Run { music: RealMusic, folder, updating, dummies: dummies.iter().map(|(_, id)| *id).collect(), added: None, add_file, events: 0 };
     let d = run.dummies.clone();
     let entries_of = |export: &LibraryExport, id: u64| playlist(export, id).map(|p| p.items.clone());
 
@@ -612,14 +667,28 @@ mod tests {
         inside.push(list(101, Some(folder), MusicPlaylistKind::Playlist, vec![50]));
         inside[2].items = vec![10, 11]; // a smart playlist changing by itself
         let after = snap(inside, &[(10, "/m/a", 0), (11, "/m/b", 0), (50, "/m/dummy", 60)], &[("/m/a", 5), ("/m/b", 6), ("/m/dummy", 9)]);
-        assert_eq!(outside_changes(&before, &after, folder, &sandbox), Vec::<String>::new());
+        let none = HashSet::new();
+        assert_eq!(outside_changes(&before, &after, folder, &sandbox, &none), Vec::<String>::new());
 
         // Outside: an entry gone, a rating changed, a file changed, a playlist moved.
         let mut outside = base();
         outside[1].items = vec![10];
         outside[1].parent = Some(folder);
         let after = snap(outside, &[(10, "/m/a", 20), (11, "/m/b", 0), (50, "/m/dummy", 0)], &[("/m/a", 5), ("/m/b", 8)]);
-        let changes = outside_changes(&before, &after, folder, &sandbox);
+        let changes = outside_changes(&before, &after, folder, &sandbox, &none);
+        // An Apple Music playlist's entries may change; its name may not.
+        let updating: HashSet<u64> = [1].into_iter().collect();
+        let mut curated = base();
+        curated[1].items = vec![12, 10, 11];
+        let after_curated = snap(curated.clone(), &tracks, &files);
+        assert_eq!(outside_changes(&before, &after_curated, folder, &sandbox, &updating), Vec::<String>::new());
+        assert_ne!(outside_changes(&before, &after_curated, folder, &sandbox, &none), Vec::<String>::new());
+        curated[1].name = "renamed".into();
+        assert_ne!(outside_changes(&before, &snap(curated.clone(), &tracks, &files), folder, &sandbox, &updating), Vec::<String>::new());
+        // A sandbox track in an Apple Music playlist is reported.
+        curated[1].name = "p1".into();
+        curated[1].items.push(50);
+        assert_ne!(outside_changes(&before, &snap(curated, &tracks, &files), folder, &sandbox, &updating), Vec::<String>::new());
         assert!(changes.iter().any(|c| c.contains("t10") && c.contains("changed")), "{changes:?}");
         assert!(changes.iter().any(|c| c.contains("/m/b changed")), "{changes:?}");
         // p1 moved into the sandbox folder from outside: still a change.
