@@ -1548,6 +1548,32 @@ An Opus review asked whether the remaining process is over-cautious. Its verdict
   - **Undo of an Append right after a Rename of the same playlist** can be dropped while iTunesLibrary lags.
   - **Whether entry ids survive an iCloud rewrite** of a playlist: check in rollout stage 1.
 
+#### P4b-2b as built (2026-11-14): holds, re-reads, quick undo
+
+Decided with the user after P4b-2's reviews. /simplify ran, then two Opus rounds: CHANGES NEEDED, then GREENLIGHT.
+
+- **Two kinds of hold.**
+  - **A shrink hold** (`Hold.shrank_from`) is for a playlist that lost entries by no edit rbxport sent.
+    - It holds that playlist alone, with no suspension.
+    - It clears by itself once the playlist is back to its count, or through its own *That Was Me* row in the banner (`itunes_clear_shrink`).
+  - **A sent-edit hold** clears only with *I've Checked It in Music*, which now clears only these and the suspension. Three things raise one:
+    - a send problem;
+    - an edit that never showed;
+    - a cut while a sent edit's expectation is open (iCloud putting back an old copy, say). This also covers a playlist deleted by hand within 2 minutes of an rbxport Append or Remove to it.
+  - **A sent-edit hold reaching a shrink hold makes it a sent-edit hold,** never the other way round (`LinkStore::put`, also used by the merge).
+  - **Holds saved by P4b-2 load as sent-edit holds.**
+  - **That Was Me and clearing by itself are logged.**
+- **The re-read checks copies of each added track,** against what the playlist held right after the Append. Ids that changed while every copy is still there are logged ("entry ids rewritten"), not held. Watch for that line in stage 1.
+- **A lagging name or folder keeps an undo of an Append or Remove.** It is refused with "try again in a moment" (`Changed.place`), not dropped.
+- **Keep or Take Out.** A Music Undo or Redo that can't run yet but may later asks Keep or Take Out. Take Out works only while it is still the next step (`drop_music_step`, by seq).
+- **Turning editing back on with Send edits still on asks again** (`stillSending`).
+- **Test seams.** `judge_read` and `reread_due` are pure and tested. Reads are judged in order: `judge_latest` at open, and `rebaseline` first in `forget`.
+- **Open:**
+  - Auto-clear by count alone is the weakest safeguard; another version with the same count clears it.
+  - A total-count re-read for small cuts of older entries.
+  - The *That Was Me* wording.
+  - No App-level test of Keep or Take Out.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.

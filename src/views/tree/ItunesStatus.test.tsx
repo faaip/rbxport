@@ -35,7 +35,7 @@ const noop = () => {};
 
 describe("the iTunes status bar", () => {
   it("shows nothing while there is nothing to say", () => {
-    act(() => root.render(<ItunesStatus link={link({})} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} />));
+    act(() => root.render(<ItunesStatus link={link({})} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} />));
     expect(host.textContent).toBe("");
   });
 
@@ -43,7 +43,7 @@ describe("the iTunes status bar", () => {
     let hear: (p: { done: number; total: number }) => void = noop;
     __setBackend({ onItunesProgress: (listener: typeof hear) => { hear = listener; return noop; } } as unknown as Backend);
     const onStop = vi.fn();
-    await act(async () => { root.render(<ItunesStatus link={link({})} busy onStop={onStop} onShowLog={noop} onChecked={noop} />); await Promise.resolve(); });
+    await act(async () => { root.render(<ItunesStatus link={link({})} busy onStop={onStop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} />); await Promise.resolve(); });
     act(() => hear({ done: 1, total: 3 }));
     expect(host.textContent).toBe("");
     act(() => hear({ done: 7, total: 25 }));
@@ -57,12 +57,12 @@ describe("the iTunes status bar", () => {
     const onShowLog = vi.fn();
     const held = link({
       holds: [
-        { id: "music:A1", name: "HOUSE", reason: "Music shows 3 entries, not the edit.", at: "" },
-        { id: "music:A2", name: "Disco", reason: "An edit was cut off before it finished.", at: "" },
+        { id: "music:A1", name: "HOUSE", reason: "Music shows 3 entries, not the edit.", at: "", shrink: false },
+        { id: "music:A2", name: "Disco", reason: "An edit was cut off before it finished.", at: "", shrink: false },
       ],
       suspended: { reason: "Music shows 3 entries, not the edit.", at: "" },
     });
-    act(() => root.render(<ItunesStatus link={held} busy={false} onStop={noop} onShowLog={onShowLog} onChecked={onChecked} />));
+    act(() => root.render(<ItunesStatus link={held} busy={false} onStop={noop} onShowLog={onShowLog} onChecked={onChecked} onThatWasMe={noop} />));
     expect(host.textContent).toContain("Nothing is sent to Music until you check it there.");
     expect(host.textContent).toContain("HOUSE is on hold: Music shows 3 entries, not the edit.");
     expect(host.textContent).toContain("Disco is on hold: An edit was cut off");
@@ -76,7 +76,29 @@ describe("the iTunes status bar", () => {
 
   it("shows a suspension with no hold, as after an unreadable journal", () => {
     const suspended = link({ suspended: { reason: "rbxport's Music journal can't be read.", at: "" } });
-    act(() => root.render(<ItunesStatus link={suspended} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} />));
+    act(() => root.render(<ItunesStatus link={suspended} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} />));
     expect(host.textContent).toContain("rbxport's Music journal can't be read.");
+  });
+
+  it("gives a playlist that shrank in Music its own That Was Me, apart from I've Checked It", () => {
+    const onChecked = vi.fn();
+    const onThatWasMe = vi.fn();
+    const shrank = link({ holds: [{ id: "music:A1", name: "HOUSE", reason: "it lost 37 entries in Music (40 before).", at: "", shrink: true }] });
+    act(() => root.render(<ItunesStatus link={shrank} busy={false} onStop={noop} onShowLog={noop} onChecked={onChecked} onThatWasMe={onThatWasMe} />));
+    expect(host.textContent).toContain("HOUSE is on hold: it lost 37 entries");
+    // Nothing was sent that went wrong: no I've Checked It, and no line
+    // saying sending stopped.
+    expect(button("I've Checked It in Music")).toBeNull();
+    expect(host.textContent).not.toContain("Nothing is sent to Music");
+    act(() => button("That Was Me")?.click());
+    expect(onThatWasMe).toHaveBeenCalledWith("music:A1");
+    // With a hold after a sent edit too, each keeps its own button.
+    const both = link({
+      holds: [...shrank.holds, { id: "music:A2", name: "Disco", reason: "An edit was cut off before it finished.", at: "", shrink: false }],
+      suspended: { reason: "An edit was cut off before it finished.", at: "" },
+    });
+    act(() => root.render(<ItunesStatus link={both} busy={false} onStop={noop} onShowLog={noop} onChecked={onChecked} onThatWasMe={onThatWasMe} />));
+    expect(button("I've Checked It in Music")).not.toBeNull();
+    expect([...host.querySelectorAll("button")].filter((b) => b.textContent === "That Was Me")).toHaveLength(1);
   });
 });

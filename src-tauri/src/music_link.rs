@@ -378,6 +378,12 @@ pub struct Hold {
     pub name: String,
     pub reason: String,
     pub at: String,
+    /// A shrink hold (P4b-2b): the playlist lost entries in Music by no
+    /// edit rbxport sent, from this many. It clears by itself once the
+    /// playlist is back to this count, or by *That Was Me* for it alone;
+    /// *I've Checked It* is for holds after an edit rbxport sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrank_from: Option<u64>,
 }
 
 /// Why nothing is sent to Music until the person has checked it.
@@ -498,19 +504,36 @@ impl LinkStore {
     /// Holds each of `ids` that has no hold yet, and suspends sending unless
     /// it is already suspended (§9.13 item 4c).
     pub fn hold(&mut self, ids: impl IntoIterator<Item = u64>, name: impl Fn(u64) -> String, reason: &str) {
-        self.hold_only(ids, name, reason);
-        self.suspended.get_or_insert(Suspension { reason: reason.to_owned(), at: rbl_core::time::now() });
-    }
-
-    /// Holds each of `ids` that has no hold yet, without suspending sending:
-    /// a playlist that lost entries in Music, by no edit rbxport sent.
-    pub fn hold_only(&mut self, ids: impl IntoIterator<Item = u64>, name: impl Fn(u64) -> String, reason: &str) {
         let at = rbl_core::time::now();
         for id in ids {
-            if self.hold_on(id).is_none() {
-                self.holds.push(Hold { id, name: name(id), reason: reason.to_owned(), at: at.clone() });
-            }
+            self.put(Hold { id, name: name(id), reason: reason.to_owned(), at: at.clone(), shrank_from: None });
         }
+        self.suspended.get_or_insert(Suspension { reason: reason.to_owned(), at });
+    }
+
+    /// Holds a playlist that lost entries in Music, by no edit rbxport sent,
+    /// from `from`, without suspending sending (P4b-2b).
+    pub fn hold_shrink(&mut self, id: u64, name: &str, reason: &str, from: u64) {
+        self.put(Hold { id, name: name.to_owned(), reason: reason.to_owned(), at: rbl_core::time::now(), shrank_from: Some(from) });
+    }
+
+    /// Adds `hold` unless its playlist has one. A hold after a sent edit
+    /// reaching a shrink hold makes it that kind: it no longer clears by
+    /// itself, nor by *That Was Me*. Otherwise the first reason stays.
+    fn put(&mut self, hold: Hold) {
+        match self.holds.iter_mut().find(|h| h.id == hold.id) {
+            Some(existing) if hold.shrank_from.is_none() => existing.shrank_from = None,
+            Some(_) => {}
+            None => self.holds.push(hold),
+        }
+    }
+
+    /// *That Was Me* for one playlist: its shrink hold goes. Whether there
+    /// was one; any other hold is left for *I've Checked It*.
+    pub fn clear_shrink(&mut self, id: u64) -> bool {
+        let before = self.holds.len();
+        self.holds.retain(|h| h.id != id || h.shrank_from.is_none());
+        self.holds.len() != before
     }
 
     fn remember(&mut self, request: &str) {
@@ -534,8 +557,8 @@ impl LinkStore {
         self.send.extend(after.send.difference(&before.send));
         push_new(&mut self.created, &before.created, &after.created);
         for hold in &after.holds {
-            if !before.holds.contains(hold) && self.hold_on(hold.id).is_none() {
-                self.holds.push(hold.clone());
+            if !before.holds.contains(hold) {
+                self.put(hold.clone());
             }
         }
         if before.suspended.is_none() && self.suspended.is_none() {
@@ -1355,8 +1378,8 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         Ok(read) => read,
         Err(e) => return run.refuse("music read", e.full_message()),
     };
-    if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected) {
-        return run.stale("music state", format!("{reason}. The edit wasn't applied."));
+    if let Err(changed) = compare(env.music(), &facts, &ids, &request.expected) {
+        return changed.refuse(run, &request.purpose);
     }
     if let Err(reason) = undo_precondition(request, link, Some(&ids)) {
         return run.stale("precondition", reason);
@@ -1764,8 +1787,36 @@ fn same_children(tree: &[LiveNode], parent: Option<u64>, expected: &[u64]) -> bo
     want == have
 }
 
+/// How Music's live state differs from what the window showed.
+struct Changed {
+    why: String,
+    /// Only a name or a parent differs: what an undo of an Append or Remove
+    /// does not depend on, and what iTunesLibrary may not show yet.
+    place: bool,
+}
+
+impl<T: Into<String>> From<T> for Changed {
+    fn from(why: T) -> Self {
+        Self { why: why.into(), place: false }
+    }
+}
+
+impl Changed {
+    /// The edit refused for it. An undo of an Append or Remove depends on
+    /// the entries alone (its precondition): a name or folder iTunesLibrary
+    /// has not caught up on yet does not take it out of the history.
+    fn refuse(self, run: Run<'_>, purpose: &Purpose) -> Report {
+        if self.place && matches!(purpose, Purpose::Undo(Precondition::Entries(_))) {
+            return run.refuse("music state", "Music hasn't shown its new name or folder in rbxport yet. Try again in a moment.");
+        }
+        run.stale("music state", format!("{}. The edit wasn't applied.", self.why))
+    }
+}
+
+const MOVED: &str = "It was renamed or moved in Music since you started";
+
 /// Music's live state against what the window showed (S5).
-fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -> Result<(), String> {
+fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -> Result<(), Changed> {
     let mut tree: Option<Vec<LiveNode>> = ids.tree.clone();
     let named = |pid: u64| -> Result<(String, Option<u64>), String> {
         let id = ids.playlists.get(&pid).ok_or("Music no longer has it")?;
@@ -1781,13 +1832,13 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -
                 }
                 let (live_name, live_parent) = named(*id)?;
                 if !same_name(&live_name, name) || live_parent != *parent {
-                    return Err("It was renamed or moved in Music since you started".into());
+                    return Err(Changed { why: MOVED.into(), place: true });
                 }
             }
             Expected::Folder { id, name, parent, children } => {
                 let (live_name, live_parent) = named(*id)?;
                 if !same_name(&live_name, name) || live_parent != *parent {
-                    return Err("It was renamed or moved in Music since you started".into());
+                    return Err(Changed { why: MOVED.into(), place: true });
                 }
                 let nodes = tree.as_deref().ok_or("Music's folders were not read")?;
                 if !same_children(nodes, Some(*id), children) {
@@ -1926,7 +1977,7 @@ fn events(
                 Err(e) => return refused(next, e.full_message()),
             };
             if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected) {
-                return refused(next, format!("{reason} during the edit. Nothing more was checked."));
+                return refused(next, format!("{} during the edit. Nothing more was checked.", reason.why));
             }
             (facts, ids, at)
         };
@@ -2757,13 +2808,13 @@ pub(crate) struct Unbuilt<'a> {
 ///   that may yet be built (iTunesLibrary behind) is kept.
 /// - Refused for any other reason (sending off, a hold, no backup, Music
 ///   closed or busy): kept, to run later.
-pub(crate) fn settle(history: &mut crate::state::EditHistory, undo: bool, entry: &crate::state::MusicEntry, ran: Result<&Report, Unbuilt<'_>>) -> Result<String, String> {
+pub(crate) fn settle(history: &mut crate::state::EditHistory, undo: bool, entry: &crate::state::MusicEntry, ran: Result<&Report, Unbuilt<'_>>) -> Result<String, Unsettled> {
     let report = match ran {
         Ok(report) => report,
-        Err(Unbuilt { may_pass: true, .. }) => return Err("Music hasn't shown that edit in rbxport yet. Try again in a moment.".into()),
+        Err(Unbuilt { may_pass: true, .. }) => return Err(Unsettled::Kept("Music hasn't shown that edit in rbxport yet. Try again in a moment.".into())),
         Err(Unbuilt { why, .. }) => {
             history.take_music(undo, entry.seq);
-            return Err(format!("{why} It was taken out of {}.", if undo { "Undo" } else { "Redo" }));
+            return Err(Unsettled::Gone(format!("{why} It was taken out of {}.", if undo { "Undo" } else { "Redo" })));
         }
     };
     let finished = |history: &mut crate::state::EditHistory, done: &Recorded| {
@@ -2784,23 +2835,33 @@ pub(crate) fn settle(history: &mut crate::state::EditHistory, undo: bool, entry:
                 history.push_music(undo, entry.label.clone(), left);
             }
             finished(history, done);
-            Err(format!("stopped after {n} of {total}: {reason} The {n} sent are in Music, each checked."))
+            Err(Unsettled::Gone(format!("stopped after {n} of {total}: {reason} The {n} sent are in Music, each checked.")))
         }
+        (Verdict::Refused { reason }, _) if !report.stale => Err(Unsettled::Kept(reason.clone())),
         (Verdict::Refused { reason }, _) => {
-            if report.stale {
-                history.take_music(undo, entry.seq);
-            }
-            Err(reason.clone())
+            history.take_music(undo, entry.seq);
+            Err(Unsettled::Gone(reason.clone()))
         }
         (Verdict::Indeterminate { reason, .. }, _) => {
             history.take_music(undo, entry.seq);
-            Err(format!("{reason} What it touched is on hold until you check it in Music."))
+            Err(Unsettled::Gone(format!("{reason} What it touched is on hold until you check it in Music.")))
         }
         _ => {
             history.take_music(undo, entry.seq);
-            Err("Music's answer was not the one meant.".into())
+            Err(Unsettled::Gone("Music's answer was not the one meant.".into()))
         }
     }
+}
+
+/// Why an Undo or Redo of a Music entry did not run whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unsettled {
+    /// It may run later and stays on its stack, where it is the next
+    /// Undo (or Redo): the window offers to take it out, so older edits
+    /// can be undone (P4b-2b).
+    Kept(String),
+    /// It is off its stack (or what it did not reach is), for this reason.
+    Gone(String),
 }
 
 /// What the sent events of `edit` did, `done` of them read back as meant.
@@ -2842,9 +2903,11 @@ pub struct ShrinkAlert {
     pub before: u64,
     /// None when the playlist is gone.
     pub after: Option<u64>,
-    /// An edit rbxport sent was never shown by a read within
-    /// [`EXPECT_FOR`]: `before` is the count it should have reached.
-    pub never_shown: bool,
+    /// About an edit rbxport sent: never shown by a read within
+    /// [`EXPECT_FOR`], or cut below it while its expectation was open.
+    /// `before` is the count the edit left. Held as a sent edit's hold:
+    /// sending suspended, and only *I've Checked It* clears it.
+    pub sent_edit: bool,
 }
 
 /// How long a sent edit's expectation stays open.
@@ -2881,7 +2944,7 @@ pub fn shrink_alerts(
     let mut out = Vec::new();
     for p in before.playlists.iter().filter(|p| p.kind == MusicPlaylistKind::Playlist && ticked.contains(&p.id)) {
         let is = counts.get(&p.id).copied();
-        let alert = |before: u64| ShrinkAlert { id: p.id, name: p.name.clone(), before, after: is, never_shown: false };
+        let alert = |before: u64, sent_edit: bool| ShrinkAlert { id: p.id, name: p.name.clone(), before, after: is, sent_edit };
         if let Some(at) = expected.iter().position(|e| e.playlist == p.id) {
             let e = &expected[at];
             let grows = e.after > e.before;
@@ -2891,8 +2954,10 @@ pub fn shrink_alerts(
                     expected.remove(at);
                 }
                 Some(n) if n >= lowest || !shrank(e.after, n) => {}
+                // Cut below what an edit rbxport just sent left (iCloud
+                // putting back an old copy, say): about that edit.
                 _ => {
-                    out.push(alert(e.after));
+                    out.push(alert(e.after, true));
                     expected.remove(at);
                 }
             }
@@ -2900,7 +2965,7 @@ pub fn shrink_alerts(
         }
         let was = p.items.len() as u64;
         if is.is_none_or(|n| shrank(was, n)) {
-            out.push(alert(was));
+            out.push(alert(was, false));
         }
     }
     let name = |id: u64| after.playlists.iter().chain(&before.playlists).find(|p| p.id == id).map_or_else(|| hex(id), |p| p.name.clone());
@@ -2909,11 +2974,50 @@ pub fn shrink_alerts(
         let is = counts.get(&e.playlist).copied();
         let kept = e.after < e.before && is.is_some_and(|n| n >= e.after);
         if !open && !kept {
-            out.push(ShrinkAlert { id: e.playlist, name: name(e.playlist), before: e.after, after: is, never_shown: true });
+            out.push(ShrinkAlert { id: e.playlist, name: name(e.playlist), before: e.after, after: is, sent_edit: true });
         }
         open
     });
     out
+}
+
+/// Judges a new read of Music (§9.13 item 5, P4b-2 item 2, P4b-2b) in the
+/// link store: against the read before it (`before`), or with None, against
+/// the counts saved at the last read (the first read after opening). A
+/// shrink alert holds its playlist: one about an edit rbxport sent also
+/// suspends sending; a plain one holds that playlist alone, and clears by
+/// itself once it is back to its count. The counts are kept for the next
+/// start. The alerts raised, and whether the store changed.
+pub fn judge_read(store: &mut LinkStore, expected: &mut Vec<Expectation>, before: Option<&MusicSnapshot>, after: &MusicSnapshot, now: Instant) -> (Vec<ShrinkAlert>, bool) {
+    let raised = match before {
+        Some(before) => shrink_alerts(before, after, &store.ticked(before), expected, now),
+        None => baseline_alerts(&store.counts, after),
+    };
+    let counts = counts_of(after, &store.ticked(after));
+    let mut changed = !raised.is_empty() || counts != store.counts;
+    store.counts = counts;
+    // Back to where it was: the glitch put itself right.
+    if store.holds.iter().any(|h| h.shrank_from.is_some()) {
+        let live: HashMap<u64, u64> = after.playlists.iter().map(|p| (p.id, p.items.len() as u64)).collect();
+        let holds = store.holds.len();
+        store.holds.retain(|h| {
+            let back = h.shrank_from.is_some_and(|from| live.get(&h.id).is_some_and(|n| *n >= from));
+            if back {
+                tracing::info!(target: "music_link", playlist = h.name, "a shrink hold cleared: the playlist is back to its count");
+            }
+            !back
+        });
+        changed |= store.holds.len() != holds;
+    }
+    for alert in &raised {
+        let reason = alert_reason(alert);
+        if alert.sent_edit {
+            store.hold([alert.id], |_| alert.name.clone(), &reason);
+        } else {
+            store.hold_shrink(alert.id, &alert.name, &reason, alert.before);
+        }
+    }
+    (raised, changed)
 }
 
 /// Each ticked plain playlist's entry count in `snapshot`: the baseline the
@@ -2939,7 +3043,7 @@ pub fn baseline_alerts(counts: &std::collections::BTreeMap<u64, u64>, now: &Musi
                 name: found.map_or_else(|| hex(*id), |p| p.name.clone()),
                 before: *was,
                 after: is,
-                never_shown: false,
+                sent_edit: false,
             })
         })
         .collect()
@@ -2950,46 +3054,120 @@ pub fn baseline_alerts(counts: &std::collections::BTreeMap<u64, u64>, now: &Musi
 pub fn alert_reason(alert: &ShrinkAlert) -> String {
     match alert.after {
         None => "it is gone from Music.".into(),
-        Some(n) if alert.never_shown => format!("Music shows {} where an edit rbxport sent left {}.", count(n, "entry", "entries"), alert.before),
+        Some(n) if alert.sent_edit => format!("Music shows {} where an edit rbxport sent left {}.", count(n, "entry", "entries"), alert.before),
         Some(n) => format!("it lost {} in Music ({} before).", count(alert.before.saturating_sub(n), "entry", "entries"), alert.before),
     }
 }
 
-/// The entries rbxport added to `playlist` that Music no longer has, by the
-/// entry ids `duplicate` answered: the forced re-read after a sent Append
-/// (§9.13 item 5), which a cut too small for `shrank` cannot hide from.
-pub fn missing_added(music: &dyn Music, ticked: HashSet<u64>, playlist: u64, added: &[i64]) -> AppResult<Vec<i64>> {
+/// A playlist's entries, (entry id, track), as Music holds them now: the
+/// forced re-read after a sent Append (§9.13 item 5).
+pub fn read_entries(music: &dyn Music, ticked: HashSet<u64>, playlist: u64) -> AppResult<Vec<(i64, u64)>> {
     // Nothing set against iTunesLibrary's counts, which may lag: an
     // emptied playlist must read as empty, not as a disagreement.
     let known = Known { ticked, ..Known::default() };
     let (_, ids) = music_shadow::read_facts(music, &[playlist], &[], &known)?;
-    let live: HashSet<i64> = ids.entries.get(&playlist).into_iter().flatten().map(|(e, _)| *e).collect();
-    Ok(added.iter().copied().filter(|e| !live.contains(e)).collect())
+    Ok(ids.entries.get(&playlist).cloned().unwrap_or_default())
 }
+
+/// When an Append's entries are read again after it was sent: the forced
+/// re-reads, the last at the end of the shrink expectation's window.
+pub const REREAD_AT: [Duration; 2] = [Duration::from_secs(30), EXPECT_FOR];
 
 /// An Append's entries to read again, by playlist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reread {
     pub playlist: u64,
-    pub added: Vec<i64>,
+    /// (entry id as `duplicate` answered, track) of each entry it added.
+    pub added: Vec<(i64, u64)>,
+    /// How many copies of each added track the playlist held after it.
+    pub copies: std::collections::BTreeMap<u64, usize>,
     pub at: Instant,
     /// How many of its re-reads are done.
     pub passes: usize,
 }
 
+impl Reread {
+    /// When it is next due.
+    #[must_use]
+    pub fn due(&self) -> Instant {
+        self.at + REREAD_AT[self.passes.min(REREAD_AT.len() - 1)]
+    }
+}
+
 /// The re-reads after an edit that did `applied`: an Append's entries join
-/// them, and entries a Remove (an undo, say) took out leave them.
+/// them, and entries a Remove (an undo, say) took out leave them, with the
+/// copies of their tracks it took.
 pub fn merge_reread(open: &mut Vec<Reread>, applied: &Recorded, at: Instant) {
     match applied {
-        Recorded::Added { playlist, added, .. } => open.push(Reread { playlist: *playlist, added: added.clone(), at, passes: 0 }),
+        Recorded::Added { playlist, added, entries } => {
+            let ids: HashSet<i64> = added.iter().copied().collect();
+            let added: Vec<(i64, u64)> = entries.iter().copied().filter(|(e, _)| ids.contains(e)).collect();
+            let tracks: HashSet<u64> = added.iter().map(|(_, t)| *t).collect();
+            let mut copies = std::collections::BTreeMap::new();
+            for (_, track) in entries.iter().filter(|(_, t)| tracks.contains(t)) {
+                *copies.entry(*track).or_insert(0) += 1;
+            }
+            open.push(Reread { playlist: *playlist, added, copies, at, passes: 0 });
+        }
         Recorded::Removed { playlist, removed, .. } => {
             for reread in open.iter_mut().filter(|r| r.playlist == *playlist) {
-                reread.added.retain(|e| !removed.iter().any(|(r, _)| r == e));
+                reread.added.retain(|(e, _)| !removed.iter().any(|(r, _)| r == e));
+                for (_, track) in removed {
+                    if let Some(n) = reread.copies.get_mut(track) {
+                        *n = n.saturating_sub(1);
+                    }
+                }
             }
             open.retain(|r| !r.added.is_empty());
         }
         _ => {}
     }
+}
+
+/// One pass of the forced re-reads `due` (§9.13 item 5, P4b-2b): each
+/// playlist's entries read once with `read`. An added entry missing by id
+/// whose track is also short of the copies the playlist held after the
+/// Append holds the playlist. Entry ids that changed with every track still
+/// there (iCloud rewrote the playlist) hold nothing, and are logged. A
+/// playlist that cannot be read is logged and skipped (on the last pass,
+/// not read again). The holds to raise: (playlist, reason).
+pub fn reread_due(due: &[Reread], read: &mut dyn FnMut(u64) -> AppResult<Vec<(i64, u64)>>) -> Vec<(u64, String)> {
+    type Added = (Vec<(i64, u64)>, std::collections::BTreeMap<u64, usize>);
+    let mut by_playlist: std::collections::BTreeMap<u64, Added> = std::collections::BTreeMap::new();
+    for reread in due {
+        let (added, copies) = by_playlist.entry(reread.playlist).or_default();
+        added.extend(&reread.added);
+        for (track, n) in &reread.copies {
+            let held = copies.entry(*track).or_default();
+            *held = (*held).max(*n);
+        }
+    }
+    let mut holds = Vec::new();
+    for (playlist, (added, copies)) in by_playlist {
+        let live = match read(playlist) {
+            Ok(live) => live,
+            Err(e) => {
+                tracing::warn!(target: "music_link", "an added playlist could not be read again: {}", e.full_message());
+                continue;
+            }
+        };
+        let ids: HashSet<i64> = live.iter().map(|(e, _)| *e).collect();
+        let mut have: HashMap<u64, usize> = HashMap::new();
+        for (_, track) in &live {
+            *have.entry(*track).or_default() += 1;
+        }
+        // Copies decide; ids that changed with every copy there are logged,
+        // to learn whether iCloud rewrites them.
+        let by_id = added.iter().filter(|(e, _)| !ids.contains(e)).count();
+        let short: usize = copies.iter().map(|(t, n)| n.saturating_sub(have.get(t).copied().unwrap_or(0))).sum();
+        if short > 0 {
+            tracing::warn!(target: "music_link", playlist, short, "entries rbxport added are gone from Music");
+            holds.push((playlist, format!("Music no longer has {} rbxport added in the last 2 minutes (iCloud, or removed by hand).", count(short as u64, "entry", "entries"))));
+        } else if by_id > 0 {
+            tracing::info!(target: "music_link", playlist, by_id, "entry ids rewritten: the added tracks are all there under other entry ids");
+        }
+    }
+    holds
 }
 
 // ---------------------------------------------------------------- the canary (§9.13 P4b-2 item 3)
@@ -3199,9 +3377,7 @@ pub mod app {
     static REREADS: Mutex<Vec<Reread>> = Mutex::new(Vec::new());
     /// The re-read worker is running.
     static REREADING: AtomicBool = AtomicBool::new(false);
-    /// When an Append's entries are read again after it was sent: the forced
-    /// re-reads, the last at the end of the shrink expectation's window.
-    const REREAD_AT: [Duration; 2] = [Duration::from_secs(30), super::EXPECT_FOR];
+
     /// Stop was pressed during the edit running now.
     static STOP: AtomicBool = AtomicBool::new(false);
     /// What the window is told as a long edit's events are sent.
@@ -3332,6 +3508,8 @@ pub mod app {
         pub name: String,
         pub reason: String,
         pub at: String,
+        /// A shrink hold, cleared by *That Was Me* for it alone.
+        pub shrink: bool,
     }
 
     fn dto(dir: &std::path::Path, store: &LinkStore) -> LinkDto {
@@ -3340,7 +3518,7 @@ pub mod app {
             ticks: store.ticks.iter().map(|id| node_id(*id)).collect(),
             send: store.send.iter().map(|id| node_id(*id)).collect(),
             send_top: store.send_top,
-            holds: store.holds.iter().map(|h| HoldDto { id: node_id(h.id), name: h.name.clone(), reason: h.reason.clone(), at: h.at.clone() }).collect(),
+            holds: store.holds.iter().map(|h| HoldDto { id: node_id(h.id), name: h.name.clone(), reason: h.reason.clone(), at: h.at.clone(), shrink: h.shrank_from.is_some() }).collect(),
             suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
             journal: Journal::at(dir).path().to_string_lossy().into_owned(),
@@ -3357,36 +3535,37 @@ pub mod app {
         LINK.lock().as_ref().map(|(_, store)| store.ticked(snapshot)).unwrap_or_default()
     }
 
-    /// Judges a new read of Music (§9.13 item 5, P4b-2 item 2): against the
-    /// read before it, or, first after the link store was opened, against
-    /// the counts saved at the last read. A shrink alert holds its playlist;
-    /// one about an edit rbxport sent also suspends sending. The counts are
-    /// saved for the next start.
+    /// Judges a new read of Music with [`super::judge_read`] and saves what
+    /// changed: against the read before it, or, first after the link store
+    /// was opened (or the section turned back on), against the saved counts.
+    /// Called in the order the reads were kept, under `itunes_link`'s
+    /// JUDGING, and never holding SNAPSHOT.
     pub(crate) fn observe(before: Option<&MusicSnapshot>, after: &MusicSnapshot) {
         let mut link = LINK.lock();
         let Some((dir, store)) = link.as_mut() else { return };
         let first = !BASELINED.swap(true, Ordering::SeqCst);
-        let raised = match before.filter(|_| !first) {
-            Some(before) => super::shrink_alerts(before, after, &store.ticked(before), &mut EXPECTED.lock(), Instant::now()),
-            None => super::baseline_alerts(&store.counts, after),
+        let before = match (before, first) {
+            (_, true) => None,
+            (Some(before), false) => Some(before),
+            // Judged already since the store was opened (`judge_latest`
+            // came after a read that was).
+            (None, false) => return,
         };
-        let counts = super::counts_of(after, &store.ticked(after));
-        let changed = !raised.is_empty() || counts != store.counts;
-        store.counts = counts;
+        let (raised, changed) = super::judge_read(store, &mut EXPECTED.lock(), before, after, Instant::now());
         for alert in &raised {
-            tracing::warn!(target: "music_link", playlist = alert.name, before = alert.before, after = ?alert.after, never_shown = alert.never_shown, "a ticked playlist shrank in Music");
-            let reason = super::alert_reason(alert);
-            if alert.never_shown {
-                store.hold([alert.id], |_| alert.name.clone(), &reason);
-            } else {
-                store.hold_only([alert.id], |_| alert.name.clone(), &reason);
-            }
+            tracing::warn!(target: "music_link", playlist = alert.name, before = alert.before, after = ?alert.after, sent_edit = alert.sent_edit, "a ticked playlist shrank in Music");
         }
         if changed {
             if let Err(e) = store.save(dir) {
                 tracing::error!(target: "music_link", "the shrink detector's holds or counts could not be saved: {}", e.full_message());
             }
         }
+    }
+
+    /// The next read is judged against the saved counts: the store was just
+    /// opened, or the section turned back on after Music went unread.
+    pub(crate) fn rebaseline() {
+        BASELINED.store(false, Ordering::SeqCst);
     }
 
     /// Opens the link store when the section is turned on, creating it from
@@ -3396,8 +3575,6 @@ pub mod app {
         let dir = dir(&state);
         let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_link_open", move || {
-            // Taken before `LINK`: a read holds its snapshot, then `LINK`.
-            let read = crate::itunes_link::latest();
             let mut link = LINK.lock();
             if let Some((at, store)) = link.as_ref().filter(|(at, _)| *at == dir) {
                 return Ok(dto(at, store));
@@ -3418,12 +3595,10 @@ pub mod app {
             }
             // A read already taken is judged against the saved counts now;
             // otherwise the first read is.
-            BASELINED.store(false, Ordering::SeqCst);
+            rebaseline();
             *link = Some((dir.clone(), store));
             drop(link);
-            if let Some(read) = read {
-                observe(None, &read);
-            }
+            crate::itunes_link::judge_latest();
             let out = current()?;
             let editing = LINK.lock().as_ref().is_some_and(|(_, store)| store.mode == Mode::Shadow);
             if editing {
@@ -3583,10 +3758,28 @@ pub mod app {
         }
         journal.write(&JournalLine::Checked { at: rbl_core::time::now() })?;
         // The person has looked at them: no re-read raises them again.
-        REREADS.lock().retain(|r| store.hold_on(r.playlist).is_none());
-        store.holds.clear();
+        REREADS.lock().retain(|r| store.hold_on(r.playlist).is_none_or(|h| h.shrank_from.is_some()));
+        // Shrink holds have their own *That Was Me*: this button is for what
+        // an edit rbxport sent left (P4b-2b).
+        store.holds.retain(|h| h.shrank_from.is_some());
         store.suspended = None;
         Ok(())
+    }
+
+    /// *That Was Me* for one playlist's shrink hold (P4b-2b).
+    #[tauri::command]
+    pub async fn itunes_clear_shrink(id: String) -> AppResult<LinkDto> {
+        blocking("itunes_clear_shrink", move || {
+            let id = parse_node_id(&id).ok_or_else(|| AppError::new(ErrorKind::Malformed, "That is not a Music playlist."))?;
+            with_store(|dir, store| {
+                if !store.clear_shrink(id) {
+                    return Err(AppError::new(ErrorKind::Conflict, "That playlist has no hold That Was Me clears."));
+                }
+                tracing::info!(target: "music_link", playlist = crate::itunes_link::hex(id), "That Was Me: a shrink hold cleared by the person");
+                Ok(dto(dir, store))
+            })
+        })
+        .await
     }
 
     #[tauri::command]
@@ -3796,7 +3989,16 @@ pub mod app {
     /// the entry when it may yet run, and drops it when Music no longer
     /// holds what it undoes; an inverse that stopped partway leaves what it
     /// did not reach on its stack. Answers the note for the window.
-    pub(crate) fn step_music<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, undo: bool, entry: &crate::state::MusicEntry) -> AppResult<String> {
+    /// What an Undo or Redo of a Music entry came to, short of an error.
+    pub(crate) enum Stepped {
+        /// Sent and checked: the note for the window.
+        Done(String),
+        /// Refused, and still the next step: why, for the window to offer
+        /// Take Out.
+        Kept(String),
+    }
+
+    pub(crate) fn step_music<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, undo: bool, entry: &crate::state::MusicEntry) -> AppResult<Stepped> {
         let _one = EDITING.try_lock().ok_or_else(busy)?;
         let verb = if undo { "undo" } else { "redo" };
         // Another Undo or Redo may have run it while this one waited.
@@ -3815,8 +4017,12 @@ pub mod app {
         };
         let may_pass = !crate::itunes_link::watching() || (entry.at.elapsed() < super::EXPECT_FOR && entry.record.not_shown_yet(&snapshot));
         let ran = ran.as_ref().map_err(|why| super::Unbuilt { why, may_pass });
-        super::settle(&mut state.edit_history.lock(), undo, entry, ran)
-            .map_err(|why| AppError::new(ErrorKind::Conflict, format!("Can't {verb} {}: {why}", entry.label)))
+        let why = |why: String| format!("Can't {verb} {}: {why}", entry.label);
+        match super::settle(&mut state.edit_history.lock(), undo, entry, ran) {
+            Ok(note) => Ok(Stepped::Done(note)),
+            Err(super::Unsettled::Kept(reason)) => Ok(Stepped::Kept(why(reason))),
+            Err(super::Unsettled::Gone(reason)) => Err(AppError::new(ErrorKind::Conflict, why(reason))),
+        }
     }
 
     /// Reads an Append's entries again at 30 s and at the end of the shrink
@@ -3834,7 +4040,7 @@ pub mod app {
         std::thread::spawn(move || loop {
             let next = {
                 let rereads = REREADS.lock();
-                let Some(next) = rereads.iter().map(due).min() else {
+                let Some(next) = rereads.iter().map(Reread::due).min() else {
                     REREADING.store(false, Ordering::SeqCst);
                     return;
                 };
@@ -3849,56 +4055,40 @@ pub mod app {
         });
     }
 
-    /// When a re-read is next due.
-    fn due(reread: &Reread) -> Instant {
-        reread.at + REREAD_AT[reread.passes.min(REREAD_AT.len() - 1)]
-    }
-
-    /// One forced re-read: Music's library, then the due Appends' entries,
-    /// one read per playlist. A missing entry holds its playlist and
-    /// suspends sending.
+    /// One forced re-read: Music's library, then the due Appends' entries
+    /// ([`super::reread_due`]), not while an edit (an undo, say) runs.
     fn reread_pass<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         if let Err(e) = crate::itunes_link::refresh_now(app) {
             tracing::warn!(target: "music_link", "Music's library could not be read again after an edit: {}", e.message);
         }
         let now = Instant::now();
-        let mut playlists: std::collections::BTreeMap<u64, Vec<i64>> = std::collections::BTreeMap::new();
-        for reread in REREADS.lock().iter().filter(|r| due(r) <= now) {
-            playlists.entry(reread.playlist).or_default().extend(&reread.added);
-        }
-        if playlists.is_empty() {
+        let due: Vec<Reread> = REREADS.lock().iter().filter(|r| r.due() <= now).cloned().collect();
+        if due.is_empty() {
             return;
         }
-        let mut dropped: Vec<u64> = Vec::new();
-        {
-            // Not while an edit (an undo, say) changes the playlists.
+        let holds = {
             let _one = EDITING.lock();
             let snapshot = crate::itunes_link::latest();
             let ticked = snapshot.as_deref().map(ticked).unwrap_or_default();
-            for (playlist, added) in &playlists {
-                match super::missing_added(&RealMusic, ticked.clone(), *playlist, added) {
-                    Ok(missing) if !missing.is_empty() => {
-                        tracing::warn!(target: "music_link", playlist, missing = missing.len(), "entries rbxport added are gone from Music");
-                        let reason = format!("Music no longer has {} rbxport added in the last 2 minutes (iCloud, or removed by hand).", super::count(missing.len() as u64, "entry", "entries"));
-                        let name = |id: u64| snapshot.as_deref().map_or_else(|| crate::itunes_link::hex(id), |s| super::name_in(s, id));
-                        if let Err(e) = with_store(|_, store| {
-                            store.hold([*playlist], name, &reason);
-                            Ok(())
-                        }) {
-                            tracing::error!(target: "music_link", "a hold could not be saved: {}", e.full_message());
-                        }
-                        dropped.push(*playlist);
+            let holds = super::reread_due(&due, &mut |playlist| super::read_entries(&RealMusic, ticked.clone(), playlist));
+            let name = |id: u64| snapshot.as_deref().map_or_else(|| crate::itunes_link::hex(id), |s| super::name_in(s, id));
+            if !holds.is_empty() {
+                if let Err(e) = with_store(|_, store| {
+                    for (playlist, reason) in &holds {
+                        store.hold([*playlist], name, reason);
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!(target: "music_link", "an added playlist could not be read again: {}", e.full_message()),
+                    Ok(())
+                }) {
+                    tracing::error!(target: "music_link", "a hold could not be saved: {}", e.full_message());
                 }
             }
-        }
+            holds
+        };
         let mut rereads = REREADS.lock();
-        for reread in rereads.iter_mut().filter(|r| due(r) <= now) {
+        for reread in rereads.iter_mut().filter(|r| due.iter().any(|d| d.playlist == r.playlist && d.at == r.at && d.passes == r.passes)) {
             reread.passes += 1;
         }
-        rereads.retain(|r| r.passes < REREAD_AT.len() && !dropped.contains(&r.playlist));
+        rereads.retain(|r| r.passes < super::REREAD_AT.len() && !holds.iter().any(|(p, _)| *p == r.playlist));
     }
 
     /// What the version check came to, for the window.

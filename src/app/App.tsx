@@ -75,6 +75,7 @@ import { columnContextFor, useColumns, type ColumnContext } from "@/store/useCol
 import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
+import { stillSending } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
 import { ChoosePlaylists, sendQuestion } from "@/views/tree/ChoosePlaylists";
@@ -1901,12 +1902,28 @@ function AppBody() {
           : await backend.edits.redoEdit();
         setEditHistory(history);
         setLibraryEditHistory(history.undoLabel, history.redoLabel);
+        // A Music edit that could not run stays the next step: offer to take
+        // it out, so older edits can be undone (or redone).
+        if (history.kept !== undefined) {
+          const step = action === "undo" ? "Undo" : "Redo";
+          const out = await confirmItunes(
+            `${history.note ?? ""} Keep it in ${step}, or take it out so older edits can be ${action === "undo" ? "undone" : "redone"}?`,
+            { yes: "Take Out", no: "Keep" },
+          );
+          if (out) {
+            const after = await backend.edits.dropMusicStep(action === "undo", history.kept);
+            setEditHistory(after);
+            setLibraryEditHistory(after.undoLabel, after.redoLabel);
+            return `Taken out of ${step}.`;
+          }
+          return `Kept in ${step}.`;
+        }
         // A Music edit's Undo or Redo was sent to Music and says what it did.
         return history.note ?? (action === "undo" ? "Edit undone." : "Edit redone.");
         // Sent or refused, it may have held a playlist in Music.
       }).finally(() => itunesEdit.refreshLink());
     },
-    [writeNow, itunesEdit],
+    [writeNow, itunesEdit, confirmItunes],
   );
 
   const renameNode = useCallback(
@@ -3757,6 +3774,12 @@ function AppBody() {
           confirmSend={(name) => confirmItunes(sendQuestion(name), { yes: "Send Edits", no: "Cancel" })}
           onSave={({ ticks, mode, send, sendTop }) => {
             void (async () => {
+              // Editing turned back on with Send edits still on: ask again.
+              const still = stillSending(itunes.link, { mode, send, sendTop }, (id) => itunes.library?.nodes.find((n) => n.id === id)?.name ?? id);
+              if (still.length > 0 && !(await confirmItunes(
+                `Send edits is still on for ${still.join(", ")}. Edits to them will change them in Music, your iPhone and other devices.`,
+                { yes: "Turn Editing On", no: "Cancel" },
+              ))) return;
               if (!(await itunesEdit.setTicks(ticks))) return;
               if (!(await itunesEdit.setSend(send, sendTop))) return;
               // Editing on asks Music which library is open; if that fails
@@ -3825,6 +3848,7 @@ function AppBody() {
         onStop={itunesEdit.stop}
         onShowLog={itunesEdit.showLog}
         onChecked={itunesEdit.clearHolds}
+        onThatWasMe={itunesEdit.clearShrink}
       />
       <StatusBar
         jobs={jobList}

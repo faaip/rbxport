@@ -850,6 +850,7 @@ pub(crate) fn history_dto(generation: u32, history: &EditHistory) -> EditHistory
         undo_label: history.next_label(true),
         redo_label: history.next_label(false),
         note: None,
+        kept: None,
     }
 }
 
@@ -4042,6 +4043,29 @@ pub async fn delete_playlist<R: tauri::Runtime>(
     }).await
 }
 
+/// Take Out: a Music entry that could not run leaves Undo (`undo`) or Redo,
+/// so older edits can be undone (P4b-2b). By its sequence number, so it is
+/// that entry whatever came in meanwhile.
+#[tauri::command]
+pub async fn drop_music_step<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    undo: bool,
+    seq: u64,
+) -> AppResult<EditHistoryDto> {
+    {
+        let mut history = state.edit_history.lock();
+        // Only while it is still the next step: what came in meanwhile is
+        // newer, and the person was not asked about it.
+        if history.music_next(undo).is_none_or(|next| next.seq != seq) {
+            return Err(AppError::new(ErrorKind::Conflict, "The history changed meanwhile, so nothing was taken out."));
+        }
+        history.take_music(undo, seq);
+    }
+    announce_history(&app, &state);
+    Ok(current_history(&state))
+}
+
 #[tauri::command]
 pub async fn undo_edit<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -4072,9 +4096,13 @@ async fn run_history<R: tauri::Runtime>(
     let music = state.edit_history.lock().music_next(undo);
     if let Some(entry) = music {
         let handle = app.clone();
+        let seq = entry.seq;
         let result = blocking(name, move || crate::music_link::app::step_music(&handle, &worker, undo, &entry)).await;
         announce_history(&app, &state);
-        return result.map(|note| EditHistoryDto { note: Some(note), ..current_history(&state) });
+        return result.map(|stepped| match stepped {
+            crate::music_link::app::Stepped::Done(note) => EditHistoryDto { note: Some(note), ..current_history(&state) },
+            crate::music_link::app::Stepped::Kept(why) => EditHistoryDto { note: Some(why), kept: Some(seq), ..current_history(&state) },
+        });
     }
     let result = blocking(name, move || step_history(&worker, undo)).await;
     match &result {

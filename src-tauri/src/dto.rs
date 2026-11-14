@@ -83,6 +83,10 @@ pub struct EditHistoryDto {
     /// What an Undo or Redo of a Music edit did, for the window's note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A Music entry that could not run and stayed the next Undo (or Redo):
+    /// the window offers to take it out, by this sequence number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<u64>,
 }
 
 /// One output the audio could go to.

@@ -263,6 +263,17 @@ pub(crate) fn latest() -> Option<Arc<MusicSnapshot>> {
     current().map(|(_, snapshot)| snapshot)
 }
 
+/// Judges the newest read, if any, against the link store's saved counts:
+/// when the store opens after a read was taken. In order with `refresh`'s
+/// judging (JUDGING), with SNAPSHOT let go first.
+pub(crate) fn judge_latest() {
+    let read = latest();
+    let _in_order = JUDGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(read) = read {
+        crate::music_link::app::observe(None, &read);
+    }
+}
+
 /// Reads Music's library now, as a change heard from it would, and tells
 /// the window if it differs: after a sent edit, so the shrink detector
 /// judges Music's own state rather than waiting for its notice (§9.13 P4b-2).
@@ -277,6 +288,10 @@ pub(crate) fn refresh_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppRe
 }
 
 fn forget() {
+    // Music goes unread until the section is back on: the first read then
+    // is judged against the saved counts. First, so a read kept just after
+    // the one let go here is judged too.
+    crate::music_link::app::rebaseline();
     if let Ok(mut held) = SNAPSHOT.lock() {
         *held = None;
     }

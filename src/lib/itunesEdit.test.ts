@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { MusicEditReport } from "@/ipc/types";
-import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, tracksToAppend } from "./itunesEdit";
+import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, stillSending, tracksToAppend } from "./itunesEdit";
 import { itunesTreeMenu, entriesOf } from "./contextMenus";
 
 const report = (over: Partial<MusicEditReport>): MusicEditReport => ({
@@ -124,5 +124,19 @@ describe("iTunes edits", () => {
     expect(labels(itunesTreeMenu("itunes", { editing: true })))
       .toEqual(["Choose Playlists…", "Reload iTunes Library", "Create New Playlist", "Create New Folder",
         "Show iTunes Edit Log", "Check Sending to Music…", "Pause iTunes Edits"]);
+  });
+
+  it("asks again when editing is turned back on with Send edits still on", () => {
+    const name = (id: string) => ({ "music:A1": "HOUSE", "music:D1": "DJ" })[id] ?? id;
+    const off = { mode: "readOnly", send: ["music:A1", "music:D1"], sendTop: true };
+    // Turned back on, the switches as they were: named, the top level too.
+    expect(stillSending(off, { mode: "shadow", send: ["music:A1", "music:D1"], sendTop: true }, name)).toEqual(["HOUSE", "DJ", "the top level"]);
+    // A switch turned on just now was asked about already; one turned off is not named.
+    expect(stillSending({ ...off, send: ["music:A1"], sendTop: false }, { mode: "shadow", send: ["music:D1"], sendTop: true }, name)).toEqual([]);
+    // Editing on already, or staying off: nothing to ask.
+    expect(stillSending({ ...off, mode: "shadow" }, { mode: "shadow", send: ["music:A1"], sendTop: false }, name)).toEqual([]);
+    expect(stillSending(off, { mode: "readOnly", send: ["music:A1"], sendTop: false }, name)).toEqual([]);
+    // No link state yet: nothing was on before, so nothing to ask again.
+    expect(stillSending(null, { mode: "shadow", send: ["music:A1"], sendTop: true }, name)).toEqual([]);
   });
 });

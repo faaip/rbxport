@@ -626,6 +626,7 @@ async function realBackend(): Promise<Backend> {
     itunesStop: () => invoke<void>("itunes_stop"),
     itunesClearHolds: () => invoke<MusicLinkState>("itunes_clear_holds"),
     onItunesProgress: (listener) => subscribe<MusicSendProgress>("itunes-progress", listener),
+    itunesClearShrink: (id) => invoke<MusicLinkState>("itunes_clear_shrink", { id }),
     itunesCanary: () => invoke<MusicCanary>("itunes_canary"),
     itunesCanarySetup: (folder, track) => invoke<MusicLinkState>("itunes_canary_setup", { folder, track }),
     itunesEdit: (request) => invoke<MusicEditReport>("itunes_edit", { request }),
@@ -673,6 +674,7 @@ async function realBackend(): Promise<Backend> {
       deletePlaylist: (id) => invoke<EditHistoryState>("delete_playlist", { id }),
       undoEdit: () => invoke<EditHistoryState>("undo_edit"),
       redoEdit: () => invoke<EditHistoryState>("redo_edit"),
+      dropMusicStep: (undo, seq) => invoke<EditHistoryState>("drop_music_step", { undo, seq }),
       addTracksToPlaylist: (playlist, tracks, allowDuplicates, transaction) =>
         invoke<{ generation: number; added: number }>("add_tracks_to_playlist", { playlist, tracks, allowDuplicates, transaction }),
       playlistDuplicates: (playlist, tracks) =>

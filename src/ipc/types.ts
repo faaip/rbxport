@@ -1133,8 +1133,10 @@ export interface Backend {
   itunesSetSend(send: readonly string[], sendTop: boolean): Promise<MusicLinkState>;
   /** Stop: the running iTunes edit ends cleanly before its next event. */
   itunesStop(): Promise<void>;
-  /** I've Checked It in Music: clears every hold and the suspension. */
+  /** I've Checked It in Music: clears the holds after edits rbxport sent, and the suspension. */
   itunesClearHolds(): Promise<MusicLinkState>;
+  /** That Was Me: clears one playlist's shrink hold. */
+  itunesClearShrink(id: string): Promise<MusicLinkState>;
   /** How far a sending iTunes edit has got. */
   onItunesProgress(listener: (progress: MusicSendProgress) => void): () => void;
   /** The version check on the sandbox playlist; asks for the sandbox first if none is set up. */
@@ -2034,8 +2036,10 @@ export interface EditHistoryState {
   canRedo: boolean;
   undoLabel: string | null;
   redoLabel: string | null;
-  /** What an Undo or Redo of a Music edit did. */
+  /** What an Undo or Redo of a Music edit did, or why it could not. */
   note?: string;
+  /** A Music edit that could not run and is still the next Undo (or Redo), by its sequence number. */
+  kept?: number;
 }
 
 export interface Edits {
@@ -2065,6 +2069,8 @@ export interface Edits {
   deletePlaylist(id: string): Promise<EditHistoryState>;
   undoEdit(): Promise<EditHistoryState>;
   redoEdit(): Promise<EditHistoryState>;
+  /** Take Out: a Music edit that could not be undone (or redone) leaves the history, by its sequence number. */
+  dropMusicStep(undo: boolean, seq: number): Promise<EditHistoryState>;
   /**
    * Adds tracks to the end of a playlist. A track the playlist already holds
    * is left out unless `allowDuplicates` is true, which adds it again.
@@ -2364,6 +2370,8 @@ export interface MusicHold {
   name: string;
   reason: string;
   at: string;
+  /** It lost entries in Music by no edit rbxport sent: That Was Me clears it alone. */
+  shrink: boolean;
 }
 
 /** The iTunes link's own state, held by the backend. */

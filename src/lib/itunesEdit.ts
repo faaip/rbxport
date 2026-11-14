@@ -65,6 +65,22 @@ export function editNote(report: MusicEditReport): { text: string; failed: boole
   }
 }
 
+/**
+ * The playlists and folders whose Send edits switch is still on, by name
+ * (and the top level), when editing is turned back on: sending would resume
+ * without the question each switch asked when it was turned on.
+ */
+export function stillSending(
+  before: { mode: string; send: readonly string[]; sendTop: boolean } | null,
+  next: { mode: string; send: readonly string[]; sendTop: boolean },
+  nameOf: (id: string) => string,
+): string[] {
+  if (next.mode !== "shadow" || before?.mode === "shadow") return [];
+  // Only switches already on: one turned on just now was asked about.
+  const kept = next.send.filter((id) => before?.send.includes(id)).map(nameOf);
+  return next.sendTop && before?.sendTop ? [...kept, "the top level"] : kept;
+}
+
 /** Whether an edit changed Music: sent whole, or partway. */
 export function changedMusic(report: MusicEditReport): boolean {
   const verdict = report.verdict;

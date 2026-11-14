@@ -1265,6 +1265,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       await bump(false);
       return announceHistory();
     },
+    dropMusicStep: () => Promise.resolve(announceHistory()),
     redoEdit: async () => {
       const edit = editRedo.at(-1);
       if (!edit) throw new Error("There is no library edit to redo.");
@@ -3791,6 +3792,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesSetTicks: (ticks) => wait((musicLink = { ...musicLink, ticks: [...ticks] })),
     itunesSetMode: (mode) => wait((musicLink = { ...musicLink, mode })),
     itunesPause: (paused) => wait((musicLink = { ...musicLink, paused })),
+    itunesClearShrink: (id) => wait((musicLink = { ...musicLink, holds: musicLink.holds.filter((h) => h.id !== id || !h.shrink) })),
     itunesCanary: () => wait<MusicCanary>({ kind: "passed", version: { music: "1.5.6", os: "24G517" } }),
     itunesCanarySetup: () => wait({ ...musicLink }),
     itunesSetSend: (send, sendTop) => wait((musicLink = { ...musicLink, send: [...send], sendTop })),

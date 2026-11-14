@@ -41,8 +41,10 @@ export interface ItunesEditing {
   setTicks: (ticks: readonly string[]) => Promise<boolean>;
   setSend: (send: readonly string[], sendTop: boolean) => Promise<boolean>;
   pause: (on: boolean) => void;
-  /** I've Checked It in Music: clears the holds and the suspension. */
+  /** I've Checked It in Music: clears the holds after edits rbxport sent, and the suspension. */
   clearHolds: () => void;
+  /** That Was Me: clears one playlist's shrink hold. */
+  clearShrink: (id: string) => void;
   showLog: () => void;
   /**
    * The version check on the sandbox playlist (§9.13 (b)), asking first
@@ -248,6 +250,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     if (link) void call((b) => b.itunesLinkState());
   }, [call, link]);
   const clearHolds = useCallback(() => void call((b) => b.itunesClearHolds()), [call]);
+  const clearShrink = useCallback((id: string) => void call((b) => b.itunesClearShrink(id)), [call]);
   const stop = useCallback(() => {
     void getBackend().then((b) => b.itunesStop()).catch((e: unknown) => refuse(errorMessage(e)));
   }, [refuse]);
@@ -257,7 +260,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   return useMemo(() => ({
     editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearHolds, showLog, runCheck, refreshLink,
+    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink,
   }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearHolds, showLog, runCheck, refreshLink]);
+    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink]);
 }

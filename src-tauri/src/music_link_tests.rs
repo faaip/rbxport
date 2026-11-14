@@ -910,8 +910,8 @@ fn a_track_icloud_does_not_know_yet_is_not_added() {
 fn a_playlist_held_by_a_shrink_alert_is_read_only() {
     let env = env();
     let mut store = link();
-    let alert = ShrinkAlert { id: HOUSE, name: "HOUSE".into(), before: 40, after: Some(3), never_shown: false };
-    store.hold_only([HOUSE], |_| "HOUSE".into(), &alert_reason(&alert));
+    let alert = ShrinkAlert { id: HOUSE, name: "HOUSE".into(), before: 40, after: Some(3), sent_edit: false };
+    store.hold_shrink(HOUSE, "HOUSE", &alert_reason(&alert), 40);
     assert!(store.suspended.is_none(), "a shrink by no edit rbxport sent holds the playlist only");
     let (_dir, journal) = journal();
     let report = run(&env, &mut store, &journal, &request(&env, MusicEdit::Rename { id: HOUSE, name: "x".into() }));
@@ -1735,7 +1735,7 @@ fn a_held_playlist_takes_no_edit_and_a_top_level_create_holds_nothing() {
     assert_indeterminate(&env, &report, &store, &[], 1);
     // A held playlist refuses even an edit in shadow.
     let env = self::env();
-    let mut store = LinkStore { holds: vec![Hold { id: HOUSE, name: "HOUSE".into(), reason: "Checked wrong.".into(), at: String::new() }], ..sending_link() };
+    let mut store = LinkStore { holds: vec![Hold { id: HOUSE, name: "HOUSE".into(), reason: "Checked wrong.".into(), at: String::new(), shrank_from: None }], ..sending_link() };
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Rename { id: HOUSE, name: "x".into() });
     assert!(refused(&report).contains("on hold"), "{report:?}");
 }
@@ -1943,7 +1943,7 @@ fn the_store_merges_an_edit_field_by_field() {
     after.ticks.push(0xE1);
     after.send.insert(0xE1);
     after.created.push(0xE1);
-    after.holds.push(Hold { id: HOUSE, name: "HOUSE".into(), reason: "r".into(), at: String::new() });
+    after.holds.push(Hold { id: HOUSE, name: "HOUSE".into(), reason: "r".into(), at: String::new(), shrank_from: None });
     after.suspended = Some(Suspension { reason: "r".into(), at: String::new() });
     after.passed.0.retain(|v| *v != version);
     held.merge_edit(&before, &after);
@@ -2012,7 +2012,7 @@ fn an_append_to_an_empty_playlist_then_cut_to_three_alerts() {
     let mut open = expecting(0, 15, now);
     assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 3)]), &ticked, &mut open, now), []);
     let raised = shrink_alerts(&counts(&[(HOUSE, 3)]), &counts(&[(HOUSE, 3)]), &ticked, &mut open, now + EXPECT_FOR);
-    assert!(raised.len() == 1 && raised[0].never_shown && raised[0].after == Some(3));
+    assert!(raised.len() == 1 && raised[0].sent_edit && raised[0].after == Some(3));
     // A cut below the count before alerts at once.
     let mut open = expecting(10, 25, now);
     let raised = shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 2)]), &ticked, &mut open, now);
@@ -2071,7 +2071,7 @@ fn an_expectation_that_only_ever_shows_the_count_before_alerts_when_it_times_out
     // Past the window.
     let raised = shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 10)]), &ticked, &mut open, now + EXPECT_FOR);
     assert_eq!(raised.len(), 1);
-    assert!(raised[0].never_shown && raised[0].before == 25 && raised[0].after == Some(10));
+    assert!(raised[0].sent_edit && raised[0].before == 25 && raised[0].after == Some(10));
     assert_eq!(open, []);
     // A Remove (20 → 5) lagging at 20 is tolerated in the window too, where
     // without an expectation that read would have alerted.
@@ -2393,24 +2393,44 @@ fn a_forced_re_read_after_a_truncation_finds_the_entries_icloud_dropped() {
     let env = self::env();
     let mut store = sending_link();
     let done = sent(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks: [6, 7, 8].map(track_pid).to_vec() });
-    let Recorded::Added { added, .. } = &done else { panic!() };
     let ticked = store.ticked(&env.music.snapshot());
-    assert_eq!(missing_added(&env.music, ticked.clone(), DISCO, added).unwrap(), Vec::<i64>::new());
-    // iCloud cuts the playlist back by one: too small for `shrank`, found by id.
-    env.music.playlists.borrow_mut()[2].entries.pop();
-    assert_eq!(missing_added(&env.music, ticked.clone(), DISCO, added).unwrap(), [added[2]]);
-    // Cut to nothing: read as empty, not as the two reads disagreeing.
-    env.music.playlists.borrow_mut()[2].entries.clear();
-    assert_eq!(missing_added(&env.music, ticked, DISCO, added).unwrap().len(), 3);
-    // An undo that removed them takes them out of the re-reads.
     let mut open = Vec::new();
     merge_reread(&mut open, &done, Instant::now());
-    assert_eq!(open.len(), 1);
-    let removed = Recorded::Removed { playlist: DISCO, removed: added.iter().map(|e| (*e, track_pid(6))).collect(), entries: vec![] };
+    let pass = |open: &[Reread]| reread_due(open, &mut |playlist| read_entries(&env.music, ticked.clone(), playlist));
+    assert_eq!(pass(&open), []);
+    // iCloud cuts the playlist back by one: too small for `shrank`, found
+    // by the re-read.
+    let all = env.music.playlists.borrow()[2].entries.clone();
+    env.music.playlists.borrow_mut()[2].entries.pop();
+    let holds = pass(&open);
+    assert_eq!(holds.len(), 1);
+    assert!(holds[0].1.starts_with("Music no longer has 1 entry rbxport added"), "{holds:?}");
+    // Cut to nothing: read as empty, not as the two reads disagreeing.
+    env.music.playlists.borrow_mut()[2].entries.clear();
+    assert!(pass(&open)[0].1.contains("3 entries"));
+    // iCloud rewrote the playlist: every entry id new, every track there.
+    env.music.playlists.borrow_mut()[2].entries = all.iter().map(|(e, t)| (e + 50_000, *t)).collect();
+    assert_eq!(pass(&open), [], "rewritten ids alone hold nothing");
+    // A copy the playlist had before (Disco holds track 4; add it again) is
+    // counted: losing the older one is short too.
+    let env2 = self::env();
+    let twice = sent(&env2, &mut store, MusicEdit::Append { playlist: DISCO, tracks: vec![track_pid(4)] });
+    let mut open2 = Vec::new();
+    merge_reread(&mut open2, &twice, Instant::now());
+    assert_eq!(open2[0].copies.get(&track_pid(4)), Some(&2));
+    env2.music.playlists.borrow_mut()[2].entries.remove(0);
+    assert_eq!(reread_due(&open2, &mut |playlist| read_entries(&env2.music, ticked.clone(), playlist)).len(), 1);
+    // An undo that removed them takes them out of the re-reads, with their copies.
+    let Recorded::Added { added, .. } = &done else { panic!() };
+    let removed = Recorded::Removed { playlist: DISCO, removed: added.iter().zip([6, 7, 8]).map(|(e, t)| (*e, track_pid(t))).collect(), entries: vec![] };
     merge_reread(&mut open, &removed, Instant::now());
     assert_eq!(open, []);
+    // Due at 30 s, then at the end of the shrink window.
+    let reread = Reread { playlist: DISCO, added: vec![], copies: std::collections::BTreeMap::new(), at: Instant::now(), passes: 0 };
+    assert_eq!(reread.due(), reread.at + Duration::from_secs(30));
+    assert_eq!(Reread { passes: 1, ..reread.clone() }.due(), reread.at + EXPECT_FOR);
     // Each alert's hold reason says what happened.
-    let never = ShrinkAlert { id: HOUSE, name: "HOUSE".into(), before: 25, after: Some(10), never_shown: true };
+    let never = ShrinkAlert { id: HOUSE, name: "HOUSE".into(), before: 25, after: Some(10), sent_edit: true };
     assert_eq!(alert_reason(&never), "Music shows 10 entries where an edit rbxport sent left 25.");
 }
 
@@ -2626,7 +2646,7 @@ fn an_undo_that_can_no_longer_be_built_leaves_the_history_and_unblocks_older_one
     assert!(!renamed.not_shown_yet(&env.snapshot), "named neither as before nor as after");
     let (mut history, entry) = history_with(renamed);
     let said = settle(&mut history, true, &entry, Err(Unbuilt { why: &why, may_pass: false })).unwrap_err();
-    assert!(said.contains("taken out of Undo"), "{said}");
+    assert!(matches!(&said, Unsettled::Gone(why) if why.contains("taken out of Undo")), "{said:?}");
     // The rekordbox edit under it can be undone again.
     assert!(history.music_next(true).is_none());
     assert_eq!(history.next_label(true).as_deref(), Some("Track Edit"));
@@ -2644,7 +2664,7 @@ fn a_quick_undo_while_itunes_library_lags_is_kept_to_try_again() {
         assert!(done.not_shown_yet(&env.snapshot), "{done:?}");
         let (mut history, entry) = history_with(done.clone());
         let said = settle(&mut history, true, &entry, Err(Unbuilt { why: &why, may_pass: true })).unwrap_err();
-        assert!(said.contains("Try again in a moment"), "{said}");
+        assert!(matches!(&said, Unsettled::Kept(why) if why.contains("Try again in a moment")), "{said:?}");
         assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq), "kept");
     }
     // Once the read shows it, the undo is built.
@@ -2666,7 +2686,7 @@ fn a_refused_undo_is_kept_or_dropped_by_why_and_a_sent_one_moves_to_redo() {
     let (mut history, entry) = history_with(done.clone());
     let mut off = LinkStore { send: [LOOSE].into_iter().collect(), ..store.clone() };
     let (report, _d) = undo(&env, &mut off, &done);
-    assert!(settle(&mut history, true, &entry, Ok(&report)).is_err());
+    assert!(matches!(settle(&mut history, true, &entry, Ok(&report)), Err(Unsettled::Kept(_))));
     assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq));
     // Sent: on Redo as what the undo did.
     let (report, _d) = undo(&env, &mut store, &done);
@@ -2684,7 +2704,7 @@ fn a_refused_undo_is_kept_or_dropped_by_why_and_a_sent_one_moves_to_redo() {
     env.music.playlists.borrow_mut()[1].entries.push((9999, track_pid(9)));
     let (mut history, entry) = history_with(done.clone());
     let (report, _d) = undo(&env, &mut store, &done);
-    assert!(settle(&mut history, true, &entry, Ok(&report)).is_err());
+    assert!(matches!(settle(&mut history, true, &entry, Ok(&report)), Err(Unsettled::Gone(_))));
     assert!(history.music_next(true).is_none());
 }
 
@@ -2697,7 +2717,7 @@ fn an_undo_stopped_partway_leaves_the_rest_on_undo_and_the_part_on_redo() {
     env.stop_after = Some(4);
     let (report, _d) = undo(&env, &mut store, &done);
     assert!(matches!(report.verdict, Verdict::Stopped { done: 1, .. }), "{report:?}");
-    assert!(settle(&mut history, true, &entry, Ok(&report)).unwrap_err().contains("stopped after 1 of 3"));
+    assert!(matches!(settle(&mut history, true, &entry, Ok(&report)), Err(Unsettled::Gone(why)) if why.contains("stopped after 1 of 3")));
     assert!(matches!(history.music_next(true).map(|e| e.record), Some(Recorded::Added { added, .. }) if added.len() == 2));
     assert!(matches!(history.music_next(false).map(|e| e.record), Some(Recorded::Removed { removed, .. }) if removed.len() == 1));
 }
@@ -2719,4 +2739,128 @@ fn a_canary_stopped_before_its_rename_back_puts_the_name_back_first() {
     let mut store = store.clone();
     assert!(canary(&paused, &mut store, &journal).is_err());
     assert!(store.holds.is_empty() && store.suspended.is_none());
+}
+
+// ---------------------------------------------------------------- P4b-2b: holds, re-reads, quick undo
+
+#[test]
+fn a_shrink_holds_its_playlist_alone_clears_by_itself_or_by_that_was_me_but_not_by_ive_checked_it() {
+    let ticked_store = || LinkStore { ticks: vec![HOUSE, BIG, LOOSE], ..sending_link() };
+    let mut store = ticked_store();
+    let mut expected = Vec::new();
+    let now = Instant::now();
+    let full = counts(&[(HOUSE, 40), (BIG, 60), (LOOSE, 9)]);
+    // The first read after opening is judged against the saved counts.
+    let (raised, changed) = judge_read(&mut store, &mut expected, None, &full, now);
+    assert!(raised.is_empty() && changed, "counts saved");
+    let cut = counts(&[(HOUSE, 3), (BIG, 60), (LOOSE, 9)]);
+    let (raised, _) = judge_read(&mut store, &mut expected, Some(&full), &cut, now);
+    assert_eq!(raised.len(), 1);
+    assert_eq!(store.holds.iter().map(|h| (h.id, h.shrank_from)).collect::<Vec<_>>(), [(HOUSE, Some(40))]);
+    assert!(store.suspended.is_none(), "a shrink by no sent edit suspends nothing");
+    // Back to its count: the hold clears by itself.
+    let (_, changed) = judge_read(&mut store, &mut expected, Some(&cut), &full, now);
+    assert!(changed && store.holds.is_empty());
+    // Cut again; a hold after a sent edit (Big) comes too.
+    judge_read(&mut store, &mut expected, Some(&full), &cut, now);
+    store.hold([BIG], |_| "Big".into(), "an edit's outcome was not the one meant");
+    // I've Checked It is for the sent edit's hold only.
+    let (_dir, journal) = self::journal();
+    app::clear_holds(&journal, &mut store).unwrap();
+    assert_eq!(store.holds.iter().map(|h| h.id).collect::<Vec<_>>(), [HOUSE]);
+    assert!(store.suspended.is_none());
+    // That Was Me clears HOUSE's, and only a shrink hold.
+    store.hold([BIG], |_| "Big".into(), "r");
+    assert!(!store.clear_shrink(BIG));
+    assert!(store.clear_shrink(HOUSE));
+    assert_eq!(store.holds.iter().map(|h| h.id).collect::<Vec<_>>(), [BIG]);
+    // A shrink hold that a sent edit's alert then reaches is that kind now.
+    let mut store = ticked_store();
+    store.hold_shrink(HOUSE, "HOUSE", "r", 40);
+    store.hold([HOUSE], |_| "HOUSE".into(), "never shown");
+    assert_eq!(store.holds[0].shrank_from, None);
+    // A store saved before shrink holds had a kind loads them as sent-edit holds.
+    let old: Hold = serde_json::from_str(r#"{"id":"A1","name":"HOUSE","reason":"r","at":""}"#).unwrap();
+    assert_eq!(old.shrank_from, None);
+}
+
+#[test]
+fn a_baseline_loss_across_a_restart_holds_at_the_first_read_and_sent_edit_suspends() {
+    // Counts saved, then the store loaded at the next start.
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let dir = tempfile::tempdir().unwrap();
+    LinkStore { ticks: vec![HOUSE], counts: counts_of(&counts(&[(HOUSE, 40)]), &ticked), ..sending_link() }.save(dir.path()).unwrap();
+    let mut store = LinkStore::load(dir.path()).unwrap().unwrap();
+    let (raised, _) = judge_read(&mut store, &mut Vec::new(), None, &counts(&[(HOUSE, 2)]), Instant::now());
+    assert_eq!(raised.len(), 1);
+    assert_eq!(store.holds[0].shrank_from, Some(40));
+    // An edit rbxport sent that never showed holds and suspends.
+    let mut store = LinkStore { ticks: vec![HOUSE], ..sending_link() };
+    let now = Instant::now();
+    let mut open = expecting(10, 25, now);
+    let at10 = counts(&[(HOUSE, 10)]);
+    judge_read(&mut store, &mut open, Some(&at10), &at10, now + EXPECT_FOR);
+    assert_eq!(store.holds[0].shrank_from, None);
+    assert!(store.suspended.is_some());
+}
+
+#[test]
+fn an_undo_of_an_append_waits_out_a_name_itunes_library_has_not_caught_up_on() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks: vec![track_pid(7)] });
+    env.refresh().unwrap();
+    // Built from a read that shows the old name, then renamed in Music.
+    let request = done.inverse(&env.snapshot()).unwrap();
+    env.music.playlists.borrow_mut()[2].name = "Funk".into();
+    let (_d, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(refused(&report).contains("Try again in a moment") && !report.stale, "{report:?}");
+    // Once read, the undo runs.
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    // A rename's own undo, though, depends on the name: one that changed
+    // since is stale.
+    let env = self::env();
+    let renamed = sent(&env, &mut store, MusicEdit::Rename { id: DISCO, name: "Funk".into() });
+    env.refresh().unwrap();
+    let request = renamed.inverse(&env.snapshot()).unwrap();
+    env.music.playlists.borrow_mut()[2].name = "Soul".into();
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(report.stale, "{report:?}");
+}
+
+#[test]
+fn a_cut_while_a_sent_edit_settles_is_held_as_that_edits_and_suspends() {
+    // A Remove sent (40 → 39), then iCloud puts back a 3-entry copy.
+    let mut store = LinkStore { ticks: vec![HOUSE], ..sending_link() };
+    let now = Instant::now();
+    let mut open = expecting(40, 39, now);
+    let (raised, _) = judge_read(&mut store, &mut open, Some(&counts(&[(HOUSE, 40)])), &counts(&[(HOUSE, 3)]), now);
+    assert!(raised.len() == 1 && raised[0].sent_edit);
+    assert_eq!(store.holds[0].shrank_from, None, "not a shrink hold: That Was Me and the count coming back don't clear it");
+    assert!(store.suspended.is_some());
+    assert!(!store.clear_shrink(HOUSE));
+    judge_read(&mut store, &mut Vec::new(), Some(&counts(&[(HOUSE, 3)])), &counts(&[(HOUSE, 39)]), now);
+    assert_eq!(store.holds.len(), 1);
+}
+
+#[test]
+fn an_edit_merged_back_makes_a_shrink_hold_a_sent_edits_and_never_the_reverse() {
+    let before = sending_link();
+    let mut live = before.clone();
+    live.hold_shrink(HOUSE, "HOUSE", "lost", 40);
+    // The edit's copy held HOUSE after a send.
+    let mut after = before.clone();
+    after.hold([HOUSE], |_| "HOUSE".into(), "not the one meant");
+    live.merge_edit(&before, &after);
+    assert_eq!((live.holds.len(), live.holds[0].shrank_from), (1, None));
+    assert!(live.suspended.is_some());
+    // A shrink hold from an edit's copy never softens a sent edit's hold.
+    let mut live = before.clone();
+    live.hold([HOUSE], |_| "HOUSE".into(), "r");
+    let mut after = before.clone();
+    after.hold_shrink(HOUSE, "HOUSE", "lost", 40);
+    live.merge_edit(&before, &after);
+    assert_eq!(live.holds[0].shrank_from, None);
 }

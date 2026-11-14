@@ -21,11 +21,13 @@ export interface ItunesStatusProps {
   busy: boolean;
   onStop: () => void;
   onShowLog: () => void;
-  /** I've Checked It in Music. */
+  /** I've Checked It in Music: the holds after edits rbxport sent, and the suspension. */
   onChecked: () => void;
+  /** That Was Me, for one playlist's shrink hold (by node id). */
+  onThatWasMe: (id: string) => void;
 }
 
-export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked }: ItunesStatusProps) {
+export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatWasMe }: ItunesStatusProps) {
   const t = useTranslation();
   const [progress, setProgress] = useState<MusicSendProgress | null>(null);
   useEffect(() => {
@@ -42,10 +44,15 @@ export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked }: Itune
     };
   }, [busy]);
 
-  const holds = link?.holds ?? [];
+  const all = link?.holds ?? [];
+  // After an edit rbxport sent: one I've Checked It for them all. A
+  // playlist that shrank in Music by no edit rbxport sent: That Was Me for
+  // it alone, so that button is never the one clearing a serious hold.
+  const holds = all.filter((h) => !h.shrink);
+  const shrank = all.filter((h) => h.shrink);
   const suspended = link?.suspended ?? null;
   const stuck = holds.length > 0 || suspended !== null;
-  if (!progress && !stuck) return null;
+  if (!progress && !stuck && shrank.length === 0) return null;
   return (
     <div className={styles.bar}>
       {progress ? (
@@ -65,6 +72,14 @@ export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked }: Itune
           <button type="button" className={styles.button} onClick={onChecked}>{t("I've Checked It in Music")}</button>
         </div>
       ) : null}
+      {shrank.map((h) => (
+        <div key={h.id} className={`${styles.line} ${styles.alert}`} role="alert">
+          <div className={styles.text}>
+            {t("{name} is on hold: {reason} rbxport won't edit it until you've looked at it in Music.", { name: h.name, reason: h.reason })}
+          </div>
+          <button type="button" className={styles.button} onClick={() => onThatWasMe(h.id)}>{t("That Was Me")}</button>
+        </div>
+      ))}
     </div>
   );
 }
