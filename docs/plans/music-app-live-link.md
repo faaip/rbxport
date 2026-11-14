@@ -1030,3 +1030,162 @@ The checks are cheap. The slowness is two whole-library jobs on the click path: 
 5. Instrumentation: `ms` per check, `at` and `ms` on event and end lines, an Apple Event count per edit, and timing for the file index, refresh and backup phases.
 
 Not chosen: reusing a backup across restarts (it would change S7). For P4b: the 58-song delete is estimated at 15–30 s today and 4–10 s with these changes.
+
+### 9.11 Plan: speed (2026-11-14; builds §9.10; revised after Opus review round 1)
+
+**Decisions since §9.10.**
+- **Bulk parent read: dropped (§9.10 item 4).** Measured read-only on the real library: `persistent ID of parent of every playlist` fails whole with -1728, because a top-level playlist has no parent; `parent of every playlist` fails the same way; a `whose class is not library playlist` filter fails with -1731. The per-playlist parent reads stay.
+- **Background backup only in shadow mode (user, 2026-11-14).** The section being on, read-only, takes no backup.
+- **Old sets are pruned, tiered, with pins (user, 2026-11-14).** This makes §4.9's "keep at least 14 sets, never delete the oldest" and §8a item 17's "tiered, pre-first-link set pinned" concrete, and supersedes the music_backup.rs line "Nothing here deletes a set".
+  - A set is 372 MB: `Genius.itdb` is 300 MB and rarely changes; `Library.musicdb` is 35 MB. With clones (Phase 4), unchanged files share blocks.
+  - **Never deleted:**
+    - the oldest set and the oldest Matched set, by name stamp: the library as it was before rbxport touched Music (within this backup folder);
+    - any **pinned** set: a `pinned` marker file inside the set. Back Up Now sets are pinned (user). P4b's checkpoint pins (§8c) use the same marker.
+  - **Also kept:**
+    - the newest 14;
+    - every set from the last 7 days;
+    - the newest set of each of the last 8 calendar weeks.
+- **The drop file index is also built only in shadow mode.** A drop is an edit, and editing needs shadow mode.
+
+Four phases, each one tested, run through /simplify, reviewed by Opus to GREEN, and committed:
+
+**Phase 1: instrumentation.** Nothing changes behaviour.
+- `Check` gains `ms`, the time since the previous check (or the start of `run`), taken from `env.now()` so the fake clock keeps tests deterministic. The field uses `#[serde(default)]`.
+- `JournalLine::Event` gains:
+  - `at`: wall-clock time, from `rbl_core::time::now`;
+  - `ms`: how long it took to plan and probe, from `env.now()`;
+  - `reads`: the Apple Events it cost, probes included.
+- `JournalLine::End` gains:
+  - `ended_at`: named so, not to be confused with `EndOutcome::Refused { at }`;
+  - `ms`: the whole `run`;
+  - `reads`: every Apple Event the edit sent after the gate.
+- All the new journal fields are additive with serde defaults; `JournalLine` has no `deny_unknown_fields`. `JOURNAL_VERSION` stays 1.
+- Apple Events are counted by a `Counting` wrapper around `env.music()`, made once in `run`. It counts `read()` calls only, never `process()`. `run`, `compare`, `events` and the shadow readers take that wrapper. The gate's `identity()` read uses `RealMusic` directly and is not counted, which is noted in the code.
+- Timing logs, at `tracing::info!` with target `music_speed`:
+  - backup phases: export read, `playlists.json`, m3u8 files, bundle, verify read, finish, total;
+  - `file_index`: ms, and how many files;
+  - `refresh`: read ms, and whether anything changed;
+  - `itunes_match_tracks`: ms waited for the index, and ms to match.
+- Tests:
+  - a fake Music counts reads, and the End line's `reads` equals the fake's count;
+  - Event and End lines carry `at`/`ended_at` and `ms`;
+  - an old journal file with none of these fields, on a line that is not the last one, still reads through `unfinished_sends`.
+
+**Phase 2: background backup, and pruning.**
+- **One shared path, `ensure_backup`.** Both `RealEnv::backup` and the background thread use it.
+  - **Testable state.** Its state (`BACKING`, `BACKED_UP`) and the backup function are passed in, as `Sources` is to `create_in`. Tests use their own instances, not the process statics.
+  - **What it does:**
+    1. takes `BACKING` with `try_lock_for(120 s)` (parking_lot); on timeout the edit is refused with "A Music backup is still running";
+    2. returns at once if `BACKED_UP` is fresh;
+    3. calls `music_backup::take_waiting`, which waits on `RUNNING` (also bounded at 120 s), then checks once more, under `RUNNING`, whether a backup is still needed. That way a Back Up Now that finished meanwhile is used instead of taking a second set;
+    4. requires a Matched set;
+    5. stores `BACKED_UP = (Instant, set path, library_url)`.
+  - **Where `library_url` comes from.** It is the bundle iTunesLibrary actually read: `library_bundle()` is read just before and just after the take. If the two differ, nothing is stored. No Apple Event is involved, so a background backup works with Music closed.
+  - **S7 is unchanged:** an edit needs a Matched set from this session, within 24 h, and now also of the library the link records.
+    - `Env::backup` becomes `backup(within, &Identity)`, and `BACKED_UP.library_url` must equal the recorded `Identity.library_url`. With no recorded Identity, the backup step refuses with "No library was recorded when editing was turned on." (tested).
+    - The full Identity, `source` included, is still checked live by the gate when the edit runs.
+    - This closes a gap that existed before: a backup of a library switched away from no longer counts.
+  - **Lock order:**
+    - `EDITING → BACKING → RUNNING → BACKED_UP` for an edit;
+    - `BACKING → RUNNING → BACKGROUND_READ` for the background backup;
+    - `INDEXING → BACKGROUND_READ` for the drop index.
+
+    `BACKED_UP` is never held while anything is waited on. Back Up Now takes only `RUNNING → BACKED_UP`. Nothing takes `INDEXING`, `BACKING` or `RUNNING` while holding `BACKGROUND_READ`.
+  - **Who takes `BACKGROUND_READ`.** `take_waiting` takes a `background: bool`. Only the background thread passes `true`, which wraps the export reads in `BACKGROUND_READ`. An edit's own backup never takes it.
+- **When the background backup starts.** `itunes_link_open` starts it when the stored mode is Shadow. `itunes_set_mode(Shadow)` starts it after releasing `LINK`, and gains `state` for the backup root.
+  - At most one background attempt runs at a time. An `AtomicBool` marks it, and a drop guard clears it on every exit, panics included.
+  - If the set is ChangedDuringBackup, the thread sleeps 60 s **holding no lock**. Then it checks again that the link is open, in Shadow mode and `ACTIVE`, and that `BACKED_UP` is still empty, before trying once more. Otherwise it gives up and logs.
+  - Failures are only logged. The next edit backs up on demand, as today.
+- **The check detail says when an edit waited**, for example "a verified Music backup (waited 14 s for the one in progress)".
+- **Back Up Now.**
+  - A Matched set from the `itunes_backup` command also sets `BACKED_UP`, through the same helper as `ensure_backup`, so the same before/after `library_url` rule applies.
+  - `create_in` gains a `pin` option, which writes the `pinned` marker inside the staging folder with `durable::write`, before the rename. Back Up Now sets are pinned whether Matched or not, because you took them on purpose.
+  - The command keeps `take`'s Conflict when a backup is already running.
+  - Pinned sets never expire. Disk growth from them is limited only by the existing free-space guard, which turns the link read-only when space runs low. An Unpin in the UI may come later.
+- **Pruning** is `music_backup::prune(root, keep: &[PathBuf], now)`.
+  - **When it runs:** inside `take`/`take_waiting` while `RUNNING` is held, and only right after a new **Matched** set. It never changes the result of the take. Every error is logged and the next set is tried; a NotFound, from another instance that got there first, is ignored.
+  - **Candidates.** Only real directories (by `symlink_metadata`) named exactly `music-YYYYMMDD-HHMM` or `music-YYYYMMDD-HHMM-N` that hold both `manifest.json` and `playlists.json`, with a manifest that reads, a `created_at` that parses, and `format <= FORMAT`. Anything else is never touched: `.partial` folders, other names, symlinks, and sets with an unreadable or unparsable manifest, a newer format, or no `playlists.json`.
+  - **Ordering.** By manifest `created_at` (UTC), then by name, with N compared as a number.
+    - A set dated in the future counts as newest and is kept. A clock that ran ahead can therefore pin sets; that fails safe.
+    - The "oldest" pins are chosen by the name stamp instead, so a `created_at` of 1970 from a broken clock can't displace the real first set.
+    - "The oldest set is the library before rbxport touched Music" holds only within one backup folder. After the backup destination changes, the new folder's oldest set is just its first. That fails safe.
+  - **What it keeps:**
+    - the oldest candidate, and the oldest Matched candidate (the first verified set, if the very first set was taken while iCloud was busy);
+    - every set with a `pinned` file;
+    - every path in `keep`: the set just made, and `BACKED_UP`'s;
+    - the newest 14;
+    - every set from the last 7 days;
+    - the newest set in each of the last 8 calendar weeks (ISO weeks, UTC).
+  - **How it deletes.**
+    1. First, it removes old leftovers. A leftover must be a real directory named exactly `.pruned-music-YYYYMMDD-HHMM(-N)`; anything else is left alone. Removing them first means a rename can never land on an existing name, which a repeated DST hour could otherwise cause.
+    2. Each set to delete is renamed to `.pruned-<name>`, so a half-deleted set never looks like a set to `latest()`.
+    3. It is removed with `rbl_core::durable::remove_tree`, after checking again that it is a real directory.
+    4. Each deletion is logged.
+  - **`.partial` folders** left by a crash are never cleaned up automatically, because one may belong to another instance's running backup. They are listed in the log.
+  - **`latest()`** sorts the same way as pruning, so `-10` comes after `-2`.
+- **Tests:**
+  - an edit waits for an in-progress backup and passes with its set;
+  - a backup that finished while waiting on `RUNNING` is reused, not repeated;
+  - a background ChangedDuringBackup leaves `BACKED_UP` empty, so an edit during the 60 s gap backs up without waiting;
+  - the background flag is cleared after a panic;
+  - pruning keeps:
+    - the oldest set and the oldest Matched set, by name stamp;
+    - pinned sets;
+    - `keep`;
+    - the newest 14;
+    - the last 7 days;
+    - one set per week for 8 weeks;
+    - sets dated in the future;
+    - sets with an unparsable `created_at`;
+    - sets with a newer format;
+  - pruning never touches partials, symlinks, other names, or folders without a manifest;
+  - a symlinked `.pruned-x` is not followed, and its target survives;
+  - `.pruned-foo` is left alone;
+  - a leftover `.pruned-music-…` is removed;
+  - a prune error leaves the take Ok and Matched;
+  - pruning is skipped after a non-Matched set;
+  - Back Up Now sets are pinned;
+  - a background backup taken with Music closed counts for an edit on the same `library_url`, and stops counting once `library_url` changes;
+  - a `library_url` that changes during the take stores nothing;
+  - the oldest Matched set is kept when the oldest set is ChangedDuringBackup.
+
+**Phase 3: background drop index.**
+- **`INDEXING` lock.** `file_index()` holds a blocking `INDEXING` lock, re-checks the cache for the current generation, and builds the index if it is missing. A drop during a background build waits for that build. `native::all_files` sits behind a seam for tests.
+- **When a build starts.** After `refresh()` returns a new generation and has released `SNAPSHOT` (in `heard`, and in `itunes_library`), `prebuild()` is spawned if `music_link::app::editing()` (shadow mode) and `ACTIVE` hold.
+  - Builds are coalesced through an `AtomicBool`. After clearing it, the builder reads the generation again and loops if it moved on, so a bump that raced the clear is never lost.
+  - It stops when shadow mode or `ACTIVE` ends.
+- **No stale paths after the section is turned off.** A build stores its index only while `ACTIVE`, and only if `current()` still has the generation it built for.
+- **One library load at a time in the background.** The background index build and the background backup take one shared `BACKGROUND_READ` lock around their iTunesLibrary loads.
+  - An edit's own checks and backup never take it.
+  - A drop can still wait, bounded and with no cycle: it waits on `INDEXING`, which a prebuild may hold while waiting on `BACKGROUND_READ` behind a background backup's export read. So at launch, at most one background load runs beside `refresh`. Phase 1's logs measure peak time; memory is checked by hand in Activity Monitor during the shadow session.
+- **S5 is unchanged:** `read_facts` still resolves every dropped track live.
+- **Tests:**
+  - two concurrent `file_index` calls build once;
+  - a build that finishes after `forget()` stores nothing;
+  - a generation bump during a build, or racing the flag clear, triggers one more build.
+
+**Phase 4: faster backup.**
+- **Quiet check, in place of the 5 s wait.**
+  - Before the copy, the newest modification time in the bundle must be at least 5 s old (`QUIET`). That is the same guarantee as today, but an idle Music costs no wait.
+  - A modification time in the future counts as not quiet.
+  - If the bundle isn't quiet, the check polls every 500 ms for up to 15 s, retaking the before-state each time, then skips with the existing reason.
+  - After the copy, the after-state must equal the before-state, as today.
+- **APFS clone.**
+  - Each bundle file is made with `libc::clonefile(src, dst, CLONE_NOFOLLOW)`, then flushed with `rbl_core::durable::flush`. Each directory gets one `sync_dir` at the end, not one per file.
+  - If the clone fails with EXDEV, ENOTSUP or EOPNOTSUPP, that file falls back to `rbl_core::durable::copy`. Any other error leaves the bundle out with a reason, as today.
+  - The clone function is injected, so the fallback can be tested.
+  - A clone shares blocks with the live library, so a disk-level fault damages both. The backup is already on the same volume, so this is no new shared failure domain.
+  - A `#[cfg(target_os = "macos")]` test on the temp directory writes without fsync, clones, and compares bytes: the clone holds unflushed data. It asserts that `clonefile` itself succeeded, so a non-APFS temp directory fails the test instead of quietly passing through the fallback.
+- **m3u8 files: one full flush.**
+  - Each file is written, then plain-`fsync`ed through a new `rbl_core::durable::fsync` helper (`rustix` is a dependency of rbl-core only). This pushes its data to the drive.
+  - The `F_FULLFSYNC` that writes `manifest.json` then flushes the drive cache once for all of them.
+  - `sync_dir(m3u8)`, the rename and `sync_dir(root)` stay, and the set becomes visible only after all of them. `playlists.json` keeps its own `sync_all`.
+- **Tests:**
+  - a bundle with a fresh mtime waits, then copies once it is quiet;
+  - one that keeps changing is skipped;
+  - a future mtime is not quiet;
+  - the clone fallback copies;
+  - the existing set tests still pass;
+  - `real_music_backup` (ignored) reports its time.
+
+**Expected effect:** the first edit of a session no longer waits 20–30 s for a backup when shadow mode was on at launch, and a drop no longer waits 6.5 s for the file index. The remaining per-edit cost is the Apple Event reads (about 1.8 ms each), which Phase 1 makes visible.
