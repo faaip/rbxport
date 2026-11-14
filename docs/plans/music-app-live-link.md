@@ -1214,3 +1214,71 @@ Four phases, each one tested, run through /simplify, reviewed by Opus to GREEN, 
 - **The quiet check also needs every bundle folder's modification time to be at least `QUIET` old,** so a save by rename or a delete counts as a write (Opus review, phase 4).
 - **The quiet check starts from the stat walk the free-space estimate already made.** A bundle that never goes quiet is given up after 30 waits (15 s), with no wait after the last look.
 - **Measured on the real library** (debug build, warm cache): a whole set takes 10–14 s, against 21 s before; the library reads vary from run to run. The bundle clone takes 77 ms, the 429 m3u8 files 249 ms, the export read 6.5 s and the verify read 3.3 s. The two library reads are what's left, and in shadow mode they now run in the background.
+
+### 9.12 Decisions after the caution review (2026-11-14)
+
+An Opus review asked whether the remaining process is over-cautious. Its verdict: the code safeguards are about right, the process before P4b is too slow, and two things are under-protected. First, there is no runtime check of the hard rule. Second, an iCloud loss is detected weakly and recovered from not at all. The user decided:
+
+1. **No restore drill or backup copy step.** The user already tracks backups.
+2. **Deleting playlists is not needed on day one.** `DeletePlaylist` and `DeleteFolder` stay shadow-only (checked, journalled, never sent) until a later phase.
+3. **rbxport will be used as a built app,** not `pnpm dev`. The built app needs its own Automation grant for Music, and that grant must survive re-signing (§8a item 23). R18, where the feature lives, now matters for daily use.
+4. **The version gate becomes an automatic canary.** When the Music version or macOS build is not yet known to pass, rbxport runs about 4 events on the sandbox dummy tracks (Append, Remove, Rename, Create and delete of an empty playlist inside the sandbox folder) and checks each one by read-back. Versions that pass are kept in `link.json`. This replaces the hard-coded `TESTED` list and the 20-step manual run. The sandbox folder and the dummies stay.
+5. **Review depth now depends on the risk** (CLAUDE.md):
+   - The full loop applies to the send path, the firewall, the journal, undo, and anything that deletes.
+   - Read-only, UI and speed work gets one round.
+6. **What to recover after an iCloud loss: the local DJ crates.** Those are fully local, and m3u8 import already restores them. Restoring cloud-only entries as a new playlist is deferred.
+
+**The resulting path to real use replaces HANDOFF steps 2–4:**
+1. **No separate gates before P4b.**
+   - The second shadow session is folded into rollout stage 1, where real playlists keep running in shadow.
+   - The §9.5 sandbox additions become P4b's acceptance test, run in the app on the sandbox playlists.
+   - P4-1 (move a playlist to the top level) is deferred.
+2. **The P4b plan (lean).** A short interview comes first, then an Opus review.
+   - **Sending:**
+     - only from the pipeline, in mode Send, to playlists on an allowlist;
+     - everything else stays in shadow;
+     - deletes are never sent.
+   - **Per event:**
+     1. facts at most 5 s old, and the firewall;
+     2. stop on any probe Mismatch, and on Unverified only for the target reference;
+     3. send exactly one event;
+     4. read the target back: count ±1, exactly that entry gone or one new last entry with the right track, everything else unchanged;
+     5. **after a Remove, the removed track still resolves in the library, and the library track count is unchanged across the edit** (the runtime check of the hard rule).
+
+     Anything else stops the edit, pauses the link, marks the playlist indeterminate and shows a banner.
+   - **Journal:**
+     - Music's answer and the read-back go on each event line;
+     - an unreadable journal blocks sends;
+     - indeterminate playlists are locked at startup.
+   - **Background re-reads** at 30 s and 2 min after an edit, raising the shrink alert and lock.
+   - **Shrink detection:**
+     - the baseline is persisted;
+     - the first read after launch is compared with it;
+     - a visible banner replaces the "That Was Me" submenu.
+   - **The automatic version canary** (decision 4).
+   - **Undo** for Append, Remove, Rename, Create and Move between folders.
+   - **R17:** Music edits go through under Library Protection.
+   - **S14:** a track whose iCloud status is final but not one of the 4 allowed gets a clear refusal, not "Waiting for iCloud".
+   - **Deferred:**
+     - sending deletes;
+     - restore-as-new for cloud-only entries;
+     - S8 counts kept across restarts;
+     - R6 (launch Music hidden);
+     - P4-1;
+     - polished progress UI (a Stop for long Appends is enough).
+3. **Build P4b in two phases:**
+   - (i) the send path and its checks, with the full loop;
+   - (ii) undo, the banner, the shrink baseline and the canary.
+4. **Rollout:**
+   - **Stage 1, the sandbox only, in the built app:**
+     - every edit kind and each undo;
+     - a 25-event Append burst, then removing it;
+     - Stop halfway;
+     - quitting Music mid-edit;
+     - an iPhone edit mid-edit;
+     - a read-only whole-library diff before and after.
+   - **Stage 2, after a Back Up Now:**
+     - additive edits on all ticked playlists;
+     - Remove on 2–3 low-value playlists the user picks.
+   - **Stage 3:** Remove everywhere. Deletes come later, in their own phase.
+5. **The built app's signing and Automation grant** run alongside the above.
