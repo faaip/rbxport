@@ -1485,3 +1485,38 @@ An Opus review asked whether the remaining process is over-cautious. Its verdict
    - a few days of use, then a journal review;
    - measure per-event cost with the §9.11 timings.
 3. **Stage 3:** send everywhere. Window deletes get their own phase later.
+
+#### P4b-1 as built (2026-11-14)
+
+/simplify ran, then two Opus review rounds: CHANGES NEEDED, then GREENLIGHT. Differences from the plan above:
+
+- **The journal.**
+  - The event line carries `sent: "pending"` before the send. A separate `sent` line follows, with Music's answer, whether the event `applied`, and the read-back.
+  - The journal is the lasting record of holds. A sending edit cut off before its end line, or ended `indeterminate`, holds again at each start until a `checked` line follows it.
+  - *I've Checked It* writes `cutOff` end lines for edits that were cut off, then a `checked` line. It is refused while the journal can't be read.
+- **Holds survive a failed save.** They stay in memory even if `link.json` can't be saved. The end of an edit always saves, and reports a failed save as a check.
+- **Versions.** The passed versions now live in `link.json`, seeded with 1.5.6/24G517; the `TESTED` constant is gone, and `gate()` checks the library only.
+  - A hard-rule trip takes the version off only when the removed track itself is gone from the library.
+  - A smaller library alone could be another device's delete. It holds the playlist and suspends sending, but keeps the version.
+- **Shrink expectations.**
+  - An expectation is registered after each verified event, since a library read can land mid-edit.
+  - While one is open, any count from the lower of before and after upward is the edit part-way shown.
+  - When the window ends, an Append that was never shown alerts. A Remove still at or above its count closes quietly.
+- **S14.** Music 1.5.6 has no "waiting" status. "How long it has been in the library" needs a `date added` read through the firewall, and is deferred.
+- **Creates.** A Create in a folder is switched on through the folder. Only a top-level Create gets its own tick and switch.
+- **R17.** In a Music list, only Remove from Playlist is exempt from a read-only library. Analyze and other library writes stay refused.
+- **Open NITs from round 2:**
+  - record a version taken off on the end line, so a failed save can't bring it back;
+  - journal whether the removed-track check ran;
+  - wording for a Remove that lost more than expected;
+  - tests for `merge_kept` and *I've Checked It*'s journal lines;
+  - asking again when editing is turned back on.
+
+### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
+
+- **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.
+- **Where it lives:**
+  - the XML route: the Sync Manager's iTunes column (`src/views/sync/SyncManager.tsx`: `chooseItunes`, the "Choose…/Change…" button, the "Share Library XML" empty state, `importItunesSelected`), the menu's `importXmlFromMenu("itunes")` in `src/app/App.tsx`, and `itunes_default_library`, `itunes_library_at`, `import_itunes_selected` in `src-tauri/src/commands.rs`;
+  - the live route: the iTunes rail section (`src/views/tree/TreeView.tsx`, `src/views/tree/ItunesStatus.tsx`) and Choose Playlists (`src/views/tree/ChoosePlaylists.tsx`).
+- **Status:** a TODO, not designed. No decision is made here.
+- **Before designing:** a short interview with the user. For example: when the live link is on, should the XML import be hidden, moved elsewhere, or kept as a separate legacy import? And what should the window show when the live link is off?

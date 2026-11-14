@@ -445,7 +445,6 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
 
 /// The newest whole set in `root` that a second read of Music confirmed,
 /// and its manifest. A set Music changed during is not one.
-#[cfg_attr(not(test), expect(dead_code, reason = "read by the Music writer, which lands in phase 2"))]
 pub fn latest(root: &Path) -> Option<(PathBuf, Manifest)> {
     let newest = prune::whole_sets(root).into_iter().filter(|s| s.matched).max_by_key(|s| (s.created, s.order))?;
     let manifest = serde_json::from_slice(&fs::read(newest.path.join("manifest.json")).ok()?).ok()?;

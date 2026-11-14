@@ -55,4 +55,14 @@ describe("the iTunes section", () => {
     expect(nodes.map((n) => n.kind)).toEqual(["itunes", "note"]);
     expect(itunesNodes(null, new Set()).map((n) => n.kind)).toEqual(["itunes"]);
   });
+
+  it("marks what sends to Music, a folder's switch covering what is in it, and what is on hold", () => {
+    const marks = { send: new Set(["music:3", "music:5"]), held: new Set(["music:2"]) };
+    const nodes = itunesNodes(library, new Set(["music:1", "music:5"]), marks).slice(1);
+    const live = nodes.filter((n) => n.live).map((n) => n.name);
+    // Disco is smart: Music fills it, and nothing is sent to it.
+    expect(live).toEqual(["Crates", "Listening"]);
+    expect(nodes.filter((n) => n.held).map((n) => n.name)).toEqual(["HOUSE"]);
+    expect(itunesNodes(library, new Set(["music:1"])).some((n) => n.live || n.held)).toBe(false);
+  });
 });

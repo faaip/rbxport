@@ -3,8 +3,8 @@
  * and reports them (docs/plans/music-app-live-link.md §9).
  *
  * Pure functions, so the requests and notes are testable without a backend.
- * In this build every edit is checked and logged in shadow mode and nothing
- * is sent to Music; the notes say so.
+ * An edit is sent to Music only where Send edits is on; elsewhere it is
+ * checked and logged without sending, and the notes say which and why.
  */
 import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicTrackMatch } from "@/ipc/types";
 
@@ -22,14 +22,33 @@ export function editRequest(
   return { request: crypto.randomUUID(), edit, expected: [...expected], confirmed: confirmed ?? null };
 }
 
-/** What a shadow-mode report says to the person: what would happen, and whether every check held. */
-export function shadowNote(report: MusicEditReport): { text: string; failed: boolean } {
+/** "remove 2 entries from HOUSE" as done: "removed 2 entries from HOUSE". */
+function done(what: string): string {
+  const [verb = "", ...rest] = what.split(" ");
+  const past: Record<string, string> = { add: "added", remove: "removed", make: "made", rename: "renamed", move: "moved", delete: "deleted" };
+  return [past[verb] ?? verb, ...rest].join(" ");
+}
+
+/** What an edit's report says to the person: whether it was sent, what it did, and whether every check held. */
+export function editNote(report: MusicEditReport): { text: string; failed: boolean } {
   const verdict = report.verdict;
   switch (verdict.kind) {
     case "refused":
       return { text: `Not changed: ${verdict.reason}`, failed: true };
     case "needsConfirmation":
       return { text: verdict.text, failed: false };
+    case "sent":
+      return { text: `Sent to Music: ${done(report.what)}${trackList(report)}. Checked.`, failed: false };
+    case "stopped":
+      return {
+        text: `Stopped after ${verdict.done} of ${verdict.total}: ${verdict.reason} The ${verdict.done} sent are in Music, each checked.`,
+        failed: !verdict.byYou,
+      };
+    case "indeterminate":
+      return {
+        text: `Stopped after ${verdict.done} of ${verdict.total}: ${verdict.reason} What it touched is on hold, and nothing more is sent to Music until you check it there.`,
+        failed: true,
+      };
     case "checked": {
       const failedCheck = report.checks.find((c) => !c.passed);
       const failedEvent = report.events.find((e) => "Err" in e.check || e.outcome === "mismatch");
@@ -39,11 +58,17 @@ export function shadowNote(report: MusicEditReport): { text: string; failed: boo
           ? `An event did not check out: ${"Err" in failedEvent.check ? failedEvent.check.Err : failedEvent.what}`
           : "All checks matched.";
       return {
-        text: `Shadow mode: checked, not sent. Music would ${report.what}${trackList(report)}. ${why}`,
+        text: `Checked, not sent (${verdict.notSent}). Music would ${report.what}${trackList(report)}. ${why}`,
         failed: !verdict.sound,
       };
     }
   }
+}
+
+/** Whether an edit changed Music: sent whole, or partway. */
+export function changedMusic(report: MusicEditReport): boolean {
+  const verdict = report.verdict;
+  return verdict.kind === "sent" || ((verdict.kind === "stopped" || verdict.kind === "indeterminate") && verdict.done > 0);
 }
 
 /** The titles Music gave for the tracks an edit acts on, so the person can

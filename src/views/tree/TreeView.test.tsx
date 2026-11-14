@@ -147,3 +147,18 @@ describe("the iTunes rail button", () => {
     expect(choose).not.toHaveBeenCalled();
   });
 });
+
+describe("TreeView iTunes marks", () => {
+  const house: TreeNode = { id: "music:A1", name: "HOUSE", kind: "itunesPlaylist", depth: 1, childCount: 4, live: true };
+  const held: TreeNode = { id: "music:A2", name: "Disco", kind: "itunesPlaylist", depth: 1, childCount: 1, live: true, held: true };
+  const row = (id: string) => host.querySelector(`[data-node-id="${id}"]`) ?? [...host.querySelectorAll("[data-kind='itunesPlaylist']")].find((r) => r.textContent?.includes(id === house.id ? "HOUSE" : "Disco")) ?? null;
+
+  it("marks a playlist whose edits are sent as live, and one on hold, which takes no drop", () => {
+    act(() => root.render(<TreeView nodes={[house, held]} selectedId={house.id} onSelect={() => {}} dragging itunesDroppable onDropTracks={() => {}} />));
+    expect(row(house.id)?.textContent).toContain("live");
+    expect(row(held.id)?.textContent).toContain("on hold");
+    expect(row(held.id)?.textContent).not.toContain("live");
+    expect(row(house.id)?.getAttribute("data-droppable")).toBe("true");
+    expect(row(held.id)?.getAttribute("data-droppable")).toBeNull();
+  });
+});

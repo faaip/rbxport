@@ -1151,6 +1151,9 @@ export const TrackTable = memo(function TrackTable({
   const view = useTrackView(spec, libraryGeneration, pendingEdits, seed, extraColumns);
   // An open Music playlist removes through the iTunes link, by its view.
   const itunesList = spec.source.kind === "itunes" && onRemoveFromItunes !== undefined;
+  // Library Protection and a running rekordbox guard master.db, not Music:
+  // removing from an iTunes list goes on under either (R17).
+  const removeBlocked = readOnly && !itunesList;
   const viewId = view.viewId;
   const onRemoveFromPlaylist = useMemo<RemoveTracks | undefined>(
     () => (spec.source.kind === "itunes"
@@ -2129,7 +2132,7 @@ export const TrackTable = memo(function TrackTable({
     if (action === null || selection.ids.size === 0 || (!itunesList && hasLooseId(selectedIds))) return;
     event.preventDefault();
     if (event.repeat || removing.current) return;
-    if (readOnly) {
+    if (removeBlocked) {
       onEditBlocked?.();
       return;
     }
@@ -2589,6 +2592,7 @@ export const TrackTable = memo(function TrackTable({
             hasFile: true,
             loose: hasLooseId(selectedIds),
             readOnly,
+            musicList: itunesList,
           }}
           onChoose={(action) => {
             const ids = [...selectedIds];

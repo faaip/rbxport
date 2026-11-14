@@ -35,14 +35,35 @@ export function tickedRoots(nodes: readonly MusicNode[], ticked: ReadonlySet<str
 const KINDS = { folder: "itunesFolder", smart: "itunesSmartPlaylist", playlist: "itunesPlaylist" } as const;
 
 /**
+ * The ids in a subtree whose root is in `roots`, by the same walk as the
+ * ticks: the roots too, or with `below` only what is under them. A folder's
+ * Send edits switch covers what is put in it later the same way
+ * (docs/plans/music-app-live-link.md §9.13).
+ */
+export function inSubtrees(nodes: readonly MusicNode[], roots: ReadonlySet<string>, below = false): Set<string> {
+  const depths = tickedRoots(nodes, roots);
+  return new Set(nodes.filter((node, at) => {
+    const root = depths[at] ?? -1;
+    return root >= 0 && (!below || root < node.depth);
+  }).map((n) => n.id));
+}
+
+/** What the tree marks on Music's nodes: sent to Music, or on hold. */
+export interface ItunesMarks {
+  send: ReadonlySet<string>;
+  held: ReadonlySet<string>;
+}
+
+/**
  * The section as tree nodes: the heading, then each ticked subtree lifted to
  * one level under it, in Music's order. Until the library has been read,
  * the heading alone; with nothing ticked, the heading and how to tick some.
  */
-export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<string>): TreeNode[] {
+export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<string>, marks?: ItunesMarks): TreeNode[] {
   const out: TreeNode[] = [{ id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true }];
   if (!library) return out;
   const roots = tickedRoots(library.nodes, ticked);
+  const live = marks && marks.send.size > 0 ? inSubtrees(library.nodes, marks.send) : new Set<string>();
   library.nodes.forEach((node, at) => {
     const root = roots[at] ?? -1;
     if (root < 0) return;
@@ -51,6 +72,8 @@ export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<st
       name: node.name,
       kind: KINDS[node.kind],
       depth: node.depth - root + 1,
+      ...(live.has(node.id) && node.kind !== "smart" ? { live: true as const } : {}),
+      ...(marks?.held.has(node.id) ? { held: true as const } : {}),
       // A folder opens and closes like the playlists' folders; a list says
       // how many of its entries are on this Mac.
       ...(node.kind === "folder" ? { expanded: false } : { childCount: node.count }),

@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::music_firewall::code::{
-    CLASS, CLOUD_STATUS, COUNT, FORM_ID, FORM_INDEX, FORM_TEST, GENIUS, GET, ID, LIBRARY_PLAYLIST, NAME, NEW,
-    PERSISTENT_ID, PLAYLIST, PROPERTY, SMART, SOURCE, SPECIAL_KIND, TRACK,
+    CLASS, CLOUD_STATUS, COUNT, DATA, DELETE, DUPLICATE, FORM_ID, FORM_INDEX, FORM_TEST, GENIUS, GET, ID, LIBRARY_PLAYLIST, MAKE,
+    MOVE, NAME, NEW, PERSISTENT_ID, PLAYLIST, PROPERTIES, PROPERTY, SET, SMART, SOURCE, SPECIAL_KIND, TO, TRACK,
 };
 use crate::music_firewall::{CheckedRead, Desc, MusicProcess, ObjectSpecifier};
 use std::cell::{Cell, RefCell};
@@ -32,11 +32,46 @@ struct T {
     cloud: Code,
 }
 
+/// What the Fake does wrong when sent an event, to test the read-backs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// A Remove takes the entry after the one named.
+    WrongEntry,
+    /// A Remove takes the first entry too.
+    TwoRemoved,
+    /// An Append goes to Loose instead.
+    AppendElsewhere,
+    /// An Append answers an entry id one past the one it made.
+    WrongAnswer,
+    /// A Create in a folder lands at the top level.
+    CreateAtTop,
+    /// A Create makes two.
+    CreateTwice,
+    /// A Rename renames Disco instead.
+    RenameOther,
+    /// The change is applied, then answered with an error.
+    ErrorAfter,
+    /// The send times out, the change applied or not.
+    Timeout { applied: bool },
+    /// A Remove deletes the track from the library too.
+    DeletesLibraryTrack,
+    /// A Remove deletes the library track while iCloud adds another: the
+    /// library's size stays the same.
+    SwapsLibraryTrack,
+    /// iCloud adds a track to the library as the event is sent.
+    ICloudAdd,
+    /// Music quits and opens again right after the change: the read-back
+    /// goes to a process that is gone.
+    Relaunch,
+}
+
 /// A Music library in memory, answering the reads rbxport sends the way
-/// Music 1.5.6 does. It takes reads only: [`Music`] has no other method.
+/// Music 1.5.6 does, with its quirks: "no such object" for every track of
+/// an empty playlist, and no `whose parent`. Changes reach it only through
+/// [`TestEnv::send`], one checked event at a time, and it applies them.
 struct Fake {
     playlists: RefCell<Vec<P>>,
-    tracks: Vec<T>,
+    tracks: RefCell<Vec<T>>,
     /// How far the test clock moves per read.
     per_read: Duration,
     clock: Cell<Duration>,
@@ -51,6 +86,17 @@ struct Fake {
     change_after: RefCell<Option<(usize, i64)>>,
     /// The link reads as paused once this many reads have been made.
     pause_after: Cell<Option<usize>>,
+    /// Changes applied so far.
+    sends: Cell<usize>,
+    /// The fault on the send with this number (1-based).
+    fault: Cell<Option<(usize, Fault)>>,
+    /// The next id Music gives a new entry or playlist.
+    next_id: Cell<i64>,
+    /// A change arrived with no journal line before it saying it was about
+    /// to be sent.
+    sent_unjournalled: Cell<bool>,
+    /// The running Music: a read for any other is refused, as the sender does.
+    process: Cell<MusicProcess>,
 }
 
 const HOUSE: u64 = 0xA1;
@@ -91,7 +137,7 @@ fn library() -> Fake {
     let tracks = (1..=9).map(|n| T { id: 5000 + n as i64, pid: track_pid(n), cloud: *b"kUpl" }).collect();
     Fake {
         playlists: RefCell::new(playlists),
-        tracks,
+        tracks: RefCell::new(tracks),
         per_read: Duration::ZERO,
         clock: Cell::new(Duration::ZERO),
         reads: Cell::new(0),
@@ -100,6 +146,11 @@ fn library() -> Fake {
         probed_before_journal: Cell::new(false),
         change_after: RefCell::new(None),
         pause_after: Cell::new(None),
+        sends: Cell::new(0),
+        fault: Cell::new(None),
+        next_id: Cell::new(8000),
+        sent_unjournalled: Cell::new(false),
+        process: Cell::new(MusicProcess { pid: 7, launched_ms: 7 }),
     }
 }
 
@@ -173,6 +224,7 @@ impl Fake {
                     let Desc::Int(id) = of.key else { panic!() };
                     self.playlist(id).map_or(0, |p| p.entries.len() as i64)
                 }
+                (LIBRARY_PLAYLIST, Some(Desc::Type(TRACK))) => self.tracks.borrow().len() as i64,
                 other => panic!("count {other:?}"),
             }));
         }
@@ -216,7 +268,12 @@ impl Fake {
             }
             (TRACK, FORM_TEST) => {
                 let wanted = whose_text(of);
-                list(self.tracks.iter().filter(|t| hex(t.pid) == wanted).map(|t| Desc::Int(t.id)).collect())
+                let found: Vec<Desc> = self.tracks.borrow().iter().filter(|t| hex(t.pid) == wanted).map(|t| Desc::Int(t.id)).collect();
+                // As Music may: "no such object" for a `whose` that matches none.
+                if found.is_empty() {
+                    return Err(not_found());
+                }
+                list(found)
             }
             (TRACK, FORM_INDEX) => {
                 let Desc::Int(id) = spec(&of.container).key else { panic!() };
@@ -253,7 +310,7 @@ impl Fake {
                         let container = spec(&of.container);
                         let Desc::Int(cid) = container.key else { panic!() };
                         let pid = if container.class == LIBRARY_PLAYLIST {
-                            let t = self.tracks.iter().find(|t| t.id == id).ok_or_else(not_found)?;
+                            let t = self.tracks.borrow().iter().find(|t| t.id == id).cloned().ok_or_else(not_found)?;
                             if property == CLOUD_STATUS {
                                 return Ok(Desc::Enum(t.cloud));
                             }
@@ -297,16 +354,143 @@ impl Fake {
     }
 }
 
-impl Music for Fake {
-    fn process(&self) -> Option<MusicProcess> {
-        Some(MusicProcess { pid: 7, launched_ms: 7 })
+fn id_of(desc: &Desc) -> i64 {
+    match spec(desc).key {
+        Desc::Int(id) => id,
+        ref other => panic!("not by id: {other:?}"),
+    }
+}
+
+impl Fake {
+    fn new_id(&self) -> i64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
     }
 
-    fn read(&self, read: &CheckedRead<'_>, _to: MusicProcess) -> AppResult<Desc> {
+    fn pid_of_playlist(&self, id: i64) -> u64 {
+        self.playlist(id).unwrap().pid
+    }
+
+    /// One change event, as Music would apply it (with this send's fault).
+    fn apply(&self, event: &AppleEvent) -> AppResult<Desc> {
+        self.tick();
+        let n = self.sends.get() + 1;
+        self.sends.set(n);
+        // The journal says this event is about to be sent before it is.
+        if let Some(path) = self.journal.borrow().as_ref() {
+            let pending = std::fs::read_to_string(path).ok().and_then(|t| t.lines().last().map(str::to_owned)).and_then(|l| serde_json::from_str::<JournalLine>(&l).ok());
+            if !matches!(pending, Some(JournalLine::Event { sent: Some(Pending::Pending), .. })) {
+                self.sent_unjournalled.set(true);
+            }
+        }
+        let fault = self.fault.get().filter(|(at, _)| *at == n).map(|(_, f)| f);
+        let timeout = || AppError::new(ErrorKind::Conflict, "Music did not answer a change.").with_detail("AppleEvent timed out. (-1712)");
+        if fault == Some(Fault::Timeout { applied: false }) {
+            return Err(timeout());
+        }
+        let answer = self.change(event, fault)?;
+        if fault == Some(Fault::Relaunch) {
+            self.process.set(MusicProcess { pid: 8, launched_ms: 8 });
+        }
+        if fault == Some(Fault::ICloudAdd) {
+            self.tracks.borrow_mut().push(T { id: 5999, pid: track_pid(99), cloud: *b"kMat" });
+        }
+        match fault {
+            Some(Fault::ErrorAfter) => Err(AppError::new(ErrorKind::Conflict, "Music refused a change.").with_detail("error -10000")),
+            Some(Fault::Timeout { .. }) => Err(timeout()),
+            _ => Ok(answer),
+        }
+    }
+
+    fn change(&self, event: &AppleEvent, fault: Option<Fault>) -> AppResult<Desc> {
+        let param = |key: Code| event.params.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+        let direct = event.direct.clone();
+        let source = || Desc::Object(Box::new(ObjectSpecifier { class: SOURCE, form: FORM_ID, key: Desc::Int(SRC), container: Desc::Null }));
+        match event.id {
+            DELETE => {
+                let target = direct.unwrap();
+                let s = spec(&target);
+                let id = id_of(&target);
+                if s.class != TRACK {
+                    self.playlists.borrow_mut().retain(|p| p.id != id);
+                    return Ok(Desc::Null);
+                }
+                let mut all = self.playlists.borrow_mut();
+                let p = all.iter_mut().find(|p| p.id == id_of(&s.container)).ok_or_else(not_found)?;
+                let mut at = p.entries.iter().position(|(e, _)| *e == id).ok_or_else(not_found)?;
+                if fault == Some(Fault::WrongEntry) {
+                    at = (at + 1) % p.entries.len();
+                }
+                let (_, track) = p.entries.remove(at);
+                if fault == Some(Fault::TwoRemoved) && !p.entries.is_empty() {
+                    p.entries.remove(0);
+                }
+                if matches!(fault, Some(Fault::DeletesLibraryTrack | Fault::SwapsLibraryTrack)) {
+                    self.tracks.borrow_mut().retain(|t| t.pid != track);
+                }
+                if fault == Some(Fault::SwapsLibraryTrack) {
+                    self.tracks.borrow_mut().push(T { id: 5998, pid: track_pid(98), cloud: *b"kMat" });
+                }
+                Ok(Desc::Null)
+            }
+            DUPLICATE => {
+                let track = self.tracks.borrow().iter().find(|t| t.id == id_of(direct.as_ref().unwrap())).unwrap().pid;
+                let meant = id_of(&param(TO).unwrap());
+                let to = if fault == Some(Fault::AppendElsewhere) { 104 } else { meant };
+                let entry = self.new_id();
+                self.playlists.borrow_mut().iter_mut().find(|p| p.id == to).ok_or_else(not_found)?.entries.push((entry, track));
+                let answered = if fault == Some(Fault::WrongAnswer) { entry + 1 } else { entry };
+                Ok(build::by_id(*b"cFlT", answered, build::by_id(USER_PLAYLIST, meant, source())))
+            }
+            MAKE => {
+                let Some(Desc::Type(class)) = param(NEW) else { panic!() };
+                let Some(Desc::Record(fields)) = param(PROPERTIES) else { panic!() };
+                let Desc::Text(name) = fields[0].1.clone() else { panic!() };
+                let parent = param(TO).map(|f| self.pid_of_playlist(id_of(&f))).filter(|_| fault != Some(Fault::CreateAtTop));
+                let special = if class == FOLDER_PLAYLIST { SPECIAL_FOLDER } else { SPECIAL_NONE };
+                let copies = if fault == Some(Fault::CreateTwice) { 2 } else { 1 };
+                let mut made = 0;
+                for _ in 0..copies {
+                    made = self.new_id();
+                    let pid = 0xE000 + made.cast_unsigned();
+                    self.playlists.borrow_mut().push(P { id: made, pid, name: name.clone(), parent, class, special, smart: false, entries: vec![] });
+                }
+                Ok(build::by_id(class, made, source()))
+            }
+            SET => {
+                let Some(Desc::Text(name)) = param(DATA) else { panic!() };
+                let id = if fault == Some(Fault::RenameOther) { 102 } else { id_of(&spec(direct.as_ref().unwrap()).container) };
+                self.playlists.borrow_mut().iter_mut().find(|p| p.id == id).ok_or_else(not_found)?.name = name;
+                Ok(Desc::Null)
+            }
+            MOVE => {
+                let folder = self.pid_of_playlist(id_of(&param(TO).unwrap()));
+                let id = id_of(direct.as_ref().unwrap());
+                self.playlists.borrow_mut().iter_mut().find(|p| p.id == id).ok_or_else(not_found)?.parent = Some(folder);
+                Ok(Desc::Null)
+            }
+            other => panic!("the Fake was sent {}", crate::music_firewall::show(other)),
+        }
+    }
+}
+
+impl Music for Fake {
+    fn process(&self) -> Option<MusicProcess> {
+        Some(self.process.get())
+    }
+
+    fn read(&self, read: &CheckedRead<'_>, to: MusicProcess) -> AppResult<Desc> {
+        if to != self.process.get() {
+            return Err(AppError::new(ErrorKind::Conflict, "Music was quit or relaunched since it was read."));
+        }
         self.tick();
         self.answer(read.event())
     }
 }
+
+/// What happens in Music between two events of an edit.
+type Between = Box<dyn Fn(&Fake)>;
 
 struct TestEnv {
     music: Fake,
@@ -318,6 +502,16 @@ struct TestEnv {
     paused: bool,
     locked: HashSet<u64>,
     ages: RefCell<Vec<Duration>>,
+    version: Option<MusicVersion>,
+    /// Stop is pressed once this many events have been sent.
+    stop_after: Option<usize>,
+    /// What the pipeline saved at once (holds, a suspension).
+    persisted: RefCell<Vec<LinkStore>>,
+    /// Each `sent` call: done, total, the expectation.
+    progress: RefCell<Vec<(usize, usize, Option<Expectation>)>>,
+    /// Runs after event `.0` was sent and read back: the world moving on
+    /// between events.
+    between: Option<(usize, Between)>,
 }
 
 impl Env for TestEnv {
@@ -346,6 +540,30 @@ impl Env for TestEnv {
     fn checked_at(&self, age: Duration) {
         self.ages.borrow_mut().push(age);
     }
+    fn version(&self) -> Option<MusicVersion> {
+        self.version.clone()
+    }
+    fn send(&self, change: &CheckedChange<'_>) -> AppResult<Desc> {
+        self.music.apply(change.event())
+    }
+    fn stop_requested(&self) -> bool {
+        self.stop_after.is_some_and(|n| self.music.sends.get() >= n)
+    }
+    fn persist(&self, link: &LinkStore) -> Result<(), String> {
+        self.persisted.borrow_mut().push(link.clone());
+        Ok(())
+    }
+    fn sent(&self, done: usize, total: usize, expect: Option<Expectation>) {
+        self.progress.borrow_mut().push((done, total, expect));
+        if let Some((at, between)) = &self.between {
+            if *at == done {
+                between(&self.music);
+            }
+        }
+    }
+    fn newest_backup(&self) -> Option<String> {
+        Some("/Backups/Music backups/202611141200".into())
+    }
 }
 
 fn env() -> TestEnv {
@@ -364,6 +582,11 @@ fn env_with(music: Fake) -> TestEnv {
         paused: false,
         locked: HashSet::new(),
         ages: RefCell::new(Vec::new()),
+        version: Passed::default().0.into_iter().next(),
+        stop_after: None,
+        persisted: RefCell::new(Vec::new()),
+        progress: RefCell::new(Vec::new()),
+        between: None,
     }
 }
 
@@ -413,7 +636,7 @@ fn refused(report: &Report) -> &str {
 
 fn sound(report: &Report) -> bool {
     match report.verdict {
-        Verdict::Checked { sound } => sound,
+        Verdict::Checked { sound, .. } => sound,
         ref other => panic!("not checked: {other:?} {:?}", report.checks),
     }
 }
@@ -650,7 +873,7 @@ fn no_backup_no_edit() {
 #[test]
 fn a_track_icloud_does_not_know_yet_is_not_added() {
     let mut music = library();
-    music.tracks[6].cloud = *b"kUnk";
+    music.tracks.get_mut()[6].cloud = *b"kUnk";
     let env = env_with(music);
     let (_dir, journal) = journal();
     let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] }));
@@ -780,6 +1003,7 @@ fn begin(env: &TestEnv, request: &str, sends: bool) -> JournalLine {
         request: request.into(),
         mode: Mode::Shadow,
         sends,
+        not_sent: None,
         at: String::new(),
         what: String::new(),
         edit: MusicEdit::DeletePlaylist { id: HOUSE },
@@ -889,8 +1113,9 @@ fn the_link_store_round_trips_and_is_absent_until_saved() {
     assert_eq!(LinkStore::load(dir.path()).unwrap(), Some(store));
 }
 
-/// Only the sender and the sandbox may name `send_change`: the app build
-/// has no way to send a change to Music (§9.2).
+/// `send_change` is named only by the sender, the sandbox, and one call in
+/// `music_link.rs`: `RealEnv::send`, which every sent event goes through
+/// (§9.13 item 2).
 #[test]
 fn nothing_else_names_send_change() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -900,29 +1125,34 @@ fn nothing_else_names_send_change() {
         if name == "music_sender.rs" || name == "music_sandbox.rs" || name == "music_link_tests.rs" {
             continue;
         }
-        if std::fs::read_to_string(&entry).unwrap_or_default().contains("send_change") {
+        let text = std::fs::read_to_string(&entry).unwrap_or_default();
+        let allowed = usize::from(name == "music_link.rs");
+        if text.matches("send_change").count() != allowed {
             offenders.push(entry);
         }
     }
     assert_eq!(offenders, Vec::<PathBuf>::new());
+    let link = std::fs::read_to_string(dir.join("music_link.rs")).unwrap();
+    let call: Vec<&str> = link.lines().filter(|l| l.contains("send_change")).map(str::trim).collect();
+    assert_eq!(call, ["crate::music_sender::send_change(change)"], "the one call is RealEnv::send's");
+    let before = &link[..link.find("crate::music_sender::send_change(change)").unwrap()];
+    let send = before.rfind("fn send(&self, change: &CheckedChange<'_>)").unwrap();
+    assert!(before.rfind("impl<R: tauri::Runtime> Env for RealEnv<R>").unwrap() < send && !before[send..].contains("\n    }\n"), "it is inside RealEnv::send");
 }
 
-/// The one sending function is compiled into tests only, and nothing but
-/// the read path and it reaches the sender's `send`.
+/// The sender sends through one `send`, which checks the process first.
 #[test]
-fn the_sender_sends_a_change_only_in_test_builds() {
+fn the_sender_sends_reads_and_changes_through_one_checked_send() {
     let sender = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/music_sender.rs")).unwrap();
     let lines: Vec<&str> = sender.lines().map(str::trim).collect();
-    let at = lines.iter().position(|l| l.starts_with("pub fn send_change(")).expect("send_change");
-    assert_eq!(lines[at - 1], "#[cfg(test)]", "send_change must stay test-only");
-    let export = lines.iter().position(|l| l.contains("pub use native::send_change")).expect("its re-export");
-    assert_eq!(lines[export - 1], "#[cfg(all(test, target_os = \"macos\"))]");
     // `send(` is defined once and called from send_read and send_change only.
     let calls: Vec<&&str> = lines.iter().filter(|l| l.starts_with("send(")).collect();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls.iter().any(|l| l.starts_with("send(read.event()")));
     assert!(calls.iter().any(|l| l.starts_with("send(change.event()")));
     assert_eq!(sender.matches("fn send(").count(), 1);
+    let body = &sender[sender.find("fn send(").unwrap()..];
+    assert!(body.find("music_process() != Some(to)").unwrap() < body.find("build(event, to)").unwrap(), "the process is checked before the event is built");
 }
 
 /// Tests that talk to the real Music are ignored unless asked for, and ask
@@ -988,7 +1218,7 @@ fn a_ticked_playlist_that_shrinks_or_vanishes_raises_an_alert_until_it_recovers(
     after.playlists[1].items.pop();
     after.playlists.remove(2);
     let ticked: HashSet<u64> = [BIG, HOUSE, DISCO].into_iter().collect();
-    let raised = shrink_alerts(&before, &after, &ticked);
+    let raised = shrink_alerts(&before, &after, &ticked, &mut Vec::new(), Instant::now());
     let ids: Vec<u64> = raised.iter().map(|a| a.id).collect();
     assert_eq!(ids, [DISCO, BIG]);
     assert_eq!(raised[0].after, None);
@@ -1162,4 +1392,700 @@ fn s7_passes_on_a_set_another_backup_made_while_it_waited() {
     assert!(waited >= Duration::from_millis(20), "{waited:?}");
     // With nothing made meanwhile, no set is a refusal.
     assert!(Session::new().ensure(BACKUP_WITHIN, lib, &|_| Ok(None)).is_err());
+}
+
+// ---------------------------------------------------------------- sending (§9.13, P4b-1)
+
+/// A link with Send edits on for DJ (and so everything in it), Loose and the
+/// top level.
+fn sending_link() -> LinkStore {
+    LinkStore { send: [DJ, LOOSE].into_iter().collect(), send_top: true, ..link() }
+}
+
+/// Runs `edit` on a sending link with the journal watched by the Fake.
+fn send(env: &TestEnv, store: &mut LinkStore, edit: MusicEdit) -> (Report, tempfile::TempDir, Journal) {
+    let (dir, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    let report = run(env, store, &journal, &request(env, edit));
+    assert!(!env.music.sent_unjournalled.get(), "an event reached Music before its journal line");
+    (report, dir, journal)
+}
+
+fn begin_of(journal: &Journal) -> (bool, Option<String>) {
+    lines(journal)
+        .into_iter()
+        .find_map(|l| match l {
+            JournalLine::Begin { sends, not_sent, .. } => Some((sends, not_sent)),
+            _ => None,
+        })
+        .expect("a begin line")
+}
+
+fn entries_of(env: &TestEnv, id: i64) -> Vec<u64> {
+    env.music.playlist(id).unwrap().entries.iter().map(|(_, t)| *t).collect()
+}
+
+fn not_sent_for(store: &LinkStore, edit: &MusicEdit) -> Option<String> {
+    let env = self::env();
+    let version = env.version.clone();
+    not_sent(edit, store, &env.snapshot, version.as_ref(), true, &|id| hex(id))
+}
+
+#[test]
+fn the_send_decision_table() {
+    let append = |playlist| MusicEdit::Append { playlist, tracks: vec![track_pid(7)] };
+    let remove = |playlist| MusicEdit::Remove { playlist, entries: vec![Entry { position: 0, track: track_pid(1) }] };
+    let on = |ids: &[u64], top: bool| LinkStore { send: ids.iter().copied().collect(), send_top: top, ..link() };
+    let sends = |store: &LinkStore, edit: MusicEdit| not_sent_for(store, &edit).is_none();
+    // (iii) Append and Remove: the target, its own switch or its folder's.
+    for edit in [append(HOUSE), remove(HOUSE)] {
+        assert!(sends(&on(&[DJ], false), edit.clone()), "inherited from the folder");
+        assert!(sends(&on(&[HOUSE], false), edit.clone()));
+        assert!(!sends(&on(&[DISCO, LOOSE], true), edit.clone()));
+        assert!(!sends(&on(&[], true), edit));
+    }
+    // Rename: the object itself; a folder's switch does not climb up.
+    let rename = |id| MusicEdit::Rename { id, name: "x".into() };
+    assert!(sends(&on(&[DJ], false), rename(DJ)));
+    assert!(sends(&on(&[DJ], false), rename(EMPTYDIR)));
+    assert!(!sends(&on(&[HOUSE], false), rename(DJ)));
+    // Move: the playlist and the destination.
+    let mv = MusicEdit::Move { id: LOOSE, into: EMPTYDIR };
+    assert!(!sends(&on(&[LOOSE], true), mv.clone()));
+    assert!(!sends(&on(&[EMPTYDIR], true), mv.clone()));
+    assert!(sends(&on(&[LOOSE, EMPTYDIR], false), mv.clone()));
+    assert!(sends(&on(&[LOOSE, DJ], false), mv));
+    // Create: the parent folder, or the top level's own switch.
+    let make = |parent| MusicEdit::CreatePlaylist { parent, name: "New".into() };
+    let make_folder = |parent| MusicEdit::CreateFolder { parent, name: "New".into() };
+    assert!(sends(&on(&[], true), make(None)));
+    assert!(!sends(&on(&[DJ, LOOSE], false), make(None)));
+    assert!(sends(&on(&[DJ], false), make_folder(Some(DJ))));
+    assert!(!sends(&on(&[], true), make_folder(Some(DJ))), "the top level's switch is not a folder's");
+    // (ii) Deletes never, whatever is on.
+    let all = on(&[DJ, LOOSE, HOUSE, DISCO, EMPTYDIR], true);
+    for edit in [MusicEdit::DeletePlaylist { id: DISCO }, MusicEdit::DeleteFolder { id: EMPTYDIR }] {
+        assert!(not_sent_for(&all, &edit).unwrap().contains("deleting"));
+    }
+    // (iv) The version, (v) the library, (vi) the suspension.
+    let env = self::env();
+    let edit = append(HOUSE);
+    let decide = |store: &LinkStore, version: Option<MusicVersion>, gate: bool| not_sent(&edit, store, &env.snapshot, version.as_ref(), gate, &|id| hex(id));
+    let passed = env.version.clone();
+    assert_eq!(decide(&all, passed.clone(), true), None);
+    let newer = Some(MusicVersion { music: "1.6".into(), os: "25A1".into() });
+    assert!(decide(&all, newer, true).unwrap().contains("check first"));
+    assert!(decide(&all, None, true).unwrap().contains("check first"));
+    assert!(decide(&all, passed.clone(), false).unwrap().contains("library"));
+    let suspended = LinkStore { suspended: Some(Suspension { reason: "an edit was cut off".into(), at: String::new() }), ..all.clone() };
+    assert!(decide(&suspended, passed.clone(), true).unwrap().contains("suspended: an edit was cut off"));
+    let unpassed = LinkStore { passed: Passed(vec![]), ..all };
+    assert!(decide(&unpassed, passed, true).unwrap().contains("check first"));
+}
+
+#[test]
+fn an_edit_sends_only_when_decided_and_says_why_not_otherwise() {
+    let env = self::env();
+    let (report, _dir, journal) = send(&env, &mut link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    match &report.verdict {
+        Verdict::Checked { sound: true, not_sent } => assert!(not_sent.contains("Send edits is off for \"HOUSE\""), "{not_sent}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.music.sends.get(), 0);
+    assert_eq!(begin_of(&journal), (false, Some("Send edits is off for \"HOUSE\"".into())));
+    let (report, _dir, journal) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    assert_eq!(begin_of(&journal), (true, None));
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2, 7].map(track_pid));
+}
+
+/// The decision is the one made at Begin: a switch turned off in the window
+/// while the edit runs (the app's store, not the edit's copy) neither stops
+/// it nor comes back on when the edit's changes are merged.
+#[test]
+fn a_switch_turned_off_while_an_edit_runs_neither_stops_it_nor_comes_back_on() {
+    let env = self::env();
+    let mut held = sending_link();
+    let before = held.clone();
+    let mut copy = before.clone();
+    held.send.clear();
+    let (report, _dir, _journal) = send(&env, &mut copy, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8), track_pid(9)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 3 });
+    held.merge_edit(&before, &copy);
+    assert_eq!(held.send, BTreeSet::new());
+    assert_eq!(held.requests.len(), 1);
+}
+
+#[test]
+fn a_move_into_a_folder_that_is_not_send_enabled_runs_in_shadow() {
+    let env = self::env();
+    let mut store = LinkStore { send: [LOOSE].into_iter().collect(), send_top: true, ..link() };
+    let (report, _dir, _journal) = send(&env, &mut store, MusicEdit::Move { id: LOOSE, into: EMPTYDIR });
+    assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("\"Empty\"")), "{report:?}");
+    assert_eq!(env.music.sends.get(), 0);
+    assert_eq!(env.music.playlist(104).unwrap().parent, None);
+}
+
+#[test]
+fn a_non_canary_edit_never_sends_while_the_version_is_unpassed() {
+    for version in [Some(MusicVersion { music: "1.6".into(), os: "25A1".into() }), None] {
+        let mut env = self::env();
+        env.version = version;
+        let (report, _dir, _journal) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+        assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.starts_with("check first")), "{report:?}");
+        assert_eq!(env.music.sends.get(), 0);
+    }
+}
+
+#[test]
+fn deletes_never_send() {
+    let env = self::env();
+    let mut store = LinkStore { send: [DJ, LOOSE, DISCO, EMPTYDIR].into_iter().collect(), ..sending_link() };
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::DeletePlaylist { id: DISCO });
+    assert!(matches!(report.verdict, Verdict::NeedsConfirmation { .. }));
+    for (edit, count) in [(MusicEdit::DeletePlaylist { id: DISCO }, 1), (MusicEdit::DeleteFolder { id: EMPTYDIR }, 0)] {
+        let (dir, journal) = self::journal();
+        let report = run(&env, &mut store, &journal, &confirmed(request(&env, edit), count));
+        drop(dir);
+        assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("deleting")), "{report:?}");
+    }
+    assert_eq!(env.music.sends.get(), 0);
+    assert!(env.music.playlist(102).is_some() && env.music.playlist(105).is_some());
+}
+
+// -------- read-backs that must pass
+
+#[test]
+fn a_remove_that_empties_a_playlist_passes_its_read_backs() {
+    let env = self::env();
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: DISCO, entries: vec![Entry { position: 0, track: track_pid(4) }] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    assert_eq!(entries_of(&env, 102), Vec::<u64>::new());
+    // Every entry of HOUSE, one event each, last first: each read back
+    // continues from the one before, down to the empty playlist Music
+    // answers "no such object" for.
+    let env = self::env();
+    let entries: Vec<Entry> = [1, 2, 3, 2].iter().enumerate().map(|(i, t)| Entry { position: i as u32, track: track_pid(*t) }).collect();
+    let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
+    assert_eq!(report.verdict, Verdict::Sent { events: 4 });
+    assert_eq!(entries_of(&env, 101), Vec::<u64>::new());
+    assert!(env.persisted.borrow().is_empty() && store.holds.is_empty() && store.suspended.is_none());
+    let read_back: Vec<(Option<bool>, bool)> = lines(&journal).into_iter().filter_map(|l| match l {
+        JournalLine::Sent { applied, read_back, .. } => Some((applied, read_back.is_ok())),
+        _ => None,
+    }).collect();
+    assert_eq!(read_back, vec![(Some(true), true); 4]);
+    assert!(matches!(lines(&journal).last(), Some(JournalLine::End { outcome: EndOutcome::Completed, .. })));
+}
+
+#[test]
+fn a_create_in_a_folder_passes_and_joins_the_ticks_and_the_send_set() {
+    let env = self::env();
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    let made = env.music.playlists.borrow().iter().find(|p| p.name == "New").map(|p| (p.pid, p.parent)).unwrap();
+    assert_eq!(made.1, Some(DJ));
+    assert_eq!(store.created, vec![made.0]);
+    // In a folder it is ticked and switched on through the folder, so turning
+    // the folder's switch off turns it off too.
+    assert!(!store.ticks.contains(&made.0) && !store.send.contains(&made.0));
+    assert!(store.sending(&env.music.snapshot()).contains(&made.0));
+    // At the top level, with the top level's switch, it gets its own.
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreateFolder { parent: None, name: "Top".into() });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    let top = *store.created.last().unwrap();
+    assert_eq!(store.created.len(), 2);
+    assert!(store.ticks.contains(&top) && store.send.contains(&top));
+}
+
+#[test]
+fn a_move_into_a_folder_a_rename_and_an_append_pass() {
+    let env = self::env();
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Move { id: LOOSE, into: EMPTYDIR });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    assert_eq!(env.music.playlist(104).unwrap().parent, Some(EMPTYDIR));
+    let env = env_with(library());
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Rename { id: DJ, name: "Sets".into() });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    assert_eq!(env.music.playlist(100).unwrap().name, "Sets");
+    let env = env_with(library());
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks: vec![track_pid(1), track_pid(1)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 });
+    assert_eq!(entries_of(&env, 102), [4, 1, 1].map(track_pid));
+    // Progress, and what the shrink detector is told to expect.
+    let progress = env.progress.borrow();
+    assert_eq!(progress.iter().map(|(d, t, _)| (*d, *t)).collect::<Vec<_>>(), [(1, 2), (2, 2)]);
+    let expect = progress[1].2.clone().unwrap();
+    assert_eq!((expect.playlist, expect.before, expect.after, expect.added.len()), (DISCO, 1, 3, 2));
+}
+
+// -------- injected faults: each is indeterminate (§9.13 item 4c)
+
+/// The edit stopped right after the faulty event: nothing more was sent,
+/// what it touched is held, and sending is suspended, all saved at once.
+fn assert_indeterminate(env: &TestEnv, report: &Report, store: &LinkStore, held: &[u64], sends: usize) -> String {
+    let Verdict::Indeterminate { done, reason, .. } = &report.verdict else { panic!("not indeterminate: {report:?}") };
+    assert_eq!(*done, sends);
+    assert_eq!(env.music.sends.get(), sends, "no further event");
+    assert_eq!(store.holds.iter().map(|h| h.id).collect::<Vec<_>>(), held);
+    assert!(store.suspended.is_some());
+    let saved = env.persisted.borrow();
+    assert!(saved.last().is_some_and(|s| s.holds == store.holds && s.suspended == store.suspended), "saved at the moment of failure");
+    reason.clone()
+}
+
+fn faulty(fault: Fault, at: usize) -> TestEnv {
+    let env = self::env();
+    env.music.fault.set(Some((at, fault)));
+    env
+}
+
+#[test]
+fn a_remove_of_the_wrong_entry_or_of_two_is_indeterminate() {
+    for fault in [Fault::WrongEntry, Fault::TwoRemoved] {
+        let env = faulty(fault, 1);
+        let mut store = sending_link();
+        let edit = MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 1, track: track_pid(2) }, Entry { position: 2, track: track_pid(3) }] };
+        let (report, _dir, journal) = send(&env, &mut store, edit);
+        assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+        assert!(matches!(lines(&journal).last(), Some(JournalLine::End { outcome: EndOutcome::Indeterminate { at: 1, .. }, .. })));
+    }
+}
+
+#[test]
+fn an_append_elsewhere_or_with_another_answer_is_indeterminate() {
+    for fault in [Fault::AppendElsewhere, Fault::WrongAnswer] {
+        let env = faulty(fault, 1);
+        let mut store = sending_link();
+        let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+        assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+    }
+}
+
+#[test]
+fn a_create_at_the_top_instead_or_two_made_is_indeterminate() {
+    for fault in [Fault::CreateAtTop, Fault::CreateTwice] {
+        let env = faulty(fault, 1);
+        let mut store = sending_link();
+        let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+        assert_indeterminate(&env, &report, &store, &[DJ], 1);
+        assert!(store.created.is_empty(), "nothing is recorded as rbxport's own");
+    }
+}
+
+#[test]
+fn a_rename_of_another_playlist_is_indeterminate() {
+    let env = faulty(Fault::RenameOther, 1);
+    let mut store = sending_link();
+    let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Rename { id: HOUSE, name: "Deep".into() });
+    assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+    let applied = lines(&journal).into_iter().find_map(|l| match l {
+        JournalLine::Sent { applied, .. } => Some(applied),
+        _ => None,
+    });
+    assert_eq!(applied, Some(Some(false)), "Music shows HOUSE unrenamed");
+}
+
+#[test]
+fn an_error_after_the_change_or_a_timeout_is_indeterminate_and_journals_whether_it_applied() {
+    for (fault, applied) in [(Fault::ErrorAfter, true), (Fault::Timeout { applied: true }, true), (Fault::Timeout { applied: false }, false)] {
+        let env = faulty(fault, 2);
+        let mut store = sending_link();
+        let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8), track_pid(9)] });
+        assert_indeterminate(&env, &report, &store, &[HOUSE], 2);
+        let sent: Vec<(usize, Option<bool>, bool)> = lines(&journal).into_iter().filter_map(|l| match l {
+            JournalLine::Sent { n, applied, answer, .. } => Some((n, applied, answer.is_ok())),
+            _ => None,
+        }).collect();
+        assert_eq!(sent, [(1, Some(true), true), (2, Some(applied), false)], "{fault:?}");
+    }
+}
+
+#[test]
+fn a_held_playlist_takes_no_edit_and_a_top_level_create_holds_nothing() {
+    let env = faulty(Fault::CreateTwice, 1);
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreatePlaylist { parent: None, name: "New".into() });
+    assert_indeterminate(&env, &report, &store, &[], 1);
+    // A held playlist refuses even an edit in shadow.
+    let env = self::env();
+    let mut store = LinkStore { holds: vec![Hold { id: HOUSE, name: "HOUSE".into(), reason: "Checked wrong.".into(), at: String::new() }], ..sending_link() };
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Rename { id: HOUSE, name: "x".into() });
+    assert!(refused(&report).contains("on hold"), "{report:?}");
+}
+
+// -------- the hard rule
+
+#[test]
+fn a_remove_that_deletes_the_library_track_is_caught_after_the_first_event() {
+    for fault in [Fault::DeletesLibraryTrack, Fault::SwapsLibraryTrack] {
+        let env = faulty(fault, 1);
+        let mut store = sending_link();
+        let edit = MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 1, track: track_pid(2) }, Entry { position: 2, track: track_pid(3) }] };
+        let (report, _dir, _j) = send(&env, &mut store, edit);
+        let reason = assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+        assert!(reason.contains("202611141200"), "{reason}");
+        if fault == Fault::DeletesLibraryTrack {
+            // Fewer tracks alone could be another device's delete: held, and
+            // suspended, but the version stays.
+            assert!(reason.contains("1 track fewer"), "{reason}");
+            assert_eq!(store.passed, Passed::default());
+        } else {
+            assert!(reason.contains("no longer in your library"), "{reason}");
+            assert_eq!(store.passed.0, [], "this Music version must pass the canary again");
+        }
+    }
+}
+
+#[test]
+fn an_icloud_add_mid_edit_does_not_trip_the_hard_rule() {
+    let env = faulty(Fault::ICloudAdd, 1);
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 0, track: track_pid(1) }, Entry { position: 2, track: track_pid(3) }] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 });
+}
+
+#[test]
+fn an_entry_that_is_no_library_track_does_not_trip_the_hard_rule() {
+    // An Apple Music song in a playlist, never added to the library.
+    let mut music = library();
+    music.playlists.get_mut()[4].entries.push((3001, 0x9999));
+    let env = env_with(music);
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: LOOSE, entries: vec![Entry { position: 1, track: 0x9999 }] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    assert_eq!(entries_of(&env, 104), [track_pid(5)]);
+}
+
+// -------- clean stops (§9.13 item 4b)
+
+#[test]
+fn stop_pressed_mid_edit_is_a_clean_stop() {
+    let mut env = self::env();
+    env.stop_after = Some(2);
+    let mut store = sending_link();
+    let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(6), track_pid(7), track_pid(8), track_pid(9)] });
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 2, total: 4, by_you: true, .. }), "{report:?}");
+    assert_eq!(env.music.sends.get(), 2);
+    assert!(store.holds.is_empty() && store.suspended.is_none() && env.persisted.borrow().is_empty());
+    assert!(matches!(lines(&journal).last(), Some(JournalLine::End { outcome: EndOutcome::Stopped { at: 3, .. }, .. })));
+}
+
+#[test]
+fn an_iphone_edit_between_events_is_a_clean_stop() {
+    let mut env = self::env();
+    // After event 1, time passes and the phone adds to HOUSE: event 2's
+    // facts are read again, and Music no longer holds what event 1 left.
+    env.between = Some((1, Box::new(|music: &Fake| {
+        music.clock.set(music.clock.get() + Duration::from_secs(10));
+        music.playlists.borrow_mut()[1].entries.push((1999, track_pid(9)));
+    })));
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, total: 2, reason, by_you: false } if reason.contains("changed in Music during the edit")), "{report:?}");
+    assert_eq!(env.music.sends.get(), 1);
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+    // Unchanged, the same pause only reads Music again and goes on.
+    let mut env = self::env();
+    env.between = Some((1, Box::new(|music: &Fake| music.clock.set(music.clock.get() + Duration::from_secs(10)))));
+    let (report, _dir, _j) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 });
+}
+
+#[test]
+fn a_pause_after_an_event_stops_cleanly() {
+    let mut env = env();
+    // Paused once event 1 has been sent and read back.
+    env.music.pause_after.set(Some(usize::MAX));
+    env.between = Some((1, Box::new(|music: &Fake| music.pause_after.set(Some(music.reads.get())))));
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, reason, .. } if reason.contains("paused")), "{report:?}");
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+}
+
+// -------- the journal and persistence
+
+#[test]
+fn a_journal_that_cannot_be_written_blocks_the_send() {
+    // The begin line: nothing is sent.
+    let env = self::env();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(Journal::FILE)).unwrap();
+    let journal = Journal::at(dir.path());
+    let report = run(&env, &mut sending_link(), &journal, &request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] }));
+    assert!(refused(&report).contains("journal"), "{report:?}");
+    assert_eq!(env.music.sends.get(), 0);
+    // An event line, after one event: no second event.
+    let mut env = self::env();
+    let (dir, journal) = self::journal();
+    let path = journal.path().to_path_buf();
+    env.between = Some((1, Box::new(move |_: &Fake| {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    })));
+    let report = run(&env, &mut sending_link(), &journal, &request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] }));
+    drop(dir);
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, .. }), "{report:?}");
+    assert_eq!(env.music.sends.get(), 1);
+}
+
+#[test]
+fn each_event_line_is_written_before_its_event_is_sent() {
+    let env = self::env();
+    let (report, _dir, journal) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 });
+    // `send` checks it as each event arrives; and in order on disk:
+    let kinds: Vec<&str> = lines(&journal).iter().map(|l| match l {
+        JournalLine::Begin { .. } => "begin",
+        JournalLine::Event { sent: Some(Pending::Pending), .. } => "pending",
+        JournalLine::Sent { .. } => "sent",
+        JournalLine::End { .. } => "end",
+        _ => "other",
+    }).collect();
+    assert_eq!(kinds, ["begin", "pending", "sent", "pending", "sent", "end"]);
+}
+
+#[test]
+fn an_unfinished_or_unreadable_journal_suspends_sending_at_start() {
+    let env = self::env();
+    // Finished: nothing changes.
+    let (_dir, journal) = self::journal();
+    journal.write(&begin(&env, "done", true)).unwrap();
+    journal.write(&end("done")).unwrap();
+    let mut store = sending_link();
+    assert!(!app::suspend_at_start(&mut store, &journal));
+    // Cut off: what it touched is held, and sending suspended.
+    journal.write(&begin(&env, "cut", true)).unwrap();
+    assert!(app::suspend_at_start(&mut store, &journal));
+    assert_eq!(store.holds.iter().map(|h| h.id).collect::<Vec<_>>(), [HOUSE]);
+    assert!(store.suspended.as_ref().unwrap().reason.contains("cut off"));
+    assert!(not_sent_for(&store, &MusicEdit::Append { playlist: DISCO, tracks: vec![track_pid(1)] }).unwrap().contains("suspended"));
+    // Unreadable: suspended.
+    let (_dir, journal) = self::journal();
+    std::fs::write(journal.path(), "{\"line\":\"what\"}\n{\"line\":\"end\",\"request\":\"x\",\"outcome\":{\"kind\":\"completed\"}}\n").unwrap();
+    let mut store = sending_link();
+    assert!(app::suspend_at_start(&mut store, &journal));
+    assert!(store.holds.is_empty() && store.suspended.as_ref().unwrap().reason.contains("can't be read"));
+    // A cut-off edit closed when the person checked Music holds no more.
+    let (_dir, journal) = self::journal();
+    journal.write(&begin(&env, "cut", true)).unwrap();
+    journal.write(&JournalLine::End { request: "cut".into(), outcome: EndOutcome::CutOff, ended_at: String::new(), ms: 0, reads: 0 }).unwrap();
+    assert!(!app::suspend_at_start(&mut sending_link(), &journal));
+}
+
+#[test]
+fn holds_and_the_suspension_survive_a_restart() {
+    let env = faulty(Fault::WrongEntry, 1);
+    let held = sending_link();
+    let mut copy = held.clone();
+    let (report, _dir, _j) = send(&env, &mut copy, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 0, track: track_pid(1) }] });
+    assert!(matches!(report.verdict, Verdict::Indeterminate { .. }));
+    // What the pipeline saved at once, merged into the app's store and saved.
+    let mut store = held.clone();
+    store.merge_edit(&held, &env.persisted.borrow()[0]);
+    let dir = tempfile::tempdir().unwrap();
+    store.save(dir.path()).unwrap();
+    let loaded = LinkStore::load(dir.path()).unwrap().unwrap();
+    assert_eq!(loaded.holds.len(), 1);
+    assert!(loaded.suspended.is_some());
+    assert!(not_sent_for(&loaded, &MusicEdit::Append { playlist: DISCO, tracks: vec![track_pid(1)] }).unwrap().contains("suspended"));
+}
+
+// -------- other backend
+
+#[test]
+fn the_store_merges_an_edit_field_by_field() {
+    let version = Passed::default().0[0].clone();
+    let before = LinkStore { ticks: vec![DJ], send: [DJ].into_iter().collect(), ..link() };
+    // The app's store moved on while the edit ran: a tick added, Send
+    // turned off, another request handled.
+    let mut held = before.clone();
+    held.ticks.push(LOOSE);
+    held.send.clear();
+    held.remember("meanwhile");
+    // The edit made a playlist, remembered its request, held HOUSE, and
+    // took its version off after a hard-rule trip.
+    let mut after = before.clone();
+    after.remember("edit");
+    after.ticks.push(0xE1);
+    after.send.insert(0xE1);
+    after.created.push(0xE1);
+    after.holds.push(Hold { id: HOUSE, name: "HOUSE".into(), reason: "r".into(), at: String::new() });
+    after.suspended = Some(Suspension { reason: "r".into(), at: String::new() });
+    after.passed.0.retain(|v| *v != version);
+    held.merge_edit(&before, &after);
+    assert_eq!(held.ticks, [DJ, LOOSE, 0xE1]);
+    assert_eq!(held.send, [0xE1].into_iter().collect());
+    assert_eq!(held.created, [0xE1]);
+    assert_eq!(held.requests, ["meanwhile", "edit"]);
+    assert_eq!(held.holds.len(), 1);
+    assert!(held.suspended.is_some());
+    assert_eq!(held.passed.0, []);
+    // Merging the same edit twice (saved at once, then at the end) changes nothing more.
+    let once = held.clone();
+    held.merge_edit(&before, &after);
+    assert_eq!(held, once);
+    // A store from before sending loads with nothing switched on and the
+    // seeded version.
+    let old: LinkStore = serde_json::from_str(r#"{"mode":"shadow","ticks":["A1"]}"#).unwrap();
+    assert!(old.send.is_empty() && !old.send_top && old.holds.is_empty() && old.suspended.is_none());
+    assert_eq!(old.passed, Passed::default());
+}
+
+#[test]
+fn s14_lets_only_settled_tracks_be_added() {
+    for settled in [*b"kPur", *b"kMat", *b"kUpl", *b"kSub"] {
+        assert!(may_add(settled).is_ok());
+    }
+    for pending in [*b"kUnk", *b"kUpP"] {
+        assert!(may_add(pending).unwrap_err().starts_with("Waiting for iCloud"));
+    }
+    for (code, name) in [(*b"kRej", "ineligible"), (*b"kRem", "removed"), (*b"kErr", "error"), (*b"kDup", "duplicate"), (*b"kRev", "no longer available"), (*b"kPrR", "prerelease")] {
+        assert_eq!(may_add(code).unwrap_err(), format!("This track can't be added: iCloud lists it as {name}, and might drop it from the playlist."));
+    }
+    assert!(may_add(*b"kZZZ").unwrap_err().contains("\"kZZZ\""));
+    let mut music = library();
+    music.tracks.get_mut()[6].cloud = *b"kDup";
+    let env = env_with(music);
+    let (report, _dir, _j) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    assert!(refused(&report).contains("duplicate"));
+}
+
+// -------- shrink expectations (§9.13 item 5)
+
+fn counts(sizes: &[(u64, usize)]) -> MusicSnapshot {
+    MusicSnapshot {
+        playlists: sizes.iter().map(|(id, n)| MusicPlaylist { id: *id, parent: None, name: hex(*id), kind: MusicPlaylistKind::Playlist, items: vec![track_pid(1); *n] }).collect(),
+        files: HashMap::new(),
+    }
+}
+
+fn expecting(before: u64, after: u64, at: Instant) -> Vec<Expectation> {
+    vec![Expectation { playlist: HOUSE, before, after, added: vec![], at }]
+}
+
+#[test]
+fn an_append_to_an_empty_playlist_then_cut_to_three_alerts() {
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    // Shown, then cut: the read after it closed alerts by `shrank`.
+    let mut open = expecting(0, 15, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 15)]), &ticked, &mut open, now), []);
+    assert_eq!(open, []);
+    let raised = shrink_alerts(&counts(&[(HOUSE, 15)]), &counts(&[(HOUSE, 3)]), &ticked, &mut open, now);
+    assert_eq!(raised.iter().map(|a| (a.before, a.after)).collect::<Vec<_>>(), [(15, Some(3))]);
+    // Cut to 3 before it was ever shown: it reads as the edit part-way
+    // shown, until the window ends, when it alerts as never shown.
+    let mut open = expecting(0, 15, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 3)]), &ticked, &mut open, now), []);
+    let raised = shrink_alerts(&counts(&[(HOUSE, 3)]), &counts(&[(HOUSE, 3)]), &ticked, &mut open, now + EXPECT_FOR);
+    assert!(raised.len() == 1 && raised[0].never_shown && raised[0].after == Some(3));
+    // A cut below the count before alerts at once.
+    let mut open = expecting(10, 25, now);
+    let raised = shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 2)]), &ticked, &mut open, now);
+    assert_eq!(raised.iter().map(|a| (a.before, a.after)).collect::<Vec<_>>(), [(25, Some(2))]);
+}
+
+#[test]
+fn a_read_that_lags_part_way_through_a_long_append_does_not_alert() {
+    // A 25-song Append to an empty playlist: the read shows 5 while Music's
+    // read-back is at 12.
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    let mut open = expecting(0, 12, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 5)]), &ticked, &mut open, now), []);
+    assert_eq!(open.len(), 1);
+}
+
+#[test]
+fn a_remove_still_showing_more_than_it_should_closes_quietly_when_its_window_ends() {
+    // The phone added to the playlist meanwhile: nothing was lost.
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    let mut open = expecting(20, 5, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 20)]), &counts(&[(HOUSE, 6)]), &ticked, &mut open, now + EXPECT_FOR), []);
+    assert_eq!(open, []);
+}
+
+#[test]
+fn an_append_to_a_non_empty_playlist_cut_below_the_threshold_is_left_to_the_re_read() {
+    // 10 → 25, then a cut to 13: below `shrank`'s threshold for a read, so
+    // no alert from it (the entry-id re-read in P4b-2 catches it).
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    let mut open = expecting(10, 25, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 13)]), &ticked, &mut open, now), []);
+    assert_eq!(open.len(), 1, "still open, never closed silently");
+}
+
+#[test]
+fn an_iphone_add_within_the_window_closes_the_expectation() {
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    let mut open = expecting(10, 25, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 26)]), &ticked, &mut open, now), []);
+    assert_eq!(open, []);
+}
+
+#[test]
+fn an_expectation_that_only_ever_shows_the_count_before_alerts_when_it_times_out() {
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    let mut open = expecting(10, 25, now);
+    // Lagging at the count before, inside the window: no alert.
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 10)]), &ticked, &mut open, now + Duration::from_secs(60)), []);
+    assert_eq!(open.len(), 1);
+    // Past the window.
+    let raised = shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 10)]), &ticked, &mut open, now + EXPECT_FOR);
+    assert_eq!(raised.len(), 1);
+    assert!(raised[0].never_shown && raised[0].before == 25 && raised[0].after == Some(10));
+    assert_eq!(open, []);
+    // A Remove (20 → 5) lagging at 20 is tolerated in the window too, where
+    // without an expectation that read would have alerted.
+    let mut open = expecting(20, 5, now);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 20)]), &counts(&[(HOUSE, 20)]), &ticked, &mut open, now), []);
+    assert!(shrink_alerts(&counts(&[(HOUSE, 20)]), &counts(&[(HOUSE, 12)]), &ticked, &mut open, now).is_empty(), "part-way there");
+    assert_eq!(open.len(), 1);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 12)]), &counts(&[(HOUSE, 5)]), &ticked, &mut open, now), []);
+    assert_eq!(open, []);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 20)]), &counts(&[(HOUSE, 5)]), &ticked, &mut Vec::new(), now).len(), 1);
+}
+
+#[test]
+fn music_relaunched_between_send_and_read_back_is_indeterminate() {
+    let env = faulty(Fault::Relaunch, 1);
+    let mut store = sending_link();
+    let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    let reason = assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+    assert!(reason.contains("relaunched"), "{reason}");
+    let applied = lines(&journal).into_iter().find_map(|l| match l {
+        JournalLine::Sent { applied, .. } => Some(applied),
+        _ => None,
+    });
+    // The read-back asks the Music running now, and journals what it shows;
+    // the hard rule's read, bound to the process the event went to, fails.
+    assert_eq!(applied, Some(Some(true)));
+}
+
+/// The journal is the durable record of a hold: if the settings could not
+/// be saved when an edit ended indeterminate, the next start holds again,
+/// until the person has checked Music.
+#[test]
+fn an_indeterminate_edit_holds_again_at_start_until_checked() {
+    let env = faulty(Fault::WrongEntry, 1);
+    let mut copy = sending_link();
+    let (report, _dir, journal) = send(&env, &mut copy, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 0, track: track_pid(1) }] });
+    assert!(matches!(report.verdict, Verdict::Indeterminate { .. }));
+    // The store as on disk, with nothing saved.
+    let mut store = sending_link();
+    assert!(app::suspend_at_start(&mut store, &journal));
+    assert_eq!(store.holds.iter().map(|h| (h.id, h.name.as_str())).collect::<Vec<_>>(), [(HOUSE, "HOUSE")]);
+    assert!(store.suspended.is_some());
+    journal.write(&JournalLine::Checked { at: String::new() }).unwrap();
+    let mut store = sending_link();
+    assert!(!app::suspend_at_start(&mut store, &journal));
 }

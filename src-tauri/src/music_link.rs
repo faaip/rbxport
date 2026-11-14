@@ -8,7 +8,7 @@
 //! (the sender's change path is compiled into tests only), so that is not a promise of
 //! this module but a fact of the binary.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ use crate::itunes_link::{hex, hex_id, hex_list, hex_option, MusicPlaylist, Music
 use crate::music_firewall::code::{
     FOLDER_PLAYLIST, SPECIAL_FOLDER, SPECIAL_NONE, USER_PLAYLIST,
 };
-use crate::music_firewall::{build, AppleEvent, Code, Facts};
+use crate::music_firewall::{build, check_change, AppleEvent, CheckedChange, Code, Context, Desc, Facts};
 use crate::music_shadow::{self, Ids, Known, LiveNode, Music, Outcome};
 
 /// Apple Music subscription playlists: listed among a folder's children,
@@ -272,13 +272,15 @@ pub struct EditRequest {
 
 // ---------------------------------------------------------------- the link store
 
-/// Whether rbxport may edit Music. `Send` does not exist in this build.
+/// Whether rbxport may edit Music.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Mode {
     #[default]
     ReadOnly,
-    /// Edits are checked and journalled, never sent.
+    /// Editing on (§9.13): edits are checked and journalled, and sent only
+    /// to playlists switched to *Send edits*; every other edit stays in
+    /// shadow.
     Shadow,
 }
 
@@ -290,6 +292,61 @@ pub struct Identity {
     #[serde(with = "hex_id")]
     pub source: u64,
     pub library_url: String,
+}
+
+/// A Music version on a macOS build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicVersion {
+    pub music: String,
+    pub os: String,
+}
+
+/// The versions edits may be sent with (§9.13 (iv)): seeded with the one the
+/// sandbox runs passed on; a hard-rule trip takes its version off, and the
+/// canary (P4b-2) adds versions that pass it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Passed(pub Vec<MusicVersion>);
+
+impl Default for Passed {
+    fn default() -> Self {
+        Self(vec![MusicVersion { music: "1.5.6".into(), os: "24G517".into() }])
+    }
+}
+
+/// A playlist or folder rbxport will not edit until the person has looked
+/// at it in Music (§9.13 item 4c).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hold {
+    #[serde(with = "hex_id")]
+    pub id: u64,
+    pub name: String,
+    pub reason: String,
+    pub at: String,
+}
+
+/// Why nothing is sent to Music until the person has checked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Suspension {
+    pub reason: String,
+    pub at: String,
+}
+
+mod hex_set {
+    use std::collections::BTreeSet;
+
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(ids: &BTreeSet<u64>, s: S) -> Result<S::Ok, S::Error> {
+        crate::itunes_link::hex_list::serialize(&ids.iter().copied().collect::<Vec<_>>(), s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<u64>, D::Error> {
+        crate::itunes_link::hex_list::deserialize(d).map(|ids| ids.into_iter().collect())
+    }
 }
 
 /// The link's own state, in the app-support folder. Created only when the
@@ -306,6 +363,23 @@ pub struct LinkStore {
     /// The latest request ids, oldest first.
     #[serde(default)]
     pub requests: VecDeque<String>,
+    /// Playlists and folders switched to *Send edits* (a folder passes its
+    /// switch to what is in it).
+    #[serde(default, with = "hex_set")]
+    pub send: BTreeSet<u64>,
+    /// *Send edits* for the top level: a new playlist or folder there.
+    #[serde(default)]
+    pub send_top: bool,
+    #[serde(default)]
+    pub holds: Vec<Hold>,
+    #[serde(default)]
+    pub suspended: Option<Suspension>,
+    /// What rbxport's own sent Creates made, so undo (P4b-2) deletes only
+    /// one of these.
+    #[serde(default, with = "hex_list")]
+    pub created: Vec<u64>,
+    #[serde(default)]
+    pub passed: Passed,
 }
 
 impl LinkStore {
@@ -328,21 +402,33 @@ impl LinkStore {
         crate::durable::write(&dir.join(Self::FILE), &bytes).map_err(fail)
     }
 
-    /// Every ticked id and everything under a ticked folder, in `snapshot`:
-    /// walked down from each tick, each id once, so a loop in Music's
-    /// parents cannot loop here.
+    /// Every ticked id and everything under a ticked folder, in `snapshot`.
     #[must_use]
     pub fn ticked(&self, snapshot: &MusicSnapshot) -> HashSet<u64> {
-        let children = children_by_parent(snapshot);
-        let listed: HashSet<u64> = snapshot.playlists.iter().map(|p| p.id).collect();
-        let mut out = HashSet::new();
-        let mut stack: Vec<u64> = self.ticks.iter().copied().filter(|id| listed.contains(id)).collect();
-        while let Some(id) = stack.pop() {
-            if out.insert(id) {
-                stack.extend(children.get(&Some(id)).into_iter().flatten().copied());
+        below(self.ticks.iter().copied(), snapshot)
+    }
+
+    /// Every id switched to *Send edits* and everything under such a folder,
+    /// by the same walk as [`Self::ticked`].
+    #[must_use]
+    pub fn sending(&self, snapshot: &MusicSnapshot) -> HashSet<u64> {
+        below(self.send.iter().copied(), snapshot)
+    }
+
+    pub fn hold_on(&self, id: u64) -> Option<&Hold> {
+        self.holds.iter().find(|h| h.id == id)
+    }
+
+    /// Holds each of `ids` that has no hold yet, and suspends sending unless
+    /// it is already suspended (§9.13 item 4c).
+    pub fn hold(&mut self, ids: impl IntoIterator<Item = u64>, name: impl Fn(u64) -> String, reason: &str) {
+        let at = rbl_core::time::now();
+        for id in ids {
+            if self.hold_on(id).is_none() {
+                self.holds.push(Hold { id, name: name(id), reason: reason.to_owned(), at: at.clone() });
             }
         }
-        out
+        self.suspended.get_or_insert(Suspension { reason: reason.to_owned(), at });
     }
 
     fn remember(&mut self, request: &str) {
@@ -351,6 +437,54 @@ impl LinkStore {
             self.requests.pop_front();
         }
     }
+
+    /// Takes in what an edit changed in its copy of the store, `before` →
+    /// `after`, field by field (§9.13 item 8), so a copy taken before a slow
+    /// edit never overwrites what changed meanwhile: new requests, ticks,
+    /// switches and Creates, holds, a suspension, a version taken off.
+    pub fn merge_edit(&mut self, before: &Self, after: &Self) {
+        for request in after.requests.iter().filter(|r| !before.requests.contains(r)) {
+            if !self.requests.contains(request) {
+                self.remember(request);
+            }
+        }
+        push_new(&mut self.ticks, &before.ticks, &after.ticks);
+        self.send.extend(after.send.difference(&before.send));
+        push_new(&mut self.created, &before.created, &after.created);
+        for hold in &after.holds {
+            if !before.holds.contains(hold) && self.hold_on(hold.id).is_none() {
+                self.holds.push(hold.clone());
+            }
+        }
+        if before.suspended.is_none() && self.suspended.is_none() {
+            self.suspended.clone_from(&after.suspended);
+        }
+        self.passed.0.retain(|v| !before.passed.0.contains(v) || after.passed.0.contains(v));
+    }
+}
+
+/// Appends to `to` each id `after` has that `before` did not, once.
+fn push_new(to: &mut Vec<u64>, before: &[u64], after: &[u64]) {
+    for id in after.iter().filter(|id| !before.contains(id)) {
+        if !to.contains(id) {
+            to.push(*id);
+        }
+    }
+}
+
+/// Each of `roots` listed in `snapshot` and everything under it, walked down
+/// from each, each id once, so a loop in Music's parents cannot loop here.
+fn below(roots: impl Iterator<Item = u64>, snapshot: &MusicSnapshot) -> HashSet<u64> {
+    let children = children_by_parent(snapshot);
+    let listed: HashSet<u64> = snapshot.playlists.iter().map(|p| p.id).collect();
+    let mut out = HashSet::new();
+    let mut stack: Vec<u64> = roots.filter(|id| listed.contains(id)).collect();
+    while let Some(id) = stack.pop() {
+        if out.insert(id) {
+            stack.extend(children.get(&Some(id)).into_iter().flatten().copied());
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- the journal
@@ -364,9 +498,13 @@ pub enum JournalLine {
         v: u32,
         request: String,
         mode: Mode,
-        /// Whether this edit sends events to Music. Only an edit that sends
-        /// can leave a playlist indeterminate; in this build, never.
+        /// Whether this edit sends events to Music, decided here and not
+        /// changed by a switch during it. Only an edit that sends can leave
+        /// a playlist indeterminate.
         sends: bool,
+        /// Why an edit runs in shadow instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_sent: Option<String>,
         at: String,
         what: String,
         edit: MusicEdit,
@@ -405,7 +543,28 @@ pub enum JournalLine {
         /// The Apple Events it cost, probes included.
         #[serde(default)]
         reads: u64,
+        /// Written just before the event is sent: a [`JournalLine::Sent`]
+        /// line follows once Music has been read back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent: Option<Pending>,
     },
+    /// A sent event, after it: Music's answer and the read-back.
+    Sent {
+        request: String,
+        n: usize,
+        answer: Result<String, String>,
+        /// Whether Music shows the event: None when the read-back shows
+        /// neither it nor Music unchanged.
+        applied: Option<bool>,
+        /// What the read-back found, or why it does not match the edit.
+        read_back: Result<String, String>,
+        at: String,
+        /// From the send to the end of the read-back.
+        ms: u64,
+    },
+    /// The person said they had checked Music (*I've Checked It*): edits
+    /// that ended indeterminate before this line no longer hold anything.
+    Checked { at: String },
     End {
         request: String,
         outcome: EndOutcome,
@@ -426,10 +585,26 @@ pub enum JournalLine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum EndOutcome {
-    /// Every event was checked (shadow: and none sent).
+    /// Every event was checked (shadow: and none sent), or sent and checked.
     Completed,
-    /// Stopped before event `at` (1-based), for `reason`.
+    /// Stopped before event `at` (1-based), for `reason`, with nothing sent.
     Refused { at: usize, reason: String },
+    /// A clean stop before event `at`, after sending the ones before it,
+    /// each read back as meant (§9.13 item 4b).
+    Stopped { at: usize, reason: String },
+    /// Event `at` was sent and Music's state after it is not the one meant,
+    /// or unknown (§9.13 item 4c).
+    Indeterminate { at: usize, reason: String },
+    /// Cut off before its end (rbxport quit, say); closed when the person
+    /// said they had checked Music.
+    CutOff,
+}
+
+/// An event line written just before its event is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Pending {
+    Pending,
 }
 
 /// The journal's format version.
@@ -445,6 +620,20 @@ pub struct PlaylistState {
     pub parent: Option<u64>,
     #[serde(with = "hex_list")]
     pub entries: Vec<u64>,
+}
+
+impl PlaylistState {
+    /// The touched playlists as rbxport's read names them and Music's holds them.
+    fn of(touched: &[u64], names: &HashMap<u64, &MusicPlaylist>, ids: &Ids) -> Vec<Self> {
+        touched
+            .iter()
+            .filter_map(|pid| {
+                let p = names.get(pid)?;
+                let entries = ids.entries.get(pid).map(|e| e.iter().map(|(_, t)| *t).collect()).unwrap_or_default();
+                Some(Self { id: *pid, name: p.name.clone(), parent: p.parent, entries })
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,12 +688,21 @@ impl Journal {
     /// outcome is unknown until read again (§8a item 5). A shadow begin
     /// with no end sent nothing and is not one of them.
     pub fn unfinished_sends(&self) -> AppResult<Vec<(String, Vec<u64>)>> {
+        Ok(self.unchecked()?.into_iter().filter(|u| u.cut_off).map(|u| (u.request, u.touched.into_iter().map(|(id, _)| id).collect())).collect())
+    }
+
+    /// Sending edits the person has yet to check in Music: those cut off
+    /// before their end line, and those that ended indeterminate since the
+    /// last [`JournalLine::Checked`]. The journal is the durable record of
+    /// holds, so a store that could not be saved loses none (§9.13 item 4c).
+    pub fn unchecked(&self) -> AppResult<Vec<Unchecked>> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(AppError::new(ErrorKind::NotFound, "rbxport's Music journal could not be read.").with_detail(e.to_string())),
         };
-        let mut open: Vec<(String, Vec<u64>)> = Vec::new();
+        let mut open: Vec<Unchecked> = Vec::new();
+        let mut ended: Vec<Unchecked> = Vec::new();
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         for (at, raw) in lines.iter().enumerate() {
             let line = match serde_json::from_str::<JournalLine>(raw) {
@@ -518,13 +716,35 @@ impl Journal {
                 }
             };
             match line {
-                JournalLine::Begin { request, sends: true, edit, .. } => open.push((request, edit.touched())),
-                JournalLine::End { request, .. } => open.retain(|(r, _)| *r != request),
+                JournalLine::Begin { request, sends: true, edit, state, .. } => {
+                    let name = |id: u64| state.iter().find(|p| p.id == id).map_or_else(|| hex(id), |p| p.name.clone());
+                    open.push(Unchecked { request, touched: edit.touched().into_iter().map(|id| (id, name(id))).collect(), cut_off: true });
+                }
+                JournalLine::End { request, outcome, .. } => {
+                    if let Some(at) = open.iter().position(|u| u.request == request) {
+                        let edit = open.remove(at);
+                        if matches!(outcome, EndOutcome::Indeterminate { .. }) {
+                            ended.push(Unchecked { cut_off: false, ..edit });
+                        }
+                    }
+                }
+                JournalLine::Checked { .. } => ended.clear(),
                 _ => {}
             }
         }
-        Ok(open)
+        ended.extend(open);
+        Ok(ended)
     }
+}
+
+/// A sending edit the person has yet to check in Music.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    pub request: String,
+    /// What it touched, with the names Music had for them.
+    pub touched: Vec<(u64, String)>,
+    /// Cut off before its end line; otherwise it ended indeterminate.
+    pub cut_off: bool,
 }
 
 fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
@@ -631,9 +851,22 @@ pub trait Env {
     fn music(&self) -> &dyn Music;
     /// The latest iTunesLibrary read.
     fn snapshot(&self) -> std::sync::Arc<MusicSnapshot>;
-    /// The Music version and macOS build are the tested ones, and the open
-    /// library is the one recorded (§9.2 step 2).
+    /// The open library is the one recorded (§9.2 step 2).
     fn gate(&self, identity: Option<&Identity>) -> Result<(), String>;
+    /// The running Music's version and the macOS build, if known.
+    fn version(&self) -> Option<MusicVersion>;
+    /// Sends one checked change to Music: the only way an edit reaches it.
+    fn send(&self, change: &CheckedChange<'_>) -> AppResult<Desc>;
+    /// Stop was pressed during this edit.
+    fn stop_requested(&self) -> bool;
+    /// Saves holds, a suspension or a version taken off at once, before the
+    /// edit goes on (§9.13 item 4c).
+    fn persist(&self, link: &LinkStore) -> Result<(), String>;
+    /// `done` of an edit's `total` events were sent and read back as meant;
+    /// the shrink detector should now expect the target at `expect`.
+    fn sent(&self, done: usize, total: usize, expect: Option<Expectation>);
+    /// The newest Music backup set, for the banner after a hard-rule trip.
+    fn newest_backup(&self) -> Option<String>;
     /// A Matched Music backup of `identity`'s library from this session and
     /// within `within`, taking one if there is none. How long it waited for
     /// a backup already in progress.
@@ -679,8 +912,18 @@ pub struct EventReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Verdict {
-    /// Shadow: every event was checked; nothing was sent.
-    Checked { sound: bool },
+    /// Shadow: every event was checked; nothing was sent, for `not_sent`.
+    #[serde(rename_all = "camelCase")]
+    Checked { sound: bool, not_sent: String },
+    /// Every event was sent, and each read back as meant.
+    Sent { events: usize },
+    /// A clean stop after `done` of `total` events, each read back as meant;
+    /// `by_you` when Stop was pressed.
+    #[serde(rename_all = "camelCase")]
+    Stopped { done: usize, total: usize, reason: String, by_you: bool },
+    /// Music's state after event `done` is not the one meant, or unknown:
+    /// its playlists are held and sending is suspended.
+    Indeterminate { done: usize, total: usize, reason: String },
     /// The edit stopped at a check, before anything would be sent.
     Refused { reason: String },
     /// The person must confirm `count` first.
@@ -697,6 +940,18 @@ pub struct Report {
     pub events: Vec<EventReport>,
     /// Where the journal is, for Show Log.
     pub journal: String,
+}
+
+/// A sent Append or Remove the shrink detector expects to see (§9.13
+/// item 5): judged against Music's own read-back, not the snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expectation {
+    pub playlist: u64,
+    pub before: u64,
+    pub after: u64,
+    /// The entry ids `duplicate` answered, for the re-reads (P4b-2).
+    pub added: Vec<i64>,
+    pub at: Instant,
 }
 
 struct Run<'a> {
@@ -789,6 +1044,25 @@ impl Env for Counted<'_> {
     fn gate(&self, identity: Option<&Identity>) -> Result<(), String> {
         self.env.gate(identity)
     }
+    fn version(&self) -> Option<MusicVersion> {
+        self.env.version()
+    }
+    fn send(&self, change: &CheckedChange<'_>) -> AppResult<Desc> {
+        self.music.reads.set(self.music.reads.get() + 1);
+        self.env.send(change)
+    }
+    fn stop_requested(&self) -> bool {
+        self.env.stop_requested()
+    }
+    fn persist(&self, link: &LinkStore) -> Result<(), String> {
+        self.env.persist(link)
+    }
+    fn sent(&self, done: usize, total: usize, expect: Option<Expectation>) {
+        self.env.sent(done, total, expect);
+    }
+    fn newest_backup(&self) -> Option<String> {
+        self.env.newest_backup()
+    }
     fn backup(&self, within: Duration, identity: &Identity) -> Result<Duration, String> {
         self.env.backup(within, identity)
     }
@@ -814,7 +1088,9 @@ fn removal_needs_confirmation(removed: u64, total: u64) -> bool {
     removed > (total / 10).max(20)
 }
 
-/// Takes one edit through §9.2's steps and journals it. Nothing is sent.
+/// Takes one edit through §9.2's steps and journals it. It is sent, one
+/// event at a time with §9.13's checks, only when [`not_sent`] finds no
+/// reason against it; otherwise it runs in shadow and nothing is sent.
 pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &EditRequest) -> Report {
     // Every Apple Event from here is counted. The gate's library identity
     // read goes to Music directly and is not.
@@ -828,7 +1104,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     let mut run = Run {
         report: Report {
             what: edit.describe(&name),
-            verdict: Verdict::Checked { sound: false },
+            verdict: Verdict::Checked { sound: false, not_sent: String::new() },
             checks: Vec::new(),
             events: Vec::new(),
             journal: journal.path().to_string_lossy().into_owned(),
@@ -850,13 +1126,14 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     if link.requests.iter().any(|r| *r == request.request) {
         return run.refuse("repeat", "This edit was already handled.");
     }
-    run.pass("mode", "shadow: checked and logged, never sent");
+    run.pass("mode", "editing on: sent only where Send edits is on");
 
-    // 2. Version and library. In shadow a failure is reported and the
-    // remaining checks still run, so the log shows everything.
-    match env.gate(link.identity.as_ref()) {
-        Ok(()) => run.pass("music", "tested Music version, and the linked library"),
-        Err(reason) => run.fail("music", reason),
+    // 2. The library. A failure is reported and the remaining checks still
+    // run, so the log shows everything; it always stops the edit being sent.
+    let gate = env.gate(link.identity.as_ref());
+    match &gate {
+        Ok(()) => run.pass("music", "the linked library"),
+        Err(reason) => run.fail("music", reason.clone()),
     }
     run.journalled = true;
 
@@ -870,9 +1147,12 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     }
     run.pass("target", "ticked, and a playlist or folder rbxport may edit");
 
-    // 4. Shrink lock.
+    // 4. Shrink lock, and holds (§9.13 item 4c).
     if let Some(locked) = edit.touched().into_iter().find(|id| env.shrink_locked(*id)) {
         return run.refuse("shrink", format!("{} lost many tracks in Music recently. Check it, then choose That Was Me.", name(locked)));
+    }
+    if let Some(hold) = edit.touched().into_iter().find_map(|id| link.hold_on(id)) {
+        return run.refuse("hold", format!("{} is on hold: {} Check it in Music, then choose I've Checked It.", name(hold.id), hold.reason));
     }
 
     // 5. S8, from what the window showed.
@@ -913,17 +1193,8 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected) {
         return run.refuse("music state", format!("{reason}. The edit wasn't applied."));
     }
-    if let MusicEdit::Append { tracks, .. } = edit {
-        for track in tracks {
-            let status = ids.tracks.get(track).ok_or("not found").and_then(|id| {
-                music_shadow::read_cloud_status(env.music(), &facts, *id).map_err(|_| "unreadable")
-            });
-            match status {
-                Ok(code) if SETTLED.contains(&code) => {}
-                Ok(code) => return run.refuse("icloud", format!("Waiting for iCloud: a track is {} in iCloud.", crate::music_firewall::show(code))),
-                Err(why) => return run.refuse("icloud", format!("A track's iCloud status is {why}.")),
-            }
-        }
+    if let Err(reason) = cloud_check(env.music(), &facts, &ids, edit.tracks()) {
+        return run.refuse("icloud", reason);
     }
     run.pass("music state", "Music holds what rbxport showed");
 
@@ -939,20 +1210,16 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         Ok(steps) => steps,
         Err(reason) => return run.refuse("music state", reason),
     };
-    let state = edit
-        .touched()
-        .into_iter()
-        .filter_map(|pid| {
-            let p = names.get(&pid)?;
-            Some(PlaylistState { id: pid, name: p.name.clone(), parent: p.parent, entries: ids.entries.get(&pid).map(|e| e.iter().map(|(_, t)| *t).collect()).unwrap_or_default() })
-        })
-        .collect();
+    let state = PlaylistState::of(&edit.touched(), &names, &ids);
+    // The send decision (§9.13 item 1), once, here.
+    let not_sent = not_sent(edit, link, &snapshot, env.version().as_ref(), gate.is_ok(), &name);
     link.remember(&request.request);
     let begin = JournalLine::Begin {
         v: JOURNAL_VERSION,
         request: request.request.clone(),
         mode: link.mode,
-        sends: false,
+        sends: not_sent.is_none(),
+        not_sent: not_sent.clone(),
         checks: run.report.checks.clone(),
         at: rbl_core::time::now(),
         what: run.report.what.clone(),
@@ -963,7 +1230,15 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     if let Err(e) = run.journal.write(&begin) {
         return run.refuse("journal", e.full_message());
     }
-    let outcome = events(env, &mut run, request, &known, &steps, (facts, ids, read_at));
+    let first = (facts, ids, read_at);
+    let outcome = match &not_sent {
+        None => {
+            let plain = |id: u64| names.get(&id).map_or_else(|| hex(id), |p| p.name.clone());
+            let mut sending = Sending { link, plain: &plain, quoted: &name, progress: Progress::default() };
+            send_events(env, &mut run, request, &mut sending, known, &steps, first)
+        }
+        Some(_) => events(env, &mut run, request, &known, &steps, first),
+    };
     let end = JournalLine::End {
         request: request.request.clone(),
         outcome: outcome.clone(),
@@ -974,18 +1249,118 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     // The end line says it all from here: no separate refusal line.
     run.journalled = false;
     if let Err(e) = run.journal.write(&end) {
-        return run.refuse("journal", e.full_message());
+        if not_sent.is_some() {
+            return run.refuse("journal", e.full_message());
+        }
+        // Events were sent: the window must hear what happened to them. The
+        // begin line with no end suspends sending at the next start.
+        tracing::error!(target: "music_link", "a sent edit's end could not be journalled: {}", e.full_message());
     }
-    if let EndOutcome::Refused { reason, .. } = outcome {
-        return run.refuse("events", reason);
+    match verdict(outcome, not_sent, steps.len(), &run.report) {
+        Ok(verdict) => {
+            run.report.verdict = verdict;
+            run.report
+        }
+        Err(reason) => run.refuse("events", reason),
     }
-    let sound = run.report.checks.iter().all(|c| c.passed) && run.report.events.iter().all(|e| e.check.is_ok() && e.outcome != EventOutcome::Mismatch);
-    run.report.verdict = Verdict::Checked { sound };
-    run.report
 }
 
-/// Statuses after which iCloud knows a track (S14).
-const SETTLED: [Code; 4] = [*b"kPur", *b"kMat", *b"kUpl", *b"kSub"];
+/// The window's verdict on an edit whose events ended in `outcome`, or why
+/// it was refused before anything was sent.
+fn verdict(outcome: EndOutcome, not_sent: Option<String>, total: usize, report: &Report) -> Result<Verdict, String> {
+    Ok(match (outcome, not_sent) {
+        (EndOutcome::Refused { reason, .. }, _) => return Err(reason),
+        (EndOutcome::CutOff, _) => return Err("The edit was cut off.".into()),
+        (EndOutcome::Completed, None) => Verdict::Sent { events: total },
+        (EndOutcome::Completed, Some(not_sent)) => {
+            let sound = report.checks.iter().all(|c| c.passed) && report.events.iter().all(|e| e.check.is_ok() && e.outcome != EventOutcome::Mismatch);
+            Verdict::Checked { sound, not_sent }
+        }
+        (EndOutcome::Stopped { at, reason }, _) => Verdict::Stopped { done: at - 1, total, by_you: reason == STOP_PRESSED, reason },
+        (EndOutcome::Indeterminate { at, reason }, _) => Verdict::Indeterminate { done: at, total, reason },
+    })
+}
+
+/// S14 for every track an Append adds: its iCloud status allows it.
+fn cloud_check(music: &dyn Music, facts: &Facts, ids: &Ids, tracks: &[u64]) -> Result<(), String> {
+    for track in tracks {
+        let status = ids.tracks.get(track).ok_or("not found").and_then(|id| music_shadow::read_cloud_status(music, facts, *id).map_err(|_| "unreadable"));
+        match status {
+            Ok(code) => may_add(code)?,
+            Err(why) => return Err(format!("A track's iCloud status is {why}.")),
+        }
+    }
+    Ok(())
+}
+
+/// Why an edit stopped when Stop was pressed.
+const STOP_PRESSED: &str = "You pressed Stop.";
+
+/// S14 (§9.13 item 7): whether a track with this iCloud status may be added
+/// to a playlist. Only a settled status may; a pending one waits; every
+/// other status, listed or not, is refused, so iCloud does not later drop
+/// the entry.
+fn may_add(status: Code) -> Result<(), String> {
+    const SETTLED: [Code; 4] = [*b"kPur", *b"kMat", *b"kUpl", *b"kSub"];
+    // Music 1.5.6 has no "waiting" status.
+    const PENDING: [(Code, &str); 2] = [(*b"kUnk", "unknown"), (*b"kUpP", "not uploaded")];
+    // "Not uploaded" may never change: say so rather than promise it will.
+    const FINAL: [(Code, &str); 6] = [
+        (*b"kRej", "ineligible"),
+        (*b"kRem", "removed"),
+        (*b"kErr", "error"),
+        (*b"kDup", "duplicate"),
+        (*b"kRev", "no longer available"),
+        (*b"kPrR", "prerelease"),
+    ];
+    let named = |list: &[(Code, &'static str)]| list.iter().find(|(c, _)| *c == status).map(|(_, n)| *n);
+    if SETTLED.contains(&status) {
+        Ok(())
+    } else if let Some(name) = named(&PENDING) {
+        Err(format!("Waiting for iCloud: a track is {name} in iCloud. It may stay that way; check the track in Music, and try again once iCloud has it."))
+    } else if let Some(name) = named(&FINAL) {
+        Err(format!("This track can't be added: iCloud lists it as {name}, and might drop it from the playlist."))
+    } else {
+        Err(format!("This track can't be added: iCloud gives it the status \"{}\".", crate::music_firewall::show(status)))
+    }
+}
+
+/// Why an edit runs in shadow instead of being sent (§9.13 item 1), or None
+/// when it is sent. Mode (i) was checked first: a read-only link refuses.
+fn not_sent(
+    edit: &MusicEdit,
+    link: &LinkStore,
+    snapshot: &MusicSnapshot,
+    version: Option<&MusicVersion>,
+    gate_passed: bool,
+    name: &dyn Fn(u64) -> String,
+) -> Option<String> {
+    // (ii) Deletes are never sent in P4b, whatever the switches say.
+    if matches!(edit, MusicEdit::DeletePlaylist { .. } | MusicEdit::DeleteFolder { .. }) {
+        return Some("deleting isn't sent to Music yet".into());
+    }
+    // (iii) Every object it touches is switched on; a Create at the top by
+    // the top level's own switch.
+    if matches!(edit, MusicEdit::CreatePlaylist { parent: None, .. } | MusicEdit::CreateFolder { parent: None, .. }) && !link.send_top {
+        return Some("Send edits is off for the top level".into());
+    }
+    let sending = link.sending(snapshot);
+    if let Some(off) = edit.touched().into_iter().find(|id| !sending.contains(id)) {
+        return Some(format!("Send edits is off for {}", name(off)));
+    }
+    // (iv) This Music and macOS have passed.
+    match version {
+        Some(v) if link.passed.0.contains(v) => {}
+        Some(v) => return Some(format!("check first: Music {} on macOS {} has not passed a check (the check comes in a later update)", v.music, v.os)),
+        None => return Some("check first: Music's version could not be read".into()),
+    }
+    // (v) The library check passed.
+    if !gate_passed {
+        return Some("the library check failed".into());
+    }
+    // (vi) Sending is not suspended.
+    link.suspended.as_ref().map(|s| format!("sending is suspended: {}", s.reason))
+}
 
 
 /// The kind each edit acts on, and the state it must carry, checked against
@@ -1279,12 +1654,7 @@ fn events(
     first: (Facts, Ids, Instant),
 ) -> EndOutcome {
     let edit = &request.edit;
-    // A Create names its parent as its target; its events act on no
-    // existing playlist, so nothing is applied to one (kept explicit).
-    let target = match edit {
-        MusicEdit::CreatePlaylist { .. } | MusicEdit::CreateFolder { .. } => None,
-        other => other.target(),
-    };
+    let target = event_target(edit);
     let mut seen = HashSet::new();
     let mut applied: Vec<Step> = Vec::new();
     let mut next = 0;
@@ -1355,6 +1725,7 @@ fn events(
                 at: rbl_core::time::now(),
                 ms,
                 reads,
+                sent: None,
             };
             if let Err(e) = run.journal.write(&line) {
                 return refused(next, e.full_message());
@@ -1377,11 +1748,519 @@ fn events(
     EndOutcome::Completed
 }
 
+// ---------------------------------------------------------------- sending (§9.13)
+
+/// The playlist or folder an edit's events act on: a Create's events act on
+/// no existing one, so None for it.
+fn event_target(edit: &MusicEdit) -> Option<u64> {
+    match edit {
+        MusicEdit::CreatePlaylist { .. } | MusicEdit::CreateFolder { .. } => None,
+        other => other.target(),
+    }
+}
+
+/// The track a step adds, for the facts it needs.
+fn step_tracks(step: Option<&Step>) -> Vec<u64> {
+    match step {
+        Some(Step::Append { track }) => vec![*track],
+        _ => Vec::new(),
+    }
+}
+
+/// What a sending edit needs beyond the run: the store its holds and
+/// Creates go in, and names for them.
+struct Sending<'a> {
+    link: &'a mut LinkStore,
+    /// A playlist's name as Music has it, for a hold.
+    plain: &'a dyn Fn(u64) -> String,
+    /// In quotes, for a sentence.
+    quoted: &'a dyn Fn(u64) -> String,
+    progress: Progress,
+}
+
+impl Sending<'_> {
+    /// Records an event read back as meant: the target's count for the
+    /// shrink detector, and what a Create made, which joins the ticks and
+    /// the send set at once and is recorded for undo. Answers the target's
+    /// entries as read back.
+    fn verified(&mut self, step: &Step, target: Option<u64>, before: &Ids, back: &ReadBack) -> Option<Vec<(i64, u64)>> {
+        if let Some(made) = back.made {
+            let link = &mut *self.link;
+            // Made in a folder, it is ticked and switched on through it; at
+            // the top level it gets its own tick and switch.
+            if matches!(step, Step::Make { parent: None, .. }) && !link.ticks.contains(&made) {
+                link.ticks.push(made);
+                link.send.insert(made);
+            }
+            link.created.push(made);
+        }
+        let ((_, read, _), pid) = (back.next.as_ref()?, target?);
+        let entries = read.entries.get(&pid).cloned().unwrap_or_default();
+        let progress = &mut self.progress;
+        if progress.playlist.is_none() {
+            let count = before.entries.get(&pid).map_or(0, Vec::len);
+            *progress = Progress { playlist: Some(pid), before: count as u64, ..Progress::default() };
+        }
+        progress.after = entries.len() as u64;
+        progress.added.extend(back.added);
+        Some(entries)
+    }
+}
+
+/// Facts for a sending edit's next event when the last read has aged: Music
+/// must still hold what the last read-back showed (`state`), or, before the
+/// first event, what the window showed. A difference is a clean stop.
+fn read_again(
+    env: &dyn Env,
+    request: &EditRequest,
+    step: &Step,
+    known: &Known,
+    state: Option<&[(i64, u64)]>,
+    quoted: &dyn Fn(u64) -> String,
+) -> Result<(Facts, Ids, Instant), String> {
+    let target = event_target(&request.edit);
+    let at = env.now();
+    let (facts, ids) = music_shadow::read_facts(env.music(), &request.edit.touched(), &step_tracks(Some(step)), known).map_err(|e| e.full_message())?;
+    let same = match (state, target) {
+        (Some(entries), Some(pid)) => ids.entries.get(&pid).is_some_and(|now| now == entries),
+        _ => compare(env.music(), &facts, &ids, &request.expected).is_ok(),
+    };
+    if !same {
+        let what = target.map_or_else(|| "Music".into(), quoted);
+        return Err(format!("{what} changed in Music during the edit."));
+    }
+    Ok((facts, ids, at))
+}
+
+/// The target's count across the Appends or Removes read back as meant.
+#[derive(Default)]
+struct Progress {
+    playlist: Option<u64>,
+    before: u64,
+    after: u64,
+    added: Vec<i64>,
+}
+
+impl Progress {
+    fn expectation(&self, at: Instant) -> Option<Expectation> {
+        Some(Expectation { playlist: self.playlist?, before: self.before, after: self.after, added: self.added.clone(), at })
+    }
+}
+
+/// The hard rule's baseline, read just before an event is sent.
+struct Baseline {
+    /// Tracks in the library.
+    library: u64,
+    /// A Remove's track, when the library held it: it must still after.
+    removed: Option<u64>,
+    /// Every playlist with its parent, before a Create.
+    tree: Option<Vec<LiveNode>>,
+}
+
+fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> AppResult<Baseline> {
+    let library = music_shadow::read_library_count(music, facts)?;
+    let removed = match step {
+        Step::Remove { entry } => {
+            let track = target.and_then(|t| ids.entries.get(&t)).and_then(|es| es.iter().find(|(e, _)| e == entry)).map(|(_, t)| *t);
+            match track {
+                // An entry that was never a library track (an Apple Music
+                // song not added to the library) is not checked.
+                Some(track) if music_shadow::in_library(music, facts, track)? => Some(track),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let tree = match (step, &ids.tree) {
+        (Step::Make { .. }, Some(tree)) => Some(tree.clone()),
+        (Step::Make { .. }, None) => Some(music_shadow::read_tree(music, facts)?),
+        _ => None,
+    };
+    Ok(Baseline { library, removed, tree })
+}
+
+/// The hard rule across one sent event (§9.13 item 3.8): the library lost
+/// no track, and a removed track it held is still there.
+enum HardRule {
+    Kept,
+    /// It could not be read: the outcome is unknown.
+    Unread(String),
+    /// Broken. When the removed track itself is gone from the library,
+    /// this Music version is no longer trusted (`version_off`); a smaller
+    /// library alone could be another device's delete landing meanwhile.
+    Broken { why: String, version_off: bool },
+}
+
+fn hard_rule(music: &dyn Music, facts: &Facts, base: &Baseline, title: &str) -> HardRule {
+    let unread = |e: AppError| HardRule::Unread(format!("The library could not be checked after the event: {}", e.full_message()));
+    let after = match music_shadow::read_library_count(music, facts) {
+        Ok(n) => n,
+        Err(e) => return unread(e),
+    };
+    if after < base.library {
+        return HardRule::Broken {
+            why: format!("Your library has {} after the event.", count(base.library - after, "track fewer", "tracks fewer")),
+            version_off: false,
+        };
+    }
+    match base.removed.map(|track| music_shadow::in_library(music, facts, track)) {
+        Some(Ok(false)) => HardRule::Broken { why: format!("{title} is no longer in your library after it was removed from a playlist."), version_off: true },
+        Some(Err(e)) => unread(e),
+        Some(Ok(true)) | None => HardRule::Kept,
+    }
+}
+
+/// A sent event, as Music shows it afterwards (§9.13 item 3.7).
+struct ReadBack {
+    /// Whether Music shows the event; None when it shows neither the event
+    /// nor its state before.
+    applied: Option<bool>,
+    /// What was read, or why it is not exactly the edit.
+    found: Result<String, String>,
+    /// The read, as the next event's facts.
+    next: Option<(Facts, Ids, Instant)>,
+    /// The entry an Append made, as `duplicate` answered and Music shows.
+    added: Option<i64>,
+    /// What a Create made.
+    made: Option<u64>,
+}
+
+impl ReadBack {
+    fn failed(applied: Option<bool>, why: String) -> Self {
+        Self { applied, found: Err(why), next: None, added: None, made: None }
+    }
+
+    /// A single-event edit's read-back: as meant only when Music `shows` the
+    /// edit and answered it without an error.
+    fn settle(shows: bool, applied: Option<bool>, found: String, answer_error: Option<String>, made: Option<u64>) -> Self {
+        match (shows, answer_error) {
+            (true, None) => Self { applied, found: Ok(found), next: None, added: None, made },
+            (true, Some(why)) => Self::failed(applied, why),
+            (false, _) => Self::failed(applied, format!("Music shows {found}, not the edit.")),
+        }
+    }
+}
+
+/// The entry id a `duplicate` answered, `file track id N of user playlist
+/// id P …`, when P is `playlist`.
+fn answered_id(answer: &Desc, playlist: i64) -> Option<i64> {
+    let id_of = |desc: &Desc| match desc {
+        Desc::Object(spec) => match spec.key {
+            Desc::Int(id) => Some((id, spec.container.clone())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (entry, container) = id_of(answer)?;
+    (id_of(&container)?.0 == playlist).then_some(entry)
+}
+
+/// Reads back what one sent event did. Only the event's own target is read;
+/// nothing is set against the pre-edit iTunesLibrary read (`known` has
+/// every verified event applied).
+#[allow(clippy::too_many_arguments, reason = "one event's whole context")]
+fn read_back(
+    env: &dyn Env,
+    step: &Step,
+    target: Option<u64>,
+    (facts, ids): (&Facts, &Ids),
+    answer: &AppResult<Desc>,
+    known: &Known,
+    next_step: Option<&Step>,
+    base: &Baseline,
+    expected: &[Expected],
+) -> ReadBack {
+    let music = env.music();
+    let answer_error = answer.as_ref().err().map(|e| format!("Music answered the event with an error: {}", e.full_message()));
+    let unread = |e: AppError| ReadBack::failed(None, format!("Music could not be read back: {}", e.full_message()));
+    let place = |name: &str, parent: Option<u64>| format!("\"{name}\" in {}", parent.map_or_else(|| "the top level".into(), hex));
+    let (old_name, old_parent) = match expected.first() {
+        Some(Expected::Playlist { name, parent, .. } | Expected::Folder { name, parent, .. }) => (name.as_str(), *parent),
+        _ => ("", None),
+    };
+    match step {
+        Step::Append { .. } | Step::Remove { .. } => {
+            let Some(pid) = target else { return ReadBack::failed(None, "The edit names no playlist.".into()) };
+            let before = ids.entries.get(&pid).cloned().unwrap_or_default();
+            let at = env.now();
+            // The next event's track is read with it, saving a read; if that
+            // track is what fails (iCloud dropped it), the event is still
+            // judged, and the next one reads its own facts.
+            let (facts, ids) = match music_shadow::read_facts(music, &[pid], &step_tracks(next_step), known)
+                .or_else(|_| music_shadow::read_facts(music, &[pid], &[], known))
+            {
+                Ok(read) => read,
+                Err(e) => return unread(e),
+            };
+            let now = ids.entries.get(&pid).cloned().unwrap_or_default();
+            let (shows, problem, added) = match step {
+                Step::Append { track } => {
+                    let last = now.last().copied();
+                    let shows = now.len() == before.len() + 1 && now.starts_with(&before) && last.is_some_and(|(_, t)| t == *track);
+                    let answered = answer.as_ref().ok().and_then(|a| answered_id(a, *ids.playlists.get(&pid)?));
+                    let problem = if !shows {
+                        Some(format!("The playlist has {} after one was added to its {}, or its new last entry is not that song.", count(now.len() as u64, "entry", "entries"), before.len()))
+                    } else if answer_error.is_none() && answered != last.map(|(e, _)| e) {
+                        Some(format!("Music answered entry {answered:?}, but the new last entry is {:?}.", last.map(|(e, _)| e)))
+                    } else {
+                        answer_error.clone()
+                    };
+                    (shows, problem, last.map(|(e, _)| e))
+                }
+                Step::Remove { entry } => {
+                    let meant: Vec<(i64, u64)> = before.iter().copied().filter(|(e, _)| e != entry).collect();
+                    let shows = meant.len() + 1 == before.len() && now == meant;
+                    let problem = if shows { answer_error.clone() } else {
+                        Some(format!("The playlist has {} after one of its {} was removed, or not exactly that entry went.", count(now.len() as u64, "entry", "entries"), before.len()))
+                    };
+                    (shows, problem, None)
+                }
+                _ => unreachable!("only Append and Remove reach here"),
+            };
+            let applied = if shows { Some(true) } else if now == before { Some(false) } else { None };
+            let found = format!("{} entries, {} before", now.len(), before.len());
+            match problem {
+                Some(why) => ReadBack::failed(applied, why),
+                None => ReadBack { applied, found: Ok(found), next: Some((facts, ids, at)), added, made: None },
+            }
+        }
+        Step::Rename { .. } | Step::MoveInto { .. } => {
+            let Some(id) = target.and_then(|t| ids.playlists.get(&t)) else { return ReadBack::failed(None, "The edit names no playlist.".into()) };
+            let (name, parent) = match music_shadow::read_name_and_parent(music, facts, *id) {
+                Ok(read) => read,
+                Err(e) => return unread(e),
+            };
+            let (shows, applied) = match step {
+                Step::MoveInto { folder } => {
+                    let moved = parent == Some(*folder);
+                    (moved && same_name(&name, old_name), if moved { Some(true) } else if parent == old_parent { Some(false) } else { None })
+                }
+                Step::Rename { name: new, .. } => {
+                    let renamed = same_name(&name, new);
+                    (renamed && parent == old_parent, if renamed { Some(true) } else if same_name(&name, old_name) { Some(false) } else { None })
+                }
+                _ => unreachable!("only Rename and Move reach here"),
+            };
+            ReadBack::settle(shows, applied, place(&name, parent), answer_error, None)
+        }
+        Step::Make { class, name, parent } => {
+            let before: HashSet<u64> = base.tree.iter().flatten().map(|n| n.pid).collect();
+            let tree = match music_shadow::read_tree(music, facts) {
+                Ok(tree) => tree,
+                Err(e) => return unread(e),
+            };
+            let new: Vec<&LiveNode> = tree.iter().filter(|n| !before.contains(&n.pid)).collect();
+            let made = match answer {
+                Ok(desc @ Desc::Object(_)) => music_shadow::read_made(music, facts, desc).ok(),
+                _ => None,
+            };
+            let one = match new.as_slice() {
+                [node] if node.parent == *parent && node.class == *class => Some(node.pid),
+                _ => None,
+            };
+            let shows = one.is_some() && made.as_ref().is_some_and(|(pid, made)| Some(*pid) == one && same_name(made, name));
+            let applied = if new.is_empty() { Some(false) } else if shows { Some(true) } else { None };
+            let found = format!("{} new: {}", new.len(), new.iter().map(|n| format!("{} in {}", hex(n.pid), n.parent.map_or_else(|| "the top level".into(), hex))).collect::<Vec<_>>().join(", "));
+            ReadBack::settle(shows, applied, found, answer_error, one)
+        }
+        Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder => ReadBack::failed(None, "Deletes are never sent.".into()),
+    }
+}
+
+/// Holds every playlist the edit touched (a Create at the top touches none:
+/// the suspension covers it), suspends sending, and saves both at once
+/// (§9.13 item 4c). A hard-rule trip also takes this Music version off the
+/// passed list, so the canary must run again.
+fn hold_and_suspend(env: &dyn Env, sending: &mut Sending<'_>, edit: &MusicEdit, reason: &str, broken: bool) {
+    let link = &mut *sending.link;
+    link.hold(edit.touched(), sending.plain, reason);
+    if broken {
+        if let Some(version) = env.version() {
+            link.passed.0.retain(|v| *v != version);
+        }
+    }
+    if let Err(e) = env.persist(link) {
+        tracing::error!(target: "music_link", "a hold could not be saved: {e}");
+    }
+}
+
+/// How a sending edit's planned event checked out, and why it may not be
+/// sent: a firewall refusal, a probe Mismatch, or an Unverified probe other
+/// than the library playlist an Append's track is named through.
+fn judge(planned: &music_shadow::Planned) -> (EventOutcome, Option<String>) {
+    let probes = |o: Outcome, library: bool| planned.probes.iter().any(|p| p.outcome() == o && (library || !p.library));
+    match &planned.check {
+        Err(refusal) => (EventOutcome::Mismatch, Some(format!("The firewall refused an event: {refusal}"))),
+        Ok(()) if probes(Outcome::Mismatch, true) => (EventOutcome::Mismatch, Some("Something an event names is not what rbxport meant in Music.".into())),
+        Ok(()) if probes(Outcome::Unverified, false) => (EventOutcome::Unverified, Some("Music did not confirm what an event names.".into())),
+        Ok(()) => (EventOutcome::Matched, None),
+    }
+}
+
+/// §9.13 item 3: each event planned against Music as it is now, sent alone,
+/// read back, and held to the hard rule. Answers the end line's outcome; an
+/// indeterminate one has its holds and suspension saved already.
+fn send_events(
+    env: &dyn Env,
+    run: &mut Run<'_>,
+    request: &EditRequest,
+    sending: &mut Sending<'_>,
+    mut known: Known,
+    steps: &[Step],
+    first: (Facts, Ids, Instant),
+) -> EndOutcome {
+    let edit = &request.edit;
+    let target = event_target(edit);
+    let total = steps.len();
+    let mut seen = HashSet::new();
+    let mut next = Some(first);
+    // The target's entries as the last read-back showed them; None until an
+    // event was sent, when the first is checked against `expected`.
+    let mut state: Option<Vec<(i64, u64)>> = None;
+    let mut sent = 0;
+    let halt = |sent: usize, reason: String| {
+        if sent == 0 { EndOutcome::Refused { at: 1, reason } } else { EndOutcome::Stopped { at: sent + 1, reason } }
+    };
+    let too_slow = || "Music is answering too slowly. Try again when it is idle.".to_owned();
+    while sent < total {
+        if env.paused() {
+            return halt(sent, "The iTunes link was paused.".into());
+        }
+        if env.stop_requested() {
+            return halt(sent, STOP_PRESSED.into());
+        }
+        let step = &steps[sent];
+        // Facts: the last read-back, or the precondition's read, while
+        // fresh. Otherwise read again: Music must still hold what that read
+        // showed (continuity), or what the window showed before event 1.
+        let fresh = next.take().filter(|(_, _, at)| env.now().saturating_duration_since(*at) <= FRESH);
+        let just_read = fresh.is_none();
+        let (facts, ids, read_at) = if let Some(read) = fresh {
+            read
+        } else {
+            match read_again(env, request, step, &known, state.as_deref(), sending.quoted) {
+                Ok(read) => read,
+                Err(reason) => return halt(sent, reason),
+            }
+        };
+        let age = env.now().saturating_duration_since(read_at);
+        if age > FRESH {
+            return halt(sent, too_slow());
+        }
+        env.checked_at(age);
+        let what = format!("{} ({} of {total})", run.report.what, sent + 1);
+        // Deletes are never sent in P4b-1, whatever decided this edit sends.
+        if matches!(step, Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder) {
+            return halt(sent, "Deleting isn't sent to Music yet.".into());
+        }
+        let Some(event) = build_event(step, target, &facts, &ids) else {
+            return halt(sent, "Music no longer has something this edit names.".into());
+        };
+        let (started_at, reads_before) = (env.now(), env.reads());
+        let planned = music_shadow::plan_probing(env.music(), &facts, &ids, &what, &event, &mut seen);
+        let (outcome, refusal) = judge(&planned);
+        let event_n = sent + 1;
+        let tracks: Vec<String> = planned.probes.iter().filter_map(|p| p.title().map(str::to_owned)).collect();
+        let title = tracks.first().map_or_else(|| "A track".to_owned(), |t| format!("\"{t}\""));
+        let line = |pending: Option<Pending>| JournalLine::Event {
+            request: request.request.clone(),
+            n: event_n,
+            what: what.clone(),
+            aeprint: planned.aeprint.clone(),
+            check: planned.check.clone(),
+            outcome,
+            tracks: tracks.clone(),
+            at: rbl_core::time::now(),
+            ms: ms_since(env, started_at),
+            reads: env.reads() - reads_before,
+            sent: pending,
+        };
+        if let Some(reason) = refusal {
+            if let Err(e) = run.journal.write(&line(None)) {
+                tracing::warn!(target: "music_link", "a refused event could not be journalled: {}", e.message);
+            }
+            return halt(sent, reason);
+        }
+        // The facts' age by the firewall's own bound, before and after the
+        // hard rule's baseline: a stale read is read again, and checked again.
+        let aged = || env.now().saturating_duration_since(read_at) > crate::music_firewall::MAX_FACT_AGE;
+        let base = if aged() { None } else {
+            match baseline(env.music(), step, target, &facts, &ids) {
+                Ok(base) => (!aged()).then_some(base),
+                Err(e) => return halt(sent, format!("Music's library could not be counted before the event: {}", e.full_message())),
+            }
+        };
+        let Some(base) = base else {
+            if just_read {
+                return halt(sent, too_slow());
+            }
+            continue;
+        };
+        let context = Context { facts: &facts, target: facts.process, now: Instant::now() };
+        let change = match check_change(&event, &context) {
+            Ok(change) => change,
+            Err(refusal) => return halt(sent, format!("The firewall refused an event: {refusal}")),
+        };
+        // Journal first: the line is on disk before Music gets the event.
+        if let Err(e) = run.journal.write(&line(Some(Pending::Pending))) {
+            return halt(sent, e.full_message());
+        }
+        run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check, outcome, tracks });
+        let sent_at = env.now();
+        let answer = env.send(&change);
+        sent += 1;
+        // What Music should hold now: a failed read-back ends the edit, so
+        // `known` is never needed as it was.
+        if let Some(n) = target.and_then(|t| known.entries.get_mut(&t)) {
+            match step {
+                Step::Append { .. } => *n += 1,
+                Step::Remove { .. } => *n = n.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let back = read_back(env, step, target, (&facts, &ids), &answer, &known, steps.get(sent), &base, &request.expected);
+        let rule = hard_rule(env.music(), &facts, &base, &title);
+        let line = JournalLine::Sent {
+            request: request.request.clone(),
+            n: sent,
+            answer: answer.as_ref().map(|d| format!("{d:?}")).map_err(AppError::full_message),
+            applied: back.applied,
+            read_back: back.found.clone(),
+            at: rbl_core::time::now(),
+            ms: ms_since(env, sent_at),
+        };
+        let journalled = run.journal.write(&line);
+        let failed = match (rule, &back.found) {
+            (HardRule::Broken { why, version_off }, _) => {
+                let newest = env.newest_backup().map_or_else(String::new, |set| format!(" The newest Music backup is {set}."));
+                Some((format!("{why}{newest}"), version_off))
+            }
+            (HardRule::Unread(why), _) => Some((why, false)),
+            (HardRule::Kept, Err(why)) => Some((why.clone(), false)),
+            (HardRule::Kept, Ok(_)) => None,
+        };
+        if let Some((why, broken)) = failed {
+            hold_and_suspend(env, sending, edit, &why, broken);
+            return EndOutcome::Indeterminate { at: sent, reason: why };
+        }
+        // Read back as meant.
+        if let Some(entries) = sending.verified(step, target, &ids, &back) {
+            state = Some(entries);
+        }
+        env.sent(sent, total, sending.progress.expectation(env.now()));
+        next = back.next;
+        if let Err(e) = journalled {
+            return EndOutcome::Stopped { at: sent + 1, reason: e.full_message() };
+        }
+    }
+    EndOutcome::Completed
+}
+
 // ---------------------------------------------------------------- shrink alerts
 
 /// A ticked playlist that lost many entries, or vanished, in one read
-/// (§8a item 12). It stays read-only until it recovers or the person says
-/// it was them.
+/// (§8a item 12), or never showed an edit rbxport sent (§9.13 item 5). It
+/// stays read-only until it recovers or the person says it was them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShrinkAlert {
@@ -1391,7 +2270,14 @@ pub struct ShrinkAlert {
     pub before: u64,
     /// None when the playlist is gone.
     pub after: Option<u64>,
+    /// An edit rbxport sent was never shown by a read within
+    /// [`EXPECT_FOR`]: `before` is the count it should have reached.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub never_shown: bool,
 }
+
+/// How long a sent edit's expectation stays open.
+pub const EXPECT_FOR: Duration = Duration::from_secs(120);
 
 /// Whether going from `before` to `after` entries is a shrink to alert on:
 /// more than max(20, 10 %), or more than half of a playlist of 4 or more.
@@ -1401,26 +2287,62 @@ fn shrank(before: u64, after: u64) -> bool {
 }
 
 /// Alerts raised by comparing two reads, for the ticked plain playlists.
-/// In this build nothing is sent, so there are no expected changes of
-/// rbxport's own to leave out: every shrink is someone else's.
+///
+/// A playlist rbxport sent an edit to is judged against Music's own
+/// read-back after it (`expected`), not against the read before (§9.13
+/// item 5). An expectation closes on a read of its count after, or of more
+/// after an Append (another device may have added meanwhile). iTunesLibrary
+/// lags Music, so a read anywhere from the count before to the count after
+/// is the edit part-way shown, and above it after a Remove too; these are
+/// tolerated while it is open. A cut below that alerts by the `shrank` rule
+/// against the count after. An Append still not shown after [`EXPECT_FOR`]
+/// alerts (it never closes silently); a Remove that still shows more than
+/// it should lost nothing, and closes then.
 #[must_use]
-pub fn shrink_alerts(before: &MusicSnapshot, after: &MusicSnapshot, ticked: &HashSet<u64>) -> Vec<ShrinkAlert> {
-    let now: HashMap<u64, &MusicPlaylist> = after.playlists.iter().map(|p| (p.id, p)).collect();
-    before
-        .playlists
-        .iter()
-        .filter(|p| p.kind == MusicPlaylistKind::Playlist && ticked.contains(&p.id))
-        .filter_map(|p| {
-            let was = p.items.len() as u64;
-            match now.get(&p.id) {
-                None => Some(ShrinkAlert { id: p.id, name: p.name.clone(), before: was, after: None }),
-                Some(q) if shrank(was, q.items.len() as u64) => {
-                    Some(ShrinkAlert { id: p.id, name: p.name.clone(), before: was, after: Some(q.items.len() as u64) })
+pub fn shrink_alerts(
+    before: &MusicSnapshot,
+    after: &MusicSnapshot,
+    ticked: &HashSet<u64>,
+    expected: &mut Vec<Expectation>,
+    now: Instant,
+) -> Vec<ShrinkAlert> {
+    let counts: HashMap<u64, u64> = after.playlists.iter().map(|p| (p.id, p.items.len() as u64)).collect();
+    let mut out = Vec::new();
+    for p in before.playlists.iter().filter(|p| p.kind == MusicPlaylistKind::Playlist && ticked.contains(&p.id)) {
+        let is = counts.get(&p.id).copied();
+        let alert = |before: u64| ShrinkAlert { id: p.id, name: p.name.clone(), before, after: is, never_shown: false };
+        if let Some(at) = expected.iter().position(|e| e.playlist == p.id) {
+            let e = &expected[at];
+            let grows = e.after > e.before;
+            let lowest = e.before.min(e.after);
+            match is {
+                Some(n) if n == e.after || (grows && n > e.after) => {
+                    expected.remove(at);
                 }
-                Some(_) => None,
+                Some(n) if n >= lowest || !shrank(e.after, n) => {}
+                _ => {
+                    out.push(alert(e.after));
+                    expected.remove(at);
+                }
             }
-        })
-        .collect()
+            continue;
+        }
+        let was = p.items.len() as u64;
+        if is.is_none_or(|n| shrank(was, n)) {
+            out.push(alert(was));
+        }
+    }
+    let name = |id: u64| after.playlists.iter().chain(&before.playlists).find(|p| p.id == id).map_or_else(|| hex(id), |p| p.name.clone());
+    expected.retain(|e| {
+        let open = now.saturating_duration_since(e.at) < EXPECT_FOR;
+        let is = counts.get(&e.playlist).copied();
+        let kept = e.after < e.before && is.is_some_and(|n| n >= e.after);
+        if !open && !kept {
+            out.push(ShrinkAlert { id: e.playlist, name: name(e.playlist), before: e.after, after: is, never_shown: true });
+        }
+        open
+    });
+    out
 }
 
 /// Open alerts after a read: new ones added, and any whose playlist is back
@@ -1450,17 +2372,14 @@ pub mod app {
     use serde::Serialize;
     use tauri::State;
 
-    use super::{run, update_alerts, EditRequest, Env, Identity, Journal, LinkStore, Mode, Report, ShrinkAlert, BACKUP_WITHIN};
+    use super::{run, update_alerts, EditRequest, EndOutcome, Env, Expectation, Identity, Journal, JournalLine, LinkStore, Mode, MusicVersion, Report, ShrinkAlert, Suspension, BACKUP_WITHIN};
     use super::{Refusal, Session};
+    use crate::music_firewall::{CheckedChange, Desc};
     use crate::commands::blocking;
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::itunes_link::{node_id, parse_node_id, MusicSnapshot};
     use crate::music_shadow::{Music, RealMusic};
     use crate::state::AppState;
-
-    /// The Music and macOS versions edits have been tried on (§8c item 3,
-    /// item 5): Music 1.5.6 on macOS 15.7.4.
-    const TESTED: &[(&str, &str)] = &[("1.5.6", "24G517")];
 
     /// The link store as loaded; None until the section is turned on.
     static LINK: Mutex<Option<(PathBuf, LinkStore)>> = Mutex::new(None);
@@ -1468,6 +2387,12 @@ pub mod app {
     static EDITING: Mutex<()> = Mutex::new(());
     static PAUSED: AtomicBool = AtomicBool::new(false);
     static ALERTS: Mutex<Vec<ShrinkAlert>> = Mutex::new(Vec::new());
+    /// Sent edits the shrink detector expects to see (§9.13 item 5).
+    static EXPECTED: Mutex<Vec<Expectation>> = Mutex::new(Vec::new());
+    /// Stop was pressed during the edit running now.
+    static STOP: AtomicBool = AtomicBool::new(false);
+    /// What the window is told as a long edit's events are sent.
+    const PROGRESS_EVENT: &str = "itunes-progress";
     /// S7 for this run of the app: its Matched Music backup, if any.
     static BACKUPS: Session = Session::new();
     /// A background backup is running (§9.11 phase 2).
@@ -1577,15 +2502,34 @@ pub mod app {
         pub mode: Mode,
         /// Node ids, as the tree names them.
         pub ticks: Vec<String>,
+        /// Node ids switched to *Send edits*.
+        pub send: Vec<String>,
+        pub send_top: bool,
+        pub holds: Vec<HoldDto>,
+        pub suspended: Option<Suspension>,
         pub paused: bool,
         pub alerts: Vec<ShrinkAlert>,
         pub journal: String,
+    }
+
+    /// A hold, by node id.
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct HoldDto {
+        pub id: String,
+        pub name: String,
+        pub reason: String,
+        pub at: String,
     }
 
     fn dto(dir: &std::path::Path, store: &LinkStore) -> LinkDto {
         LinkDto {
             mode: store.mode,
             ticks: store.ticks.iter().map(|id| node_id(*id)).collect(),
+            send: store.send.iter().map(|id| node_id(*id)).collect(),
+            send_top: store.send_top,
+            holds: store.holds.iter().map(|h| HoldDto { id: node_id(h.id), name: h.name.clone(), reason: h.reason.clone(), at: h.at.clone() }).collect(),
+            suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
             alerts: ALERTS.lock().clone(),
             journal: Journal::at(dir).path().to_string_lossy().into_owned(),
@@ -1608,7 +2552,7 @@ pub mod app {
         if ticked.is_empty() {
             return;
         }
-        let raised = super::shrink_alerts(before, after, &ticked);
+        let raised = super::shrink_alerts(before, after, &ticked, &mut EXPECTED.lock(), Instant::now());
         for alert in &raised {
             tracing::warn!(target: "music_link", playlist = alert.name, before = alert.before, after = ?alert.after, "a ticked playlist shrank in Music");
         }
@@ -1626,18 +2570,20 @@ pub mod app {
             if let Some((at, store)) = link.as_ref().filter(|(at, _)| *at == dir) {
                 return Ok(dto(at, store));
             }
-            match Journal::at(&dir).unfinished_sends() {
-                Ok(open) if !open.is_empty() => tracing::warn!(target: "music_link", ?open, "edits were cut off; their playlists are indeterminate"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(target: "music_link", "the Music journal could not be read: {}", e.message),
-            }
-            let store = if let Some(store) = LinkStore::load(&dir)? {
+            let mut store = if let Some(store) = LinkStore::load(&dir)? {
                 store
             } else {
                 let store = LinkStore { ticks: parse_ticks(&legacy_ticks), ..LinkStore::default() };
                 store.save(&dir)?;
                 store
             };
+            // Held in memory even if this save fails: the journal holds them
+            // again at the next start.
+            if suspend_at_start(&mut store, &Journal::at(&dir)) {
+                if let Err(e) = store.save(&dir) {
+                    tracing::error!(target: "music_link", "holds found at start could not be saved: {}", e.full_message());
+                }
+            }
             let out = dto(&dir, &store);
             let editing = store.mode == Mode::Shadow;
             *link = Some((dir, store));
@@ -1648,6 +2594,41 @@ pub mod app {
             Ok(out)
         })
         .await
+    }
+
+    /// An unfinished sending edit in the journal holds what it touched and
+    /// suspends sending; an unreadable journal suspends sending (§9.13
+    /// item 4). Whether the store changed.
+    pub(super) fn suspend_at_start(store: &mut LinkStore, journal: &Journal) -> bool {
+        let before = store.clone();
+        match journal.unchecked() {
+            Ok(open) => {
+                for edit in open {
+                    tracing::warn!(target: "music_link", request = edit.request, cut_off = edit.cut_off, "an edit was not checked in Music; its playlists are held");
+                    let reason = if edit.cut_off { "An edit was cut off before it finished." } else { "An edit's outcome in Music was not the one meant: see the log." };
+                    let names: std::collections::HashMap<u64, String> = edit.touched.iter().cloned().collect();
+                    store.hold(edit.touched.iter().map(|(id, _)| *id), |id| names.get(&id).cloned().unwrap_or_else(|| crate::itunes_link::hex(id)), reason);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(target: "music_link", "the Music journal could not be read: {}", e.message);
+                store.hold([], crate::itunes_link::hex, &format!("rbxport's Music journal can't be read: {}", e.full_message()));
+            }
+        }
+        *store != before
+    }
+
+    /// Takes in what an edit changed (`before` → `after`) at once, and keeps
+    /// it in memory even if it cannot be saved: a hold must hold for this
+    /// session whatever the disk does (the journal holds it at the next).
+    /// With `save`, it is saved even when nothing new came in, so a save
+    /// that failed earlier in the edit is tried again and reported.
+    fn merge_kept(before: &LinkStore, after: &LinkStore, save: bool) -> AppResult<()> {
+        let mut link = LINK.lock();
+        let (dir, store) = link.as_mut().ok_or_else(not_open)?;
+        let held = store.clone();
+        store.merge_edit(before, after);
+        if save || *store != held { store.save(dir) } else { Ok(()) }
     }
 
     fn with_store<T>(f: impl FnOnce(&std::path::Path, &mut LinkStore) -> AppResult<T>) -> AppResult<T> {
@@ -1714,6 +2695,51 @@ pub mod app {
         current()
     }
 
+    /// The *Send edits* switches: playlists and folders, and the top level.
+    #[tauri::command]
+    pub async fn itunes_set_send(send: Vec<String>, send_top: bool) -> AppResult<LinkDto> {
+        blocking("itunes_set_send", move || {
+            with_store(|dir, store| {
+                store.send = parse_ticks(&send).into_iter().collect();
+                store.send_top = send_top;
+                Ok(dto(dir, store))
+            })
+        })
+        .await
+    }
+
+    /// Stop: the running edit ends cleanly before its next event.
+    #[tauri::command]
+    pub fn itunes_stop() {
+        STOP.store(true, Ordering::SeqCst);
+    }
+
+    /// I've Checked It in Music: clears every hold and the suspension, and
+    /// closes edits that were cut off, so they do not hold again at the
+    /// next start. Refused while the journal can't be read.
+    #[tauri::command]
+    pub async fn itunes_clear_holds() -> AppResult<LinkDto> {
+        blocking("itunes_clear_holds", move || {
+            let _one = EDITING.try_lock().ok_or_else(|| AppError::new(ErrorKind::Conflict, "An iTunes edit is still running."))?;
+            with_store(|dir, store| {
+                let journal = Journal::at(dir);
+                let open = journal.unfinished_sends().map_err(|e| {
+                    AppError::new(ErrorKind::Conflict, "rbxport's Music journal can't be read, so sending stays off. Move it aside in Finder (Show Log), then try again.")
+                        .with_detail(e.full_message())
+                })?;
+                for (request, _) in open {
+                    let end = JournalLine::End { request, outcome: EndOutcome::CutOff, ended_at: rbl_core::time::now(), ms: 0, reads: 0 };
+                    journal.write(&end)?;
+                }
+                journal.write(&JournalLine::Checked { at: rbl_core::time::now() })?;
+                store.holds.clear();
+                store.suspended = None;
+                Ok(dto(dir, store))
+            })
+        })
+        .await
+    }
+
     #[tauri::command]
     pub fn itunes_pause(on: bool) -> AppResult<LinkDto> {
         PAUSED.store(on, Ordering::SeqCst);
@@ -1766,12 +2792,22 @@ pub mod app {
         Some(version)
     }
 
-    struct RealEnv {
+    struct RealEnv<R: tauri::Runtime> {
         snapshot: Arc<MusicSnapshot>,
         backups: PathBuf,
+        /// The store as the edit copied it, to merge what it saves into.
+        before: LinkStore,
+        app: tauri::AppHandle<R>,
     }
 
-    impl Env for RealEnv {
+    /// One long edit's progress, for the window's Stop.
+    #[derive(Debug, Clone, Serialize)]
+    struct ProgressDto {
+        done: usize,
+        total: usize,
+    }
+
+    impl<R: tauri::Runtime> Env for RealEnv<R> {
         fn music(&self) -> &dyn Music {
             &RealMusic
         }
@@ -1781,11 +2817,6 @@ pub mod app {
         }
 
         fn gate(&self, recorded: Option<&Identity>) -> Result<(), String> {
-            let version = music_version().unwrap_or_default();
-            let build = os_build().unwrap_or_default();
-            if !TESTED.iter().any(|(v, b)| *v == version && *b == build) {
-                return Err(format!("Edits have not been tested with Music {version} on macOS build {build}."));
-            }
             let recorded = recorded.ok_or("No library was recorded when editing was turned on.")?;
             let open = identity().map_err(|e| e.message)?;
             if open != *recorded {
@@ -1809,6 +2840,39 @@ pub mod app {
         fn now(&self) -> Instant {
             Instant::now()
         }
+
+        fn version(&self) -> Option<MusicVersion> {
+            Some(MusicVersion { music: music_version()?, os: os_build()? })
+        }
+
+        fn send(&self, change: &CheckedChange<'_>) -> AppResult<Desc> {
+            crate::music_sender::send_change(change)
+        }
+
+        fn stop_requested(&self) -> bool {
+            STOP.load(Ordering::SeqCst)
+        }
+
+        fn persist(&self, link: &LinkStore) -> Result<(), String> {
+            merge_kept(&self.before, link, false).map_err(|e| e.full_message())
+        }
+
+        fn sent(&self, done: usize, total: usize, expect: Option<Expectation>) {
+            use tauri::Emitter as _;
+            if let Some(expect) = expect {
+                let mut expected = EXPECTED.lock();
+                expected.retain(|e| e.playlist != expect.playlist);
+                expected.push(expect);
+            }
+            if let Err(e) = self.app.emit(PROGRESS_EVENT, ProgressDto { done, total }) {
+                tracing::warn!(target: "music_link", "progress could not be shown: {e}");
+            }
+        }
+
+        fn newest_backup(&self) -> Option<String> {
+            let (path, _) = crate::music_backup::latest(&self.backups)?;
+            Some(path.to_string_lossy().into_owned())
+        }
     }
 
     /// Show Log: the journal, revealed in Finder.
@@ -1823,23 +2887,26 @@ pub mod app {
             .map_err(|e| AppError::new(ErrorKind::NotFound, "The iTunes edit log could not be shown.").with_detail(e.to_string()))
     }
 
-    /// One edit, checked and journalled in shadow mode. Nothing is sent.
+    /// One edit: checked and journalled, and sent where §9.13 allows it.
     #[tauri::command]
-    pub async fn itunes_edit(state: State<'_, Arc<AppState>>, request: EditRequest) -> AppResult<Report> {
+    pub async fn itunes_edit<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, request: EditRequest) -> AppResult<Report> {
         let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_edit", move || {
             let _one = EDITING.try_lock().ok_or_else(|| AppError::new(ErrorKind::Conflict, "Another iTunes edit is still running."))?;
+            STOP.store(false, Ordering::SeqCst);
             let snapshot = crate::itunes_link::snapshot()?;
-            let env = RealEnv { snapshot, backups };
-            // The store is copied out, so a slow edit never holds it; only
-            // what the edit changes (the request it remembers) is saved back.
-            let (dir, mut store) = LINK.lock().clone().ok_or_else(not_open)?;
+            // The store is copied out, so a slow edit never holds it; what
+            // the edit changes is merged back field by field (§9.13 item 8).
+            let (dir, before) = LINK.lock().clone().ok_or_else(not_open)?;
+            let mut store = before.clone();
+            let env = RealEnv { snapshot, backups, before, app };
             let journal = Journal::at(&dir);
-            let report = run(&env, &mut store, &journal, &request);
-            with_store(|_, held| {
-                held.requests = store.requests;
-                Ok(())
-            })?;
+            let mut report = run(&env, &mut store, &journal, &request);
+            // The window hears what was sent whether or not the settings save.
+            if let Err(e) = merge_kept(&env.before, &store, true) {
+                tracing::error!(target: "music_link", "the link settings could not be saved after an edit: {}", e.full_message());
+                report.checks.push(super::Check { name: "settings".into(), passed: false, detail: e.full_message(), ms: 0 });
+            }
             Ok(report)
         })
         .await

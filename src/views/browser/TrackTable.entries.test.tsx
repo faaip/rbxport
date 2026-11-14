@@ -66,7 +66,7 @@ function houseBackend(): Backend {
 
 const SET: ViewSpec = { source: { kind: "playlist", id: "9" }, sort: "title", descending: false, query: "" };
 
-function render(libraryGeneration = 0, spec: ViewSpec = HOUSE) {
+function render(libraryGeneration = 0, spec: ViewSpec = HOUSE, readOnly = false) {
   act(() => {
     root.render(
       <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: noop, reset: noop }}>
@@ -83,6 +83,8 @@ function render(libraryGeneration = 0, spec: ViewSpec = HOUSE) {
           onColumnAutoSize={noop}
           onColumnAutoSizeAll={noop}
           libraryGeneration={libraryGeneration}
+          readOnly={readOnly}
+          onEditBlocked={noop}
           onRate={noop}
           onRemoveFromItunes={(_viewId, keys) => {
             removed.push([...keys]);
@@ -145,6 +147,28 @@ describe("a track a Music playlist holds twice", () => {
     key({ key: "Delete", code: "Delete" });
     await settle();
     expect(removed).toEqual([[entry(2, "7")]]);
+  });
+
+  it("removes from a Music playlist under Library Protection or a running rekordbox, which guard master.db (R17)", async () => {
+    render(0, HOUSE, true);
+    await settle();
+    await settle();
+    press(1);
+    await settle();
+    key({ key: "Delete", code: "Delete" });
+    await settle();
+    expect(removed).toEqual([[entry(2, "7")]]);
+  });
+
+  it("still refuses Delete in a rekordbox playlist while the library is read-only", async () => {
+    render(0, SET, true);
+    await settle();
+    await settle();
+    press(0);
+    await settle();
+    key({ key: "Delete", code: "Delete" });
+    await settle();
+    expect(removed).toEqual([]);
   });
 
   it("drops a selected copy once the playlist has changed in Music, so Delete names nothing stale", async () => {

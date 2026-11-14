@@ -180,6 +180,10 @@ export interface TreeNode {
   /** Undefined for leaves. */
   expanded?: boolean;
   childCount?: number;
+  /** One of Music's playlists or folders whose edits are sent to Music. */
+  live?: true;
+  /** One of Music's playlists or folders on hold: read-only until checked in Music. */
+  held?: true;
   /**
    * Its children are read when it is opened, not before, so it is a branch
    * whether or not anything sits under it yet. The Explorer's folders.
@@ -1125,9 +1129,17 @@ export interface Backend {
   itunesSetMode(mode: MusicLinkState["mode"]): Promise<MusicLinkState>;
   /** Pause iTunes Edits: refuses every edit until unpaused. */
   itunesPause(on: boolean): Promise<MusicLinkState>;
+  /** The Send edits switches: node ids, and the top level's own. */
+  itunesSetSend(send: readonly string[], sendTop: boolean): Promise<MusicLinkState>;
+  /** Stop: the running iTunes edit ends cleanly before its next event. */
+  itunesStop(): Promise<void>;
+  /** I've Checked It in Music: clears every hold and the suspension. */
+  itunesClearHolds(): Promise<MusicLinkState>;
+  /** How far a sending iTunes edit has got. */
+  onItunesProgress(listener: (progress: MusicSendProgress) => void): () => void;
   /** That Was Me: clears a shrink alert. */
   itunesClearAlert(id: string): Promise<MusicLinkState>;
-  /** One edit, checked and logged (shadow mode). Nothing is sent to Music. */
+  /** One edit: checked and logged, and sent to Music where Send edits is on. */
   itunesEdit(request: MusicEditRequest): Promise<MusicEditReport>;
   /** Reveals the iTunes edit log in Finder. */
   itunesShowLog(): Promise<void>;
@@ -2314,8 +2326,14 @@ export interface MusicEditRequest {
 }
 
 export type MusicEditVerdict =
-  /** Shadow mode: every check ran; nothing was sent. */
-  | { kind: "checked"; sound: boolean }
+  /** Every check ran; nothing was sent, for `notSent`. */
+  | { kind: "checked"; sound: boolean; notSent: string }
+  /** Every event was sent, and each read back as meant. */
+  | { kind: "sent"; events: number }
+  /** A clean stop after `done` of `total`, each read back as meant; `byYou` when Stop was pressed. */
+  | { kind: "stopped"; done: number; total: number; reason: string; byYou: boolean }
+  /** Music's state after event `done` is not the one meant, or unknown: held. */
+  | { kind: "indeterminate"; done: number; total: number; reason: string }
   | { kind: "refused"; reason: string }
   /** Confirm `count` first. */
   | { kind: "needsConfirmation"; count: number; text: string };
@@ -2341,17 +2359,41 @@ export interface MusicShrinkAlert {
   name: string;
   before: number;
   after: number | null;
+  /** An edit rbxport sent never showed in Music: `before` is the count it should have reached. */
+  neverShown?: boolean;
+}
+
+/** A playlist or folder rbxport will not edit until it has been checked in Music. */
+export interface MusicHold {
+  /** A node id (`music:…`). */
+  id: string;
+  name: string;
+  reason: string;
+  at: string;
 }
 
 /** The iTunes link's own state, held by the backend. */
 export interface MusicLinkState {
-  /** `shadow`: edits are checked and logged, never sent. */
+  /** `shadow`: editing on. Edits are checked and logged, and sent only where Send edits is on. */
   mode: "readOnly" | "shadow";
   /** Ticked node ids (`music:…`). */
   ticks: string[];
+  /** Node ids switched to Send edits; a folder's switch covers what is in it. */
+  send: string[];
+  /** Send edits for the top level: new playlists and folders there. */
+  sendTop: boolean;
+  holds: MusicHold[];
+  /** Why nothing is sent until the person has checked Music, or null. */
+  suspended: { reason: string; at: string } | null;
   paused: boolean;
   alerts: MusicShrinkAlert[];
   journal: string;
+}
+
+/** How far a sending iTunes edit has got. */
+export interface MusicSendProgress {
+  done: number;
+  total: number;
 }
 
 /** What a dragged track is in Music. */

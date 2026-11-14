@@ -139,6 +139,10 @@
 .rename:focus { outline: none; }
 /* The track count after a playlist's name, when Preferences asks for it. */
 .count { flex: none; margin-left: 4px; color: var(--c-text-dim); }
+/* Music's nodes whose edits are sent to Music, and ones on hold. */
+.live, .held { flex: none; margin-left: 6px; padding: 0 4px; border-radius: 3px; font-size: 10px; line-height: 14px; }
+.live { color: var(--c-text-dim); border: 1px solid var(--c-text-dim); }
+.held { color: var(--c-error); border: 1px solid currentColor; }
 
 /* A section with nothing in it says so, rather than showing a blank panel. */
 .emptyNote {

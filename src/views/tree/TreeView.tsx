@@ -347,6 +347,11 @@ const Row = memo(function Row({
       {count !== undefined && !renaming ? (
         <span className={styles.count} aria-label={`${count} tracks`}>({count})</span>
       ) : null}
+      {node.held ? (
+        <span className={styles.held} title="On hold: check it in Music, then choose I've Checked It">on hold</span>
+      ) : node.live ? (
+        <span className={styles.live} title="Edits to this are sent to Music, your iPhone and other devices">live</span>
+      ) : null}
       {node.kind === "device" && onEjectDevice ? (
         <button
           type="button"
@@ -752,7 +757,7 @@ export const TreeView = memo(function TreeView({
             open={!collapsed.has(node.id)}
             onSelect={onSelect}
             onToggle={onToggle}
-            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist"))}
+            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist" && !node.held))}
             deviceDroppable={Boolean(dragging && canDropToDevicePlaylists && onDropDeviceTracks) && node.kind === "devicePlaylist"}
             onDropTracks={onDropTracks}
             onDropDeviceTracks={onDropDeviceTracks ? () => onDropDeviceTracks(node) : undefined}

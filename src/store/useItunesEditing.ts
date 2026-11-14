@@ -4,9 +4,11 @@
  * (docs/plans/music-app-live-link.md §9.2).
  *
  * Every edit goes to the backend with the state the window showed, which
- * checks it and, in this build, logs it in shadow mode: nothing is sent to
- * Music, and nothing in the window changes. One edit at a time; the window
- * shows what Music holds, never an edit Music has not confirmed.
+ * checks it, logs it, and sends it to Music only where Send edits is on
+ * (docs/plans/music-app-live-link.md §9.13); elsewhere nothing is sent. One
+ * edit at a time; the window shows what Music holds, never an edit Music
+ * has not confirmed. A playlist on hold takes no edit until checked: the
+ * window offers none, and the backend refuses one.
  */
 import { useCallback, useMemo, useRef, useState } from "react";
 
@@ -15,15 +17,17 @@ import type { ConfirmLabels } from "@/ipc/confirmHost";
 import type { MusicEdit, MusicExpected, MusicLinkState, TreeNode } from "@/ipc/types";
 import { errorMessage } from "@/lib/errorMessage";
 import {
-  appendPlan, appendRefusal, editRequest, musicHex, shadowNote, tracksToAppend,
+  appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, tracksToAppend,
 } from "@/lib/itunesEdit";
 import type { Itunes } from "./useItunes";
 
 export interface ItunesEditing {
-  /** Edits are offered: the link is in shadow mode. */
+  /** Edits are offered: editing is on. */
   editing: boolean;
-  /** An edit is being checked; others wait. */
+  /** An edit is being checked or sent; others wait. */
   busy: boolean;
+  /** Stop: the edit ends cleanly before its next event. */
+  stop: () => void;
   newPlaylist: (parent: TreeNode, folder: boolean) => void;
   rename: (node: TreeNode, name: string) => void;
   remove: (node: TreeNode) => void;
@@ -35,8 +39,11 @@ export interface ItunesEditing {
   /** Resolves to whether it took: a failure has been reported. */
   setMode: (mode: MusicLinkState["mode"]) => Promise<boolean>;
   setTicks: (ticks: readonly string[]) => Promise<boolean>;
+  setSend: (send: readonly string[], sendTop: boolean) => Promise<boolean>;
   pause: (on: boolean) => void;
   clearAlert: (id: string) => void;
+  /** I've Checked It in Music: clears the holds and the suspension. */
+  clearHolds: () => void;
   showLog: () => void;
 }
 
@@ -63,15 +70,15 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const expectedOf = useCallback((nodeId: string): MusicExpected | null => nodeOf(nodeId)?.expected ?? null, [nodeOf]);
   const nameOf = useCallback((nodeId: string) => nodeOf(nodeId)?.name ?? "", [nodeOf]);
 
-  /** One edit through the backend: asked about once when it must be, and reported. */
-  const send = useCallback(async (edit: MusicEdit, expected: readonly (MusicExpected | null)[]) => {
+  /** One edit through the backend: asked about once when it must be, and reported. Resolves to whether it changed Music. */
+  const send = useCallback(async (edit: MusicEdit, expected: readonly (MusicExpected | null)[]): Promise<boolean> => {
     if (running.current) {
-      refuse("Another iTunes edit is still being checked.");
-      return;
+      refuse("Another iTunes edit is still running.");
+      return false;
     }
     if (expected.some((e) => e === null)) {
       refuse("That playlist changed in Music. Try again once it has been read.");
-      return;
+      return false;
     }
     const shown = expected as MusicExpected[];
     running.current = true;
@@ -82,18 +89,23 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       if (answer.verdict.kind === "needsConfirmation") {
         const { count, text } = answer.verdict;
         const deleting = edit.kind === "deletePlaylist" || edit.kind === "deleteFolder";
-        if (!(await ask(text, { yes: deleting ? "Delete" : "Remove", no: "Cancel" }))) return;
+        if (!(await ask(text, { yes: deleting ? "Delete" : "Remove", no: "Cancel" }))) return false;
         answer = await backend.itunesEdit(editRequest(edit, shown, { count }));
       }
-      const note = shadowNote(answer);
+      const note = editNote(answer);
       (note.failed ? refuse : report)(note.text);
+      // A sent edit may have held playlists, suspended sending or made a
+      // playlist the link now ticks; Music's read follows its own notice.
+      setLink(await backend.itunesLinkState());
+      return changedMusic(answer);
     } catch (e) {
       refuse(errorMessage(e));
+      return false;
     } finally {
       running.current = false;
       setBusy(false);
     }
-  }, [ask, refuse, report]);
+  }, [ask, refuse, report, setLink]);
 
   const newPlaylist = useCallback((parent: TreeNode, folder: boolean) => {
     const inFolder = parent.kind === "itunesFolder";
@@ -154,9 +166,8 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       // track is that copy alone. A stale key refuses the whole Remove.
       const { expected, entries } = await backend.itunesViewEntries(viewId, keys);
       if (expected.kind !== "playlist") return false;
-      await send({ kind: "remove", playlist: expected.id, entries }, [expected]);
-      // Shadow mode removes nothing, so the selection stays.
-      return false;
+      // An edit not sent removes nothing, so the selection stays.
+      return await send({ kind: "remove", playlist: expected.id, entries }, [expected]);
     } catch (e) {
       refuse(errorMessage(e));
       return false;
@@ -175,13 +186,20 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   const setMode = useCallback((mode: MusicLinkState["mode"]) => call((b) => b.itunesSetMode(mode)), [call]);
   const setTicks = useCallback((ticks: readonly string[]) => call((b) => b.itunesSetTicks(ticks)), [call]);
+  const setSend = useCallback((ids: readonly string[], top: boolean) => call((b) => b.itunesSetSend(ids, top)), [call]);
   const pause = useCallback((on: boolean) => void call((b) => b.itunesPause(on)), [call]);
   const clearAlert = useCallback((id: string) => void call((b) => b.itunesClearAlert(id)), [call]);
+  const clearHolds = useCallback(() => void call((b) => b.itunesClearHolds()), [call]);
+  const stop = useCallback(() => {
+    void getBackend().then((b) => b.itunesStop()).catch((e: unknown) => refuse(errorMessage(e)));
+  }, [refuse]);
   const showLog = useCallback(() => {
     void getBackend().then((b) => b.itunesShowLog()).catch((e: unknown) => refuse(errorMessage(e)));
   }, [refuse]);
 
   return useMemo(() => ({
-    editing, busy, newPlaylist, rename, remove, moveTo, append, removeTracks, setMode, setTicks, pause, clearAlert, showLog,
-  }), [editing, busy, newPlaylist, rename, remove, moveTo, append, removeTracks, setMode, setTicks, pause, clearAlert, showLog]);
+    editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
+    setMode, setTicks, setSend, pause, clearAlert, clearHolds, showLog,
+  }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
+    setMode, setTicks, setSend, pause, clearAlert, clearHolds, showLog]);
 }

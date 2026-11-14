@@ -118,7 +118,15 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
 
   const ticks = link?.ticks;
   const tickedSet = useMemo(() => new Set(ticks ?? []), [ticks]);
-  const nodes = useMemo(() => (enabled ? itunesNodes(library, tickedSet) : []), [enabled, library, tickedSet]);
+  // Marked only while editing is on: a read-only link sends nothing.
+  const editing = link?.mode === "shadow";
+  const send = link?.send;
+  const holds = link?.holds;
+  const marks = useMemo(
+    () => ({ send: new Set(editing ? send ?? [] : []), held: new Set((holds ?? []).map((h) => h.id)) }),
+    [editing, send, holds],
+  );
+  const nodes = useMemo(() => (enabled ? itunesNodes(library, tickedSet, marks) : []), [enabled, library, tickedSet, marks]);
   const reload = useCallback(() => void read(true), [read]);
   const revision = library?.generation ?? 0;
 

@@ -1,5 +1,5 @@
 /* The window, title, buttons and the rest are ConfirmDialog's; these are the list. */
-.window { display: flex; flex-direction: column; width: 420px; max-height: calc(100vh - 64px); }
+.window { display: flex; flex-direction: column; width: 480px; max-height: calc(100vh - 64px); }
 .list {
   flex: 1 1 auto;
   min-height: 120px;
@@ -10,6 +10,9 @@
   border-radius: 2px;
 }
 .row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; white-space: nowrap; }
+.pick { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; min-width: 0; }
+/* Send edits: a playlist's own switch, at the row's end. */
+.send { display: flex; flex: none; align-items: center; gap: 4px; font-size: 11px; opacity: 0.8; }
 .name { overflow: hidden; text-overflow: ellipsis; }
 .count { margin-left: auto; padding-left: 12px; opacity: 0.6; }
 .problem { margin: 0 0 12px; line-height: 1.4; }
@@ -29,3 +32,5 @@
   align-items: center;
   gap: 6px;
 }
+
+.mode .top { margin-left: 20px; }

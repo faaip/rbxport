@@ -77,7 +77,8 @@ import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
-import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
+import { ChoosePlaylists, sendQuestion } from "@/views/tree/ChoosePlaylists";
+import { ItunesStatus } from "@/views/tree/ItunesStatus";
 import { NamePrompt, type NamePromptState } from "@/views/tree/NamePrompt";
 import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
 import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
@@ -1205,7 +1206,7 @@ function AppBody() {
   );
 
   // Music's own playlists, edited through the iTunes link: checked and
-  // logged in shadow mode, never sent (docs/plans/music-app-live-link.md §9).
+  // logged, and sent only where Send edits is on (docs/plans/music-app-live-link.md §9.13).
   const confirmItunes = useCallback(
     async (message: string, labels: ConfirmLabels) => (await getBackend()).confirm(message, { ...labels, yes: t(labels.yes), no: t(labels.no) }),
     [t],
@@ -1214,8 +1215,8 @@ function AppBody() {
     itunes, report, refuse, ask: confirmItunes, askDuplicates, askName,
     untitled: { playlist: t("Untitled Playlist"), folder: t("Untitled Folder") },
   });
-  /** The open list is one of Music's playlists, and edits to it are checked. */
-  const itunesPlaylistEditable = itunesEdit.editing && selectedNode?.kind === "itunesPlaylist";
+  /** The open list is one of Music's playlists, and edits to it are taken (not on hold). */
+  const itunesPlaylistEditable = itunesEdit.editing && selectedNode?.kind === "itunesPlaylist" && !selectedNode.held;
   const itunesFolders = useMemo(
     () => itunes.nodes.filter((n) => n.kind === "itunesFolder").map((n) => ({ id: n.id, name: n.name })),
     [itunes.nodes],
@@ -1224,7 +1225,8 @@ function AppBody() {
     const link = itunes.link;
     const parentOf = itunes.library?.nodes.find((n) => n.id === node.id)?.parentId ?? "";
     return {
-      editing: itunesEdit.editing && !itunesEdit.busy,
+      // A playlist or folder on hold is read-only until checked in Music.
+      editing: itunesEdit.editing && !itunesEdit.busy && !node.held,
       paused: link?.paused === true,
       folders: itunesFolders.filter((f) => f.id !== parentOf && f.id !== node.id),
       alerts: (link?.alerts ?? []).map((a) => ({ id: `music:${a.id}`, name: a.name })),
@@ -3749,10 +3751,14 @@ function AppBody() {
           problem={itunes.problem}
           ticked={itunes.link?.ticks ?? []}
           mode={itunes.link?.mode ?? "readOnly"}
-          onSave={(ticks, mode) => {
+          send={itunes.link?.send ?? []}
+          sendTop={itunes.link?.sendTop ?? false}
+          confirmSend={(name) => confirmItunes(sendQuestion(name), { yes: "Send Edits", no: "Cancel" })}
+          onSave={({ ticks, mode, send, sendTop }) => {
             void (async () => {
               if (!(await itunesEdit.setTicks(ticks))) return;
-              // Shadow mode asks Music which library is open; if that fails
+              if (!(await itunesEdit.setSend(send, sendTop))) return;
+              // Editing on asks Music which library is open; if that fails
               // (Music closed, access declined) the dialog stays to try again.
               if (mode !== itunes.link?.mode && !(await itunesEdit.setMode(mode))) return;
               setChoosingItunes(false);
@@ -3812,6 +3818,13 @@ function AppBody() {
         />
       </div>
 
+      <ItunesStatus
+        link={itunes.link}
+        busy={itunesEdit.busy}
+        onStop={itunesEdit.stop}
+        onShowLog={itunesEdit.showLog}
+        onChecked={itunesEdit.clearHolds}
+      />
       <StatusBar
         jobs={jobList}
         onStopJob={stopJob}

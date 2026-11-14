@@ -4,17 +4,29 @@
  * later, so its children are drawn ticked and cannot be unticked alone.
  *
  * Ticking only decides what this window shows. The edit mode below it
- * decides whether rbxport checks edits to Music's playlists: in this build
- * they are checked and logged, never sent (docs/plans/music-app-live-link.md §9).
+ * decides whether rbxport edits Music's playlists at all; with editing on,
+ * an edit is sent to Music only where its *Send edits* switch is on, and
+ * checked and logged without sending everywhere else
+ * (docs/plans/music-app-live-link.md §9.13). A folder's switch covers what
+ * is in it, as its tick does.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import dialog from "@/components/ConfirmDialog.module.css";
 import type { MusicLibrary, MusicLinkState } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
-import { tickedRoots } from "@/lib/itunes";
+import { inSubtrees } from "@/lib/itunes";
 import { toggle } from "@/lib/tree";
 import styles from "./ChoosePlaylists.module.css";
+
+/** What Choose Playlists saves. */
+export interface PlaylistChoice {
+  ticks: string[];
+  mode: MusicLinkState["mode"];
+  /** Node ids switched to Send edits. */
+  send: string[];
+  sendTop: boolean;
+}
 
 export interface ChoosePlaylistsProps {
   library: MusicLibrary | null;
@@ -22,15 +34,26 @@ export interface ChoosePlaylistsProps {
   problem: string;
   ticked: readonly string[];
   mode: MusicLinkState["mode"];
-  onSave: (ticked: string[], mode: MusicLinkState["mode"]) => void;
+  send: readonly string[];
+  sendTop: boolean;
+  /** Asks once before a switch is turned on; resolves to whether to. */
+  confirmSend: (name: string) => Promise<boolean>;
+  onSave: (choice: PlaylistChoice) => void;
   onCancel: () => void;
 }
 
-export function ChoosePlaylists({ library, problem, ticked, mode, onSave, onCancel }: ChoosePlaylistsProps) {
+/** What turning a Send edits switch on asks first. */
+export function sendQuestion(name: string): string {
+  return `Edits to ${name} will change it in Music, your iPhone and other devices. Deleting stays off for now.`;
+}
+
+export function ChoosePlaylists({ library, problem, ticked, mode, send, sendTop, confirmSend, onSave, onCancel }: ChoosePlaylistsProps) {
   const t = useTranslation();
   const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set(ticked));
+  const [sending, setSending] = useState<ReadonlySet<string>>(() => new Set(send));
+  const [top, setTop] = useState(sendTop);
   const [editMode, setEditMode] = useState(mode);
-  const nodes = library?.nodes ?? [];
+  const nodes = useMemo(() => library?.nodes ?? [], [library]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -43,14 +66,33 @@ export function ChoosePlaylists({ library, problem, ticked, mode, onSave, onCanc
   }, [onCancel]);
 
   // A node is covered when a folder above it is ticked: its own subtree
-  // root is shallower than it.
-  const roots = tickedRoots(nodes, picked);
-  const covered = new Set(nodes.filter((node, at) => (roots[at] ?? -1) >= 0 && (roots[at] ?? -1) < node.depth).map((n) => n.id));
+  // root is shallower than it. The switches follow the same rule.
+  const covered = useMemo(() => inSubtrees(nodes, picked, true), [nodes, picked]);
+  const sendCovered = useMemo(() => inSubtrees(nodes, sending, true), [nodes, sending]);
+  const shown = (id: string) => picked.has(id) || covered.has(id);
+  const editing = editMode === "shadow";
+
+  /** Turning a switch on asks once; turning it off does not. */
+  const askOn = (on: boolean, name: string, set: (on: boolean) => void) => {
+    if (on) set(false);
+    else void confirmSend(name).then((yes) => yes && set(true));
+  };
+  const flip = (id: string, name: string) =>
+    askOn(sending.has(id), name, (on) => setSending((current) => (on ? new Set(current).add(id) : toggle(current, id))));
 
   // A tick under a ticked folder is dropped, since the folder covers it; a
   // tick whose playlist Music does not list right now is kept, so a list
-  // that vanished in an iCloud hiccup comes back ticked.
-  const save = () => onSave([...picked].filter((id) => !covered.has(id)), editMode);
+  // that vanished in an iCloud hiccup comes back ticked. A switch is kept
+  // the same way, and only on what the section shows.
+  const save = () => {
+    const listed = new Set(nodes.map((n) => n.id));
+    onSave({
+      ticks: [...picked].filter((id) => !covered.has(id)),
+      mode: editMode,
+      send: [...sending].filter((id) => !listed.has(id) || (shown(id) && !sendCovered.has(id))),
+      sendTop: top,
+    });
+  };
 
   return (
     <div className={dialog.backdrop} role="presentation">
@@ -63,22 +105,36 @@ export function ChoosePlaylists({ library, problem, ticked, mode, onSave, onCanc
         <div className={styles.list}>
           {library === null && problem === "" ? <div className={styles.row}>{t("Reading your Music library…")}</div> : null}
           {nodes.map((node) => (
-            <label key={node.id} className={styles.row} style={{ paddingLeft: 8 + node.depth * 16 }}>
-              <input
-                type="checkbox"
-                checked={covered.has(node.id) || picked.has(node.id)}
-                disabled={covered.has(node.id)}
-                onChange={() => setPicked((current) => toggle(current, node.id))}
-              />
-              <span className={styles.name}>{node.name}</span>
-              {node.kind === "folder" ? null : (
-                <span className={styles.count}>
-                  {node.notDownloaded > 0
-                    ? t("{count} · {missing} not downloaded", { count: node.count, missing: node.notDownloaded })
-                    : node.count}
-                </span>
-              )}
-            </label>
+            <div key={node.id} className={styles.row} style={{ paddingLeft: 8 + node.depth * 16 }}>
+              <label className={styles.pick}>
+                <input
+                  type="checkbox"
+                  checked={shown(node.id)}
+                  disabled={covered.has(node.id)}
+                  onChange={() => setPicked((current) => toggle(current, node.id))}
+                />
+                <span className={styles.name}>{node.name}</span>
+                {node.kind === "folder" ? null : (
+                  <span className={styles.count}>
+                    {node.notDownloaded > 0
+                      ? t("{count} · {missing} not downloaded", { count: node.count, missing: node.notDownloaded })
+                      : node.count}
+                  </span>
+                )}
+              </label>
+              {editing && node.kind !== "smart" ? (
+                <label className={styles.send} title={t("Send edits to Music")}>
+                  <input
+                    type="checkbox"
+                    aria-label={`Send edits to ${node.name}`}
+                    checked={sendCovered.has(node.id) || sending.has(node.id)}
+                    disabled={!shown(node.id) || sendCovered.has(node.id)}
+                    onChange={() => flip(node.id, node.name)}
+                  />
+                  {t("Send")}
+                </label>
+              ) : null}
+            </div>
           ))}
         </div>
         <fieldset className={styles.mode}>
@@ -88,9 +144,15 @@ export function ChoosePlaylists({ library, problem, ticked, mode, onSave, onCanc
             {t("Read-only")}
           </label>
           <label>
-            <input type="radio" name="itunes-mode" checked={editMode === "shadow"} onChange={() => setEditMode("shadow")} />
-            {t("Check edits without sending them to Music (shadow mode)")}
+            <input type="radio" name="itunes-mode" checked={editing} onChange={() => setEditMode("shadow")} />
+            {t("Editing on: edits are sent to Music only where Send is ticked; elsewhere they are checked, not sent")}
           </label>
+          {editing ? (
+            <label className={styles.top}>
+              <input type="checkbox" aria-label="Send edits to the top level" checked={top} onChange={() => askOn(top, "the top level", setTop)} />
+              {t("Send new playlists and folders made at the top level")}
+            </label>
+          ) : null}
         </fieldset>
         <div className={dialog.buttons}>
           <button type="button" className={dialog.button} onClick={onCancel}>{t("Cancel")}</button>

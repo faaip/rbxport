@@ -522,6 +522,11 @@ export interface MenuContext {
   loose?: boolean;
   /** The library is open read-only, because rekordbox is running. */
   readOnly: boolean;
+  /**
+   * The list is one of Music's playlists: removing from it edits Music, not
+   * the library, so a read-only library does not refuse it (R17).
+   */
+  musicList?: boolean;
 }
 
 /** What the deck's menu shows, so it can tick what is in force. */
@@ -645,7 +650,8 @@ export function enabled<A extends string>(
   // having something under it that is.
   if (entry.items) return entriesOf(entry.items).some((row) => enabled(row, context));
   if (entry.action === null) return false;
-  if (context.readOnly && (WRITES.has(entry.action) || entry.action.startsWith("addToPlaylist:") || entry.action.startsWith("deviceAddToPlaylist:"))) return false;
+  const musicEdit = context.musicList === true && entry.action === "removeFromPlaylist";
+  if (context.readOnly && !musicEdit && (WRITES.has(entry.action) || entry.action.startsWith("addToPlaylist:") || entry.action.startsWith("deviceAddToPlaylist:"))) return false;
   if (context.loose === true && entry.needs !== "loose" && entry.needs !== "file" && entry.importsLoose !== true) {
     return entry.action.startsWith("loadPlayer");
   }

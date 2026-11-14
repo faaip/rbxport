@@ -286,7 +286,9 @@ const MUSIC_LIBRARY: MusicLibrary = {
 };
 
 /** The mock's iTunes link: read-only until shadow mode is chosen. */
-let musicLink: MusicLinkState = { mode: "readOnly", ticks: [], paused: false, alerts: [], journal: "/tmp/music-journal.jsonl" };
+let musicLink: MusicLinkState = {
+  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, alerts: [], journal: "/tmp/music-journal.jsonl",
+};
 let musicLinkOpen = false;
 const MUSIC_FOLDER = "/Users/me/Music/iTunes/iTunes Media/Music";
 const MUSIC_FILES: ReadonlyMap<string, readonly (number | string)[]> = new Map([
@@ -3790,10 +3792,14 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesSetMode: (mode) => wait((musicLink = { ...musicLink, mode })),
     itunesPause: (paused) => wait((musicLink = { ...musicLink, paused })),
     itunesClearAlert: (id) => wait((musicLink = { ...musicLink, alerts: musicLink.alerts.filter((a) => a.id !== id) })),
+    itunesSetSend: (send, sendTop) => wait((musicLink = { ...musicLink, send: [...send], sendTop })),
+    itunesStop: () => wait(undefined),
+    itunesClearHolds: () => wait((musicLink = { ...musicLink, holds: [], suspended: null })),
+    onItunesProgress: () => () => undefined,
     itunesEdit: (request) => wait<MusicEditReport>(
       (request.edit.kind === "deletePlaylist" || request.edit.kind === "deleteFolder") && !request.confirmed
         ? { what: request.edit.kind, verdict: { kind: "needsConfirmation", count: 1, text: "Delete the playlist? The song stays in your library. The playlist is also removed from your iPhone and other devices." }, checks: [], events: [], journal: musicLink.journal }
-        : { what: request.edit.kind, verdict: { kind: "checked", sound: true }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
+        : { what: request.edit.kind, verdict: { kind: "checked", sound: true, notSent: "Send edits is off" }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
     ),
     itunesShowLog: () => wait(undefined),
     itunesViewEntries: (_viewId, entries) => wait({

@@ -4,9 +4,10 @@
 //! [`send_read`] takes a [`CheckedRead`], which only
 //! [`check_read`](crate::music_firewall::check_read) makes, so the compiler
 //! holds this module to reads (`get`, `count`, `exists`). A
-//! [`CheckedChange`] can only be [`describe`]d: no function here sends a
-//! change to Music. Shadow mode (S10) is all there is until the sandbox
-//! spikes pass.
+//! [`CheckedChange`], which only
+//! [`check_change`](crate::music_firewall::check_change) makes, is sent by
+//! `send_change`, which the edit pipeline reaches through one call
+//! (`music_link`'s `Env::send`), and the sandbox spikes in test builds.
 //!
 //! Events go to one Music process by its pid, the one the facts were read
 //! from, never to "Music" by name: a relaunched Music does not receive an
@@ -23,9 +24,7 @@ use crate::music_firewall::{Desc, MusicProcess};
 pub const READ_TIMEOUT_SECONDS: f64 = 10.0;
 
 #[cfg(target_os = "macos")]
-pub use native::{describe, music_process, music_version, send_read};
-#[cfg(all(test, target_os = "macos"))]
-pub use native::send_change;
+pub use native::{describe, music_process, music_version, send_change, send_read};
 
 #[cfg(target_os = "macos")]
 mod native {
@@ -261,10 +260,8 @@ mod native {
         send(read.event(), to, READ_TIMEOUT_SECONDS, "read")
     }
 
-    /// Sends one change, in test builds only: the sandbox spikes
-    /// (`music_sandbox.rs`) are the only code that may, and the app cannot.
-    /// Music must still be the process the change was checked against.
-    #[cfg(test)]
+    /// Sends one change that passed the firewall. Music must still be the
+    /// process the change was checked against.
     pub fn send_change(change: &CheckedChange<'_>) -> AppResult<Desc> {
         send(change.event(), change.target(), 30.0, "change")
     }
@@ -307,6 +304,11 @@ pub fn describe(_change: &CheckedChange<'_>) -> String {
 }
 
 #[cfg(not(target_os = "macos"))]
+pub fn send_change(_change: &CheckedChange<'_>) -> AppResult<Desc> {
+    Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn send_read(_read: &CheckedRead<'_>, _to: MusicProcess) -> AppResult<Desc> {
     Err(AppError::new(ErrorKind::NotFound, "Music.app exists only on macOS."))
 }
@@ -321,6 +323,20 @@ mod tests {
     use crate::music_firewall::{check_change, check_read, AppleEvent, Context, Desc, Facts, MusicProcess};
     use objc2_foundation::NSAppleEventDescriptor;
     use std::path::PathBuf;
+
+    fn facts(process: MusicProcess, playlists: std::collections::HashMap<i64, crate::music_firewall::PlaylistFacts>) -> Facts {
+        Facts {
+            process,
+            read_at: std::time::Instant::now(),
+            library_source: 1,
+            library_playlist: 2,
+            playlists,
+            tracks: std::collections::HashSet::new(),
+            settable: std::collections::HashSet::new(),
+            addable: std::collections::HashSet::new(),
+            files_stay_put: std::collections::HashSet::new(),
+        }
+    }
 
     fn round_trip(desc: &Desc) {
         let encoded = encode(desc).unwrap_or_else(|| panic!("{desc:?} did not encode"));
@@ -406,17 +422,7 @@ mod tests {
     /// process it was checked against, and has no way to be sent.
     #[test]
     fn a_checked_change_is_described_for_its_one_process() {
-        let facts = Facts {
-            process: MusicProcess { pid: 4242, launched_ms: 1 },
-            read_at: std::time::Instant::now(),
-            library_source: 1,
-            library_playlist: 2,
-            playlists: std::collections::HashMap::new(),
-            tracks: std::collections::HashSet::new(),
-            settable: std::collections::HashSet::new(),
-            addable: std::collections::HashSet::new(),
-            files_stay_put: std::collections::HashSet::new(),
-        };
+        let facts = facts(MusicProcess { pid: 4242, launched_ms: 1 }, std::collections::HashMap::new());
         let event = ops::make(USER_PLAYLIST, "New", None);
         let context = Context { facts: &facts, target: facts.process, now: facts.read_at };
         let change = check_change(&event, &context).unwrap();
@@ -425,5 +431,23 @@ mod tests {
         assert!(printed.contains("crel"), "{printed}");
         // A read is the only thing `send_read` takes, and a change is not one.
         assert!(check_read(&event).is_err());
+    }
+
+    /// `send` refuses a change checked against any process but the running
+    /// Music before building it. The process here cannot exist (no process
+    /// has pid -1), so nothing reaches Music whether it is open or not.
+    #[test]
+    fn a_change_for_another_music_process_is_never_sent() {
+        let mut playlists = std::collections::HashMap::new();
+        playlists.insert(
+            9,
+            crate::music_firewall::PlaylistFacts { class: USER_PLAYLIST, special_kind: SPECIAL_NONE, ticked: true, ..Default::default() },
+        );
+        let facts = facts(MusicProcess { pid: -1, launched_ms: 0 }, playlists);
+        let event = ops::rename(ops::user_playlist(9), "never sent");
+        let context = Context { facts: &facts, target: facts.process, now: facts.read_at };
+        let change = check_change(&event, &context).unwrap();
+        let refused = send_change(&change).unwrap_err();
+        assert!(refused.message.contains("quit or relaunched"), "{refused:?}");
     }
 }

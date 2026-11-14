@@ -414,6 +414,42 @@ pub fn read_cloud_status(music: &dyn Music, facts: &Facts, track: i64) -> AppRes
     code_of("a cloud status", r.get(CLOUD_STATUS, build::library_track(facts.library_playlist, track))?)
 }
 
+/// The library playlist the facts were read through.
+fn library_ref(facts: &Facts) -> Desc {
+    build::by_id(LIBRARY_PLAYLIST, facts.library_playlist, build::by_id(SOURCE, facts.library_source, Desc::Null))
+}
+
+/// How many tracks the library holds: what no playlist read can show is a
+/// track gone from the library itself (the hard rule's runtime check, §9.13).
+pub fn read_library_count(music: &dyn Music, facts: &Facts) -> AppResult<u64> {
+    let r = Reader { music, process: facts.process };
+    let library = library_ref(facts);
+    let n = r.count(TRACK, library)?;
+    u64::try_from(n).map_err(|_| unexpected("the library's size", &Desc::Int(n)))
+}
+
+/// Whether the library holds a track with this persistent ID.
+pub fn in_library(music: &dyn Music, facts: &Facts, track: u64) -> AppResult<bool> {
+    let r = Reader { music, process: facts.process };
+    let library = library_ref(facts);
+    match r.get(ID, build::whose(TRACK, library, PERSISTENT_ID, Desc::Text(hex(track)))) {
+        // Music may answer "no such object" for a `whose` that matches none.
+        Err(e) if no_such_object(&e) => Ok(false),
+        found => Ok(!ints("a track's id", found?)?.is_empty()),
+    }
+}
+
+/// The persistent ID and name of what a `make` answered (a reference such
+/// as `user playlist id N of source id S`).
+pub fn read_made(music: &dyn Music, facts: &Facts, made: &Desc) -> AppResult<(u64, String)> {
+    let r = Reader { music, process: facts.process };
+    let pid = pid_of("a new playlist's persistent ID", &r.get(PERSISTENT_ID, made.clone())?)?;
+    match r.get(NAME, made.clone())? {
+        Desc::Text(name) => Ok((pid, name)),
+        other => Err(unexpected("a new playlist's name", &other)),
+    }
+}
+
 /// The library source's persistent ID: the library's identity (§8c item 5).
 pub fn read_library_identity(music: &dyn Music) -> AppResult<u64> {
     let process = music.process().ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music is not open."))?;
@@ -431,6 +467,9 @@ pub struct Probe {
     pub reference: String,
     /// It names a track or a playlist's entry, so `name` is a song's title.
     pub track: bool,
+    /// It is the library playlist, named as where a track to add comes
+    /// from: rbxport has no persistent ID to expect of it.
+    pub library: bool,
     pub expected: Option<u64>,
     pub persistent_id: Result<String, String>,
     pub class: Result<String, String>,
@@ -504,6 +543,7 @@ fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids
         .map(|desc| Probe {
             reference: describe_ref(desc),
             track: matches!(desc, Desc::Object(spec) if spec.class == TRACK),
+            library: matches!(desc, Desc::Object(spec) if spec.class == LIBRARY_PLAYLIST),
             expected: ids.expected(desc),
             persistent_id: shown(r.get(PERSISTENT_ID, desc.clone())),
             class: shown(r.get(CLASS, desc.clone())),
@@ -733,6 +773,7 @@ mod tests {
         let probe = Probe {
             reference: "track id 70 of user playlist id 900".into(),
             track: true,
+            library: false,
             expected: Some(SONG_PID),
             persistent_id: Ok("0000000000002222".into()),
             class: Ok("cFlT".into()),

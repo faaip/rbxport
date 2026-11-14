@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import type { MusicEditReport } from "@/ipc/types";
-import { appendPlan, appendRefusal, editRequest, musicHex, shadowNote, tracksToAppend } from "./itunesEdit";
+import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, tracksToAppend } from "./itunesEdit";
 import { itunesTreeMenu, entriesOf } from "./contextMenus";
 
 const report = (over: Partial<MusicEditReport>): MusicEditReport => ({
   what: "remove 2 entries from \"HOUSE\"",
-  verdict: { kind: "checked", sound: true },
+  verdict: { kind: "checked", sound: true, notSent: "Send edits is off for \"HOUSE\"" },
   checks: [{ name: "mode", passed: true, detail: "shadow" }],
   events: [],
   journal: "/j",
@@ -27,18 +27,18 @@ describe("iTunes edits", () => {
     expect(a.confirmed).toBeNull();
   });
 
-  it("says shadow mode sent nothing, and names a failed check", () => {
-    expect(shadowNote(report({}))).toEqual({
-      text: "Shadow mode: checked, not sent. Music would remove 2 entries from \"HOUSE\". All checks matched.",
+  it("says an edit not sent was only checked, and why, and names a failed check", () => {
+    expect(editNote(report({}))).toEqual({
+      text: "Checked, not sent (Send edits is off for \"HOUSE\"). Music would remove 2 entries from \"HOUSE\". All checks matched.",
       failed: false,
     });
-    const failed = shadowNote(report({
-      verdict: { kind: "checked", sound: false },
+    const failed = editNote(report({
+      verdict: { kind: "checked", sound: false, notSent: "the library check failed" },
       checks: [{ name: "music", passed: false, detail: "Music 1.6 has not been tested" }],
     }));
     expect(failed.failed).toBe(true);
     expect(failed.text).toContain("Music 1.6 has not been tested");
-    expect(shadowNote(report({ verdict: { kind: "refused", reason: "It changed in Music" } }))).toEqual({
+    expect(editNote(report({ verdict: { kind: "refused", reason: "It changed in Music" } }))).toEqual({
       text: "Not changed: It changed in Music",
       failed: true,
     });
@@ -46,12 +46,38 @@ describe("iTunes edits", () => {
 
   it("names the tracks Music says the edit acts on", () => {
     const event = (tracks: string[]) => ({ what: "x", aeprint: "", check: { Ok: null }, outcome: "matched" as const, tracks });
-    expect(shadowNote(report({ events: [event(["Gypsy Woman"]), event(["Show Me Love"])] })).text).toBe(
-      "Shadow mode: checked, not sent. Music would remove 2 entries from \"HOUSE\": “Gypsy Woman”, “Show Me Love”. All checks matched.",
+    expect(editNote(report({ events: [event(["Gypsy Woman"]), event(["Show Me Love"])] })).text).toBe(
+      "Checked, not sent (Send edits is off for \"HOUSE\"). Music would remove 2 entries from \"HOUSE\": “Gypsy Woman”, “Show Me Love”. All checks matched.",
     );
-    const many = shadowNote(report({ events: ["a", "b", "c", "d", "e", "f", "g"].map((t) => event([t])) })).text;
+    const many = editNote(report({ events: ["a", "b", "c", "d", "e", "f", "g"].map((t) => event([t])) })).text;
     expect(many).toContain("“e” and 2 more.");
     expect(many).not.toContain("“f”");
+  });
+
+  it("says what a sent edit did, how far a stopped one got, and that an unknown outcome holds", () => {
+    expect(editNote(report({ verdict: { kind: "sent", events: 2 } }))).toEqual({
+      text: "Sent to Music: removed 2 entries from \"HOUSE\". Checked.",
+      failed: false,
+    });
+    expect(editNote(report({ what: "add 25 songs to \"HOUSE\"", verdict: { kind: "sent", events: 25 } })).text).toBe(
+      "Sent to Music: added 25 songs to \"HOUSE\". Checked.",
+    );
+    const stopped = editNote(report({ verdict: { kind: "stopped", done: 7, total: 25, reason: "\"HOUSE\" changed in Music during the edit.", byYou: false } }));
+    expect(stopped.text).toBe("Stopped after 7 of 25: \"HOUSE\" changed in Music during the edit. The 7 sent are in Music, each checked.");
+    expect(stopped.failed).toBe(true);
+    expect(editNote(report({ verdict: { kind: "stopped", done: 3, total: 9, reason: "You pressed Stop.", byYou: true } })).failed).toBe(false);
+    const unknown = editNote(report({ verdict: { kind: "indeterminate", done: 1, total: 2, reason: "Music shows \"Deep\" in the top level, not the edit." } }));
+    expect(unknown.failed).toBe(true);
+    expect(unknown.text).toContain("on hold");
+    expect(unknown.text).toContain("nothing more is sent to Music");
+  });
+
+  it("knows which edits changed Music", () => {
+    expect(changedMusic(report({}))).toBe(false);
+    expect(changedMusic(report({ verdict: { kind: "sent", events: 1 } }))).toBe(true);
+    expect(changedMusic(report({ verdict: { kind: "stopped", done: 2, total: 5, reason: "", byYou: false } }))).toBe(true);
+    expect(changedMusic(report({ verdict: { kind: "indeterminate", done: 1, total: 1, reason: "" } }))).toBe(true);
+    expect(changedMusic(report({ verdict: { kind: "refused", reason: "" } }))).toBe(false);
   });
 
   it("refuses a drop with tracks Music lacks, and asks only about tracks already there", () => {
