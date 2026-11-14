@@ -1469,6 +1469,8 @@ An Opus review asked whether the remaining process is over-cautious. Its verdict
 
 #### Rollout (as §9.12)
 
+The step-by-step checklist for stage 1 is `docs/plans/rollout-stage-1.md`. Its before and after snapshots come from `real_music_backup`, and `scripts/music-backup-diff.mjs` compares them. The app has no Back Up Now button for Music: the `itunes_backup` command isn't wired to the window. Until it is, stage 2's "Back Up Now" also means a `real_music_backup` set.
+
 1. **Stage 1: the sandbox only, in the built app.** Expected outcomes:
    - every edit kind and each undo: sent and checked;
    - a 25-event Append burst, then removing it: sent and checked;
@@ -1593,3 +1595,8 @@ Decided with the user after P4b-2's reviews. /simplify ran, then two Opus rounds
   - the live route: the iTunes rail section (`src/views/tree/TreeView.tsx`, `src/views/tree/ItunesStatus.tsx`) and Choose Playlists (`src/views/tree/ChoosePlaylists.tsx`).
 - **Status:** a TODO, not designed. No decision is made here.
 - **Before designing:** a short interview with the user. For example: when the live link is on, should the XML import be hidden, moved elsewhere, or kept as a separate legacy import? And what should the window show when the live link is off?
+
+### 9.15 At the end: set the version to v1.11
+
+- **The user, 2026-11-14:** when the plan is finished, update the version number to v1.11 (1.11.0; the app is now 1.10.0).
+- **How:** `node scripts/sync-version.mjs --version 1.11.0` sets it in `Cargo.toml`, `package.json`, `src-tauri/tauri.conf.json` and the workspace crates in `Cargo.lock`. `pnpm dev` resets the version to the newest `v*` tag, so check that it is still 1.11.0 before committing.

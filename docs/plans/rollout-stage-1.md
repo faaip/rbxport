@@ -1,0 +1,227 @@
+# Rollout stage 1: the sandbox, in "rbxport local"
+
+The checklist for stage 1 of the Music link rollout
+(`music-app-live-link.md` §9.13 "Rollout"). Every edit goes to the sandbox
+folder in Music. Every real playlist stays checked but not sent.
+
+Work through it in order. At each step, compare what you see with
+**Expect**. Stop at the first surprise and send it to Claude before going on.
+
+## 0. Before you start
+
+1. **Run only "rbxport local".** Quit the dev app and the released rbxport.
+   Music stays open the whole time.
+2. **Close Music's own edit windows** (Get Info, smart playlist rules). Don't
+   edit playlists in Music, on this Mac, the iPhone or the other Mac, during
+   the steps, except where a step says to. Otherwise the comparison at the end
+   can't show that rbxport changed nothing outside the sandbox.
+3. **Check the duplicates setting.** In "rbxport local", open rbxport local ›
+   Settings… › Advanced and make sure "When a track is already in the playlist" is **Ask
+   every time**. The bursts below add each dummy twice.
+
+## 1. Set up the sandbox in Music
+
+Your newest backups have no "rbxport sandbox" folder any more, and
+"rbxport dummies" is empty. Set them up again, **in Music**:
+
+1. **The dummy tracks.** In Songs, search for `rbxport sandbox`.
+   - If the 13 tracks "rbxport sandbox 01"–"13" aren't there, choose
+     File › Import… and pick the folder `~/Music/rbxport sandbox tones`.
+   - Their **Artist** must be exactly `rbxport sandbox`. If it isn't, select
+     all 13, choose Song › Info, and set it.
+2. **The folder.** File › New › Playlist Folder, named `rbxport sandbox`, at the
+   top level (not inside another folder).
+3. **The source playlist.** Drag "rbxport dummies" into "rbxport sandbox".
+   Add the 13 dummies to it **twice**, so it holds 26 entries. When Music says
+   the songs are already in the playlist, choose **Add Anyway**.
+
+**Expect:** a folder "rbxport sandbox" with one playlist, "rbxport dummies",
+holding 26 entries, all by "rbxport sandbox". If you just imported the dummies,
+wait until Music has finished uploading them to iCloud (the cloud status
+column no longer shows them as waiting): the check refuses a track whose
+iCloud status hasn't settled.
+
+## 2. The "before" snapshot
+
+This is a read-only, full backup of Music: every playlist with its entries,
+plus a copy of the library bundle. It goes in a folder of its own, which
+rbxport never prunes. In Terminal:
+
+```sh
+cd ~/Programming/rbxport/src-tauri
+RBXPORT_MUSIC_BACKUP_TO=~/Backups/2026-11-14-stage1/before cargo test --lib real_music_backup -- --ignored --nocapture
+```
+
+**Expect:**
+- The first run compiles for a few minutes; the backup itself then takes
+  about a minute.
+- It prints the path of the new set, such as
+  `~/Backups/2026-11-14-stage1/before/music-20261114-2215`. **Note that path**:
+  step 11 needs it.
+- Then the manifest, over several lines. Its last part must say `"outcome":
+  "matched"` under `"verified"`. If it says anything else, stop here.
+- If it fails to read Music's library, give Terminal access in System Settings
+  › Privacy & Security › Media & Apple Music, and run it again.
+
+## 3. Turn on sending for the sandbox only
+
+In "rbxport local", right-click the iTunes section and choose **Choose
+Playlists…**:
+
+1. **Tick "rbxport sandbox".** Its playlists come with it.
+2. **Choose "Editing on".**
+3. **Tick Send on "rbxport sandbox" only**, and confirm when asked. The
+   playlists inside follow it. Leave Send off everywhere else, and leave "Send
+   new playlists and folders made at the top level" off.
+4. **Click OK.**
+
+**Expect:** "rbxport sandbox" and "rbxport dummies" in the iTunes section.
+Every other ticked playlist still says Send is off when you edit it.
+
+## 4. The check (canary)
+
+Right-click the iTunes section and choose **Check Sending to Music…**.
+
+**Expect:**
+- It asks: Use the folder "rbxport sandbox" and the track "rbxport sandbox NN"
+  for the check? (NN is whichever dummy Music lists first.) Click **Use Them**.
+- After about 30 s it says the check passed, naming Music 1.5.6 on macOS
+  24G517.
+- A playlist "rbxport canary" now exists inside "rbxport sandbox" in Music,
+  with its name unchanged and no songs.
+
+## 5. Each edit kind, with Undo and Redo
+
+Do each step in "rbxport local". After each one, look in Music too. Undo is
+Edit › Undo (⌘Z) and Redo is Edit › Redo (⇧⌘Z). After **every** step,
+**wait until the iTunes section shows the change** before the next one. If an
+Undo says "Music hasn't shown that edit in rbxport yet. Try again in a
+moment.", wait a few seconds and press ⌘Z again; that is expected, not a
+finding.
+
+| # | Do this | Expect in Music |
+|---|---|---|
+| 5.1 | Right-click "rbxport sandbox" › Create New Playlist, name it `stage1 A`. | "stage1 A" appears in the folder, empty. |
+| 5.2 | ⌘Z. | "stage1 A" is gone. This is the one delete rbxport ever sends: the undo of its own Create, of an empty playlist. |
+| 5.3 | ⇧⌘Z. | "stage1 A" is back (a new playlist with a new ID). |
+| 5.4 | Right-click "rbxport sandbox" › Create New Folder, name it `stage1 sub`. ⌘Z, then ⇧⌘Z. | The folder comes, goes and comes back. |
+| 5.5 | Open "rbxport dummies", select dummies 01–03 (one row each), and drag them onto "stage1 A". | "stage1 A" holds 01, 02, 03. If the drop does nothing, stop and say so: an earlier drag onto an iTunes playlist once did nothing, and it was never reproduced. |
+| 5.6 | ⌘Z, then ⇧⌘Z. | The three go, then come back. |
+| 5.7 | Open "stage1 A", select 02, right-click › Remove from Playlist. | 02 is gone; 01 and 03 stay. The track itself is still in the library (search Songs). |
+| 5.8 | ⌘Z. | 02 is back, **at the end** (01, 03, 02). That is by design. |
+| 5.9 | Right-click "stage1 A" › Rename, to `stage1 A renamed`. ⌘Z, then ⇧⌘Z. | The name changes, back, and again. |
+| 5.10 | Right-click "stage1 A renamed" › Move To Folder › "stage1 sub". ⌘Z. | It moves into "stage1 sub", then back to "rbxport sandbox". |
+| 5.11 | Right-click "stage1 A renamed" › Delete Playlist, and confirm. | **Nothing changes in Music.** Deletes from the window are never sent in P4b. The edit log notes it as not sent. |
+| 5.12 | Open "rbxport dummies", and drag one dummy onto a **real** ticked playlist whose Send is off (any one you don't mind). | **Nothing changes in Music.** rbxport says it was checked, not sent, because Send edits is off for that playlist. The comparison in step 11 proves it. |
+
+Open the edit log (right-click the iTunes section › Show iTunes Edit Log)
+after 5.12. **Expect:** every step above shows as sent and checked, except
+5.11 and 5.12, which show as not sent.
+
+## 6. A 26-event burst
+
+1. **Create** a playlist `stage1 burst` in "rbxport sandbox" (as in 5.1).
+2. **Append:** in "rbxport dummies", select all 26 rows (⌘A) and drag them onto
+   "stage1 burst". When asked about duplicate tracks, choose **Add
+   duplicates**, and leave "Remember my choice" unticked. Do the same at every
+   26-row drag below.
+   - **Expect:** a progress count to 26, then "stage1 burst" holds 26 entries
+     in Music.
+3. **Wait 2 minutes.** rbxport reads the playlist again at 30 s and at 2 min.
+   - **Expect:** no hold and no banner.
+4. **Remove:** open "stage1 burst", select all 26 rows, and choose Remove from
+   Playlist. It asks first, because that's the whole playlist; confirm with
+   **Remove**.
+   - **Expect:** a progress count to 26, then "stage1 burst" is empty, and all 13
+     dummies are still in the library.
+
+## 7. Stop halfway
+
+1. Drag all 26 rows of "rbxport dummies" onto "stage1 burst" again.
+2. Around halfway, click **Stop** in the progress.
+   - **Expect:** "Stopped after N of 26", and Music holds exactly N entries in
+     "stage1 burst". No hold.
+3. Press ⌘Z.
+   - **Expect:** the N entries are removed. "stage1 burst" is empty again.
+
+## 8. An iPhone edit during a burst
+
+iCloud takes a few seconds to bring a change over, so start on the phone.
+
+1. On the iPhone, in Music, open "stage1 burst" (it may take a minute to
+   appear there), and add any one dummy to it.
+2. Right away, on the Mac, drag all 26 rows of "rbxport dummies" onto "stage1
+   burst".
+   - **Expect** one of three outcomes, all fine; note which:
+     - **The change lands during the burst:** rbxport stops cleanly, "Stopped
+       after N of 26", with the reason.
+     - **It landed before the drag:** the drag is refused, "That playlist
+       changed in Music. Try again once it has been read."
+     - **The burst finishes first:** nothing is wrong. You can try once more.
+3. Undo what rbxport added (⌘Z), so "stage1 burst" holds only the phone's song.
+   If the Undo refuses (the phone's song landed between rbxport's), select
+   rbxport's rows instead and use Remove from Playlist.
+
+## 9. Quitting Music during a burst
+
+1. Drag all 26 rows of "rbxport dummies" onto "stage1 burst".
+2. Around halfway, **quit Music yourself** (⌘Q in Music).
+   - **Expect** one of two outcomes:
+     - **A clean stop** ("Stopped after N of 26") if Music quit between two
+       sends. No hold.
+     - **An unknown outcome** if Music quit during a send. The banner then says
+       sending is suspended and "stage1 burst" is held.
+3. Open Music again. Check what "stage1 burst" holds against what rbxport says.
+4. If there's a hold, click **I've Checked It in Music** in the banner.
+   - **Expect:** the banner clears, and sending works again.
+5. Undo or remove what was added, so "stage1 burst" is back to the phone's song.
+
+## 10. The check again
+
+Right-click the iTunes section › **Check Sending to Music…**.
+
+**Expect:** it passes, and "rbxport canary" is empty with its own name.
+
+## 11. The "after" snapshot and the comparison
+
+Wait 2 minutes after the last edit. Then, in Terminal:
+
+```sh
+cd ~/Programming/rbxport/src-tauri
+RBXPORT_MUSIC_BACKUP_TO=~/Backups/2026-11-14-stage1/after cargo test --lib real_music_backup -- --ignored --nocapture
+cd ..
+node scripts/music-backup-diff.mjs "<before path from step 2>" "<after path printed just now>"
+```
+
+Use the two exact paths the backups printed, each in quotes. The script
+refuses a set that wasn't verified, didn't finish, or is newer than the
+"after" one, and exits 2 without comparing.
+
+**Expect:**
+- **Inside "rbxport sandbox":** "stage1 A renamed", "stage1 sub", "stage1
+  burst" and "rbxport canary" are new. Nothing else changed there.
+- **Outside the sandbox:** "no changes". The one known exception is an Apple
+  Music playlist that updates itself, such as "Footwork"; it would show here
+  too. Anything else is a finding.
+- **Smart playlists:** Music's own changes, such as Recently Played. Fine.
+- **Tracks in no playlist any more:** "none".
+- **The last line's exit code** (`echo $?` right after): 0 is clean; 1 means
+  something outside the sandbox changed, or a track dropped out of every
+  playlist.
+
+## 12. Send it to Claude
+
+Paste the comparison's output, and say which outcomes you saw in steps 8 and
+9. Claude then reads the journal and the log itself:
+
+- the journal: `~/Library/Application Support/rbxport/backups/music-link/music-journal.jsonl`;
+- the log: `~/Library/Application Support/rbxport/logs/`.
+
+Claude looks for:
+- every event sent and checked;
+- the hard-rule check passing on every Remove;
+- the timings (§9.11);
+- and whether "entry ids rewritten" appears, which would mean iCloud
+  rewrites entry ids.
+
+Stage 2 starts only after that review.
