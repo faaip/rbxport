@@ -7,6 +7,12 @@
   justify-content: center;
   background: var(--c-modal-scrim);
 }
+/* The host's questions are asked from inside other dialogs that share
+   .backdrop (Choose Playlists asks before a Send switch goes on), so they
+   sit above them; drawn at the same level, the later dialog hid them. */
+.asking {
+  z-index: 210;
+}
 .window {
   width: 360px;
   max-width: calc(100vw - 32px);

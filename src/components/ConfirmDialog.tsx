@@ -47,7 +47,7 @@ export function ConfirmHost() {
   if (!current) return null;
   const title = current.labels?.title ?? "rbxport";
   return (
-    <div className={styles.backdrop} role="presentation">
+    <div className={`${styles.backdrop} ${styles.asking}`} role="presentation">
       <div className={styles.window} role="alertdialog" aria-modal="true" aria-label={title}
         aria-describedby="confirm-message">
         <div className={styles.title}>{title}</div>

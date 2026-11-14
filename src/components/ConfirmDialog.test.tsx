@@ -1,4 +1,6 @@
 /** @vitest-environment jsdom */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -52,4 +54,13 @@ it("answers no on Escape and asks a second question after the first", async () =
   expect(host.textContent).toContain("Two?");
   act(() => buttons().find((b) => b.textContent === "Yes")?.click());
   await expect(second).resolves.toBe(true);
+});
+
+it("asks above other dialogs that share its backdrop, such as Choose Playlists", () => {
+  const css = readFileSync(join(__dirname, "ConfirmDialog.module.css"), "utf8");
+  const level = (rule: string) => Number(new RegExp(`\\.${rule} \\{[^}]*z-index: (\\d+)`).exec(css)?.[1]);
+  expect(level("asking")).toBeGreaterThan(level("backdrop"));
+  act(() => { void confirmHandler()?.("Send edits?"); });
+  expect(host.querySelector("[role=presentation]")?.className).toContain("asking");
+  act(() => buttons().find((b) => b.textContent === "No")?.click());
 });
