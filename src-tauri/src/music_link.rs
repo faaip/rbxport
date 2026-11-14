@@ -33,6 +33,8 @@ pub const CHUNK: usize = 20;
 /// Facts older than this end the chunk and are read again, well inside the
 /// firewall's `MAX_FACT_AGE`.
 pub const FRESH: Duration = Duration::from_secs(5);
+/// How recent the session's Music backup must be (S7).
+pub const BACKUP_WITHIN: Duration = Duration::from_secs(24 * 3600);
 /// How many request ids the link store remembers, to refuse a repeat.
 const REMEMBERED_REQUESTS: usize = 500;
 
@@ -536,6 +538,90 @@ fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
     Ok(last[0] == b'\n')
 }
 
+// ---------------------------------------------------------------- backups (S7)
+
+/// A Matched set this app session took, and the library bundle it is of.
+#[derive(Debug)]
+struct Backed {
+    at: Instant,
+    /// Wall time too: `Instant` stands still while the Mac sleeps.
+    taken: std::time::SystemTime,
+    library: PathBuf,
+}
+
+/// Why S7's backup step did not pass.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Music changed while it was backed up: worth trying again later.
+    Changed,
+    Other(String),
+}
+
+impl Refusal {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Changed => "Music changed while it was backed up. Try again when it is idle.".into(),
+            Self::Other(message) => message.clone(),
+        }
+    }
+}
+
+/// Takes a set when told, by a check, that one is still needed: it may
+/// first wait for a backup already running.
+pub type Take<'a> = dyn Fn(&dyn Fn() -> bool) -> AppResult<Option<crate::music_backup::Taken>> + 'a;
+
+/// S7 for one app session (§9.2 step 6, §9.11): a Matched set of the linked
+/// library from this session, taking one if there is none. One backup runs
+/// at a time (`music_backup`'s lock), so an edit that comes during the
+/// background backup waits for it and then passes on its set.
+pub struct Session {
+    backed: parking_lot::Mutex<Option<Backed>>,
+}
+
+impl Session {
+    pub const fn new() -> Self {
+        Self { backed: parking_lot::Mutex::new(None) }
+    }
+
+    fn fresh(&self, within: Duration, library: &Path) -> bool {
+        self.backed.lock().as_ref().is_some_and(|b| {
+            let wall = std::time::SystemTime::now().duration_since(b.taken).unwrap_or(Duration::MAX);
+            b.at.elapsed() < within && wall < within && b.library == library
+        })
+    }
+
+    /// Records a set just taken, if it is Matched and of a known library.
+    pub fn record(&self, taken: &crate::music_backup::Taken) {
+        if let (crate::music_backup::Verification::Matched, Some(library)) = (&taken.manifest.verified, &taken.library) {
+            *self.backed.lock() = Some(Backed { at: Instant::now(), taken: std::time::SystemTime::now(), library: library.clone() });
+        }
+    }
+
+    /// Passes with a Matched set of `library` from within `within`, taking
+    /// one with `take` if there is none. How long it waited for a backup
+    /// already in progress.
+    pub fn ensure(&self, within: Duration, library: &Path, take: &Take<'_>) -> Result<Duration, Refusal> {
+        let needed = || !self.fresh(within, library);
+        if !needed() {
+            return Ok(Duration::ZERO);
+        }
+        let started = Instant::now();
+        let Some(taken) = take(&needed).map_err(|e| Refusal::Other(e.message))? else {
+            // Another backup made one while this waited.
+            return if needed() { Err(Refusal::Other("No Music backup was made.".into())) } else { Ok(started.elapsed()) };
+        };
+        if taken.manifest.verified != crate::music_backup::Verification::Matched {
+            return Err(Refusal::Changed);
+        }
+        if taken.library.as_deref() != Some(library) {
+            return Err(Refusal::Other("The Music library backed up is not the one editing was turned on for.".into()));
+        }
+        self.record(&taken);
+        // Its own backup's time is not a wait for another one.
+        Ok(Duration::ZERO)
+    }
+}
+
 // ---------------------------------------------------------------- the pipeline
 
 /// What the pipeline needs from the app, so tests can stand in for it.
@@ -548,9 +634,10 @@ pub trait Env {
     /// The Music version and macOS build are the tested ones, and the open
     /// library is the one recorded (§9.2 step 2).
     fn gate(&self, identity: Option<&Identity>) -> Result<(), String>;
-    /// A Matched Music backup from this session and within `within`, taking
-    /// one if there is none.
-    fn backup(&self, within: Duration) -> Result<(), String>;
+    /// A Matched Music backup of `identity`'s library from this session and
+    /// within `within`, taking one if there is none. How long it waited for
+    /// a backup already in progress.
+    fn backup(&self, within: Duration, identity: &Identity) -> Result<Duration, String>;
     /// The kill switch (S10).
     fn paused(&self) -> bool;
     /// Whether a shrink alert holds this playlist read-only.
@@ -702,8 +789,8 @@ impl Env for Counted<'_> {
     fn gate(&self, identity: Option<&Identity>) -> Result<(), String> {
         self.env.gate(identity)
     }
-    fn backup(&self, within: Duration) -> Result<(), String> {
-        self.env.backup(within)
+    fn backup(&self, within: Duration, identity: &Identity) -> Result<Duration, String> {
+        self.env.backup(within, identity)
     }
     fn paused(&self) -> bool {
         self.env.paused()
@@ -802,11 +889,18 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         run.pass("count", format!("{needed} confirmed"));
     }
 
-    // 6. Backups (S7).
-    if let Err(reason) = env.backup(Duration::from_secs(24 * 3600)) {
-        return run.refuse("backup", format!("No Music backup could be made, so nothing was changed: {reason}"));
+    // 6. Backups (S7), of the library editing was turned on for.
+    let backed = match link.identity.as_ref() {
+        Some(identity) => env.backup(BACKUP_WITHIN, identity),
+        None => Err("No library was recorded when editing was turned on.".into()),
+    };
+    match backed {
+        Err(reason) => return run.refuse("backup", format!("No Music backup could be made, so nothing was changed: {reason}")),
+        Ok(waited) if waited >= Duration::from_secs(1) => {
+            run.pass("backup", format!("a verified Music backup (waited {} s for the one in progress)", waited.as_secs()));
+        }
+        Ok(_) => run.pass("backup", "a verified Music backup"),
     }
-    run.pass("backup", "a verified Music backup");
 
     // 7. Precondition (S5): Music's live state is what the window showed.
     let known = Known::from_playlists(&snapshot.playlists, ticked.clone());
@@ -1356,7 +1450,8 @@ pub mod app {
     use serde::Serialize;
     use tauri::State;
 
-    use super::{run, update_alerts, EditRequest, Env, Identity, Journal, LinkStore, Mode, Report, ShrinkAlert};
+    use super::{run, update_alerts, EditRequest, Env, Identity, Journal, LinkStore, Mode, Report, ShrinkAlert, BACKUP_WITHIN};
+    use super::{Refusal, Session};
     use crate::commands::blocking;
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::itunes_link::{node_id, parse_node_id, MusicSnapshot};
@@ -1373,8 +1468,91 @@ pub mod app {
     static EDITING: Mutex<()> = Mutex::new(());
     static PAUSED: AtomicBool = AtomicBool::new(false);
     static ALERTS: Mutex<Vec<ShrinkAlert>> = Mutex::new(Vec::new());
-    /// When this run of the app last took a Matched Music backup.
-    static BACKED_UP: Mutex<Option<Instant>> = Mutex::new(None);
+    /// S7 for this run of the app: its Matched Music backup, if any.
+    static BACKUPS: Session = Session::new();
+    /// A background backup is running (§9.11 phase 2).
+    static BACKGROUND: AtomicBool = AtomicBool::new(false);
+    /// How long the background backup waits before its one retry, after
+    /// Music changed during the first.
+    const RETRY: Duration = Duration::from_secs(60);
+
+    /// S7's backup step, for an edit or in the background. A background
+    /// backup reads the library behind `BACKGROUND_READ`, so background loads
+    /// go one at a time; an edit's own backup never waits on it.
+    fn ensure_backup(backups: &std::path::Path, within: Duration, identity: &Identity, background: bool) -> Result<Duration, Refusal> {
+        let read = |detail: crate::itunes_link::Detail| {
+            let _one = background.then(|| crate::itunes_link::BACKGROUND_READ.lock());
+            crate::itunes_link::read_export(detail)
+        };
+        BACKUPS.ensure(within, std::path::Path::new(&identity.library_url), &|needed| {
+            let sources = crate::music_backup::Sources {
+                read: &read,
+                bundle: crate::itunes_link::library_bundle(),
+                wait: &std::thread::sleep,
+                pin: false,
+            };
+            crate::music_backup::take_waiting(backups, &sources, crate::music_backup::WAIT, needed)
+        })
+    }
+
+    /// Back Up Now: a pinned set, which also counts for S7.
+    #[tauri::command]
+    pub async fn itunes_backup(state: State<'_, Arc<AppState>>) -> AppResult<crate::music_backup::MusicBackupDto> {
+        let destination = crate::music_backup::root(&state.backup_destination());
+        blocking("itunes_backup", move || {
+            let taken = crate::music_backup::take(&destination)?;
+            BACKUPS.record(&taken);
+            Ok(crate::music_backup::dto(&taken))
+        })
+        .await
+    }
+
+    /// The recorded library, while the link is open in shadow mode.
+    fn editing_identity() -> Option<Identity> {
+        LINK.lock().as_ref().filter(|(_, store)| store.mode == Mode::Shadow).and_then(|(_, store)| store.identity.clone())
+    }
+
+    /// Runs `job` on its own thread unless one marked by `flag` still runs.
+    /// The flag is cleared however the job ends, a panic included.
+    pub(super) fn once(flag: &'static AtomicBool, job: impl FnOnce() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+        struct Clear(&'static AtomicBool);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        if flag.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(std::thread::spawn(move || {
+            let _clear = Clear(flag);
+            job();
+        }))
+    }
+
+    /// Takes S7's backup in the background once editing is on, so the first
+    /// edit need not wait for it (§9.11 phase 2). An edit that comes while it
+    /// runs waits for it. If Music changed during it, it tries once more a
+    /// minute later, holding nothing meanwhile; any other failure is only
+    /// logged, and the next edit backs up itself.
+    fn start_background_backup(backups: PathBuf) {
+        let attempt = move || {
+            let identity = editing_identity()?;
+            let outcome = ensure_backup(&backups, BACKUP_WITHIN, &identity, true);
+            if let Err(refusal) = &outcome {
+                tracing::warn!(target: "music_link", "the background Music backup did not pass: {}", refusal.message());
+            }
+            Some(outcome)
+        };
+        once(&BACKGROUND, move || {
+            if let Some(Err(Refusal::Changed)) = attempt() {
+                std::thread::sleep(RETRY);
+                if crate::itunes_link::watching() {
+                    attempt();
+                }
+            }
+        });
+    }
 
     fn dir(state: &AppState) -> PathBuf {
         state.backup_dir().join("music-link")
@@ -1430,6 +1608,7 @@ pub mod app {
     #[tauri::command]
     pub async fn itunes_link_open(state: State<'_, Arc<AppState>>, legacy_ticks: Vec<String>) -> AppResult<LinkDto> {
         let dir = dir(&state);
+        let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_link_open", move || {
             let mut link = LINK.lock();
             if let Some((at, store)) = link.as_ref().filter(|(at, _)| *at == dir) {
@@ -1448,7 +1627,12 @@ pub mod app {
                 store
             };
             let out = dto(&dir, &store);
+            let editing = store.mode == Mode::Shadow;
             *link = Some((dir, store));
+            drop(link);
+            if editing {
+                start_background_backup(backups);
+            }
             Ok(out)
         })
         .await
@@ -1480,19 +1664,25 @@ pub mod app {
     /// Read-only, or shadow. Choosing shadow records which library is open,
     /// so an edit can never go to another one (§8a item 1).
     #[tauri::command]
-    pub async fn itunes_set_mode(mode: Mode) -> AppResult<LinkDto> {
+    pub async fn itunes_set_mode(state: State<'_, Arc<AppState>>, mode: Mode) -> AppResult<LinkDto> {
+        let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_set_mode", move || {
             let identity = match mode {
                 Mode::Shadow => Some(identity()?),
                 Mode::ReadOnly => None,
             };
-            with_store(|dir, store| {
+            let out = with_store(|dir, store| {
                 store.mode = mode;
                 if identity.is_some() {
                     store.identity = identity;
                 }
                 Ok(dto(dir, store))
-            })
+            })?;
+            // After `LINK` is released: the backup reads it.
+            if mode == Mode::Shadow {
+                start_background_backup(backups);
+            }
+            Ok(out)
         })
         .await
     }
@@ -1592,16 +1782,8 @@ pub mod app {
             Ok(())
         }
 
-        fn backup(&self, within: Duration) -> Result<(), String> {
-            if BACKED_UP.lock().is_some_and(|at| at.elapsed() < within) {
-                return Ok(());
-            }
-            let (_, manifest) = crate::music_backup::take(&self.backups).map_err(|e| e.message)?;
-            if manifest.verified != crate::music_backup::Verification::Matched {
-                return Err("Music changed while it was backed up. Try again when it is idle.".into());
-            }
-            *BACKED_UP.lock() = Some(Instant::now());
-            Ok(())
+        fn backup(&self, within: Duration, identity: &Identity) -> Result<Duration, String> {
+            ensure_backup(&self.backups, within, identity, false).map_err(|r| r.message())
         }
 
         fn paused(&self) -> bool {

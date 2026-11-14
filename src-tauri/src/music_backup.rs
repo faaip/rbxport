@@ -16,7 +16,9 @@
 //!   against a second read of Music.
 //!
 //! A set is staged under a `.partial` name and renamed when complete, so a
-//! folder without that suffix is always whole. Nothing here deletes a set.
+//! folder without that suffix is always whole. Old sets are deleted only by
+//! retention (`music_backup/prune.rs`), only after a new Matched set, and never a
+//! pinned one: a set taken with Back Up Now is pinned.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -68,6 +70,12 @@ pub enum Verification {
 const FORMAT: u32 = 1;
 const PREFIX: &str = "music-";
 const PARTIAL: &str = ".partial";
+/// A file whose presence pins a set: retention never deletes it.
+const PINNED: &str = "pinned";
+/// The longest an edit waits for a backup already running (§9.11).
+pub const WAIT: Duration = Duration::from_secs(120);
+
+mod prune;
 /// How long the bundle's files must hold still before and after the copy.
 const STILL_FOR: Duration = Duration::from_secs(5);
 /// The least free space left after a set: max(10 GB, twice the set).
@@ -277,6 +285,8 @@ pub struct Sources<'a> {
     pub read: &'a dyn Fn(Detail) -> AppResult<LibraryExport>,
     pub bundle: Option<PathBuf>,
     pub wait: &'a dyn Fn(Duration),
+    /// Pin the set, so retention never deletes it.
+    pub pin: bool,
 }
 
 /// Takes one backup set in `root`. The set's folder on success.
@@ -347,6 +357,9 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
             verified,
         };
         let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| error(e.to_string()))?;
+        if sources.pin {
+            crate::durable::write(&staging.join(PINNED), b"").map_err(io("The backup could not be pinned"))?;
+        }
         // Written last, so a set with a manifest is a whole set.
         crate::durable::write(&staging.join("manifest.json"), &bytes).map_err(io("manifest.json could not be written"))?;
         crate::durable::sync_dir(&staging.join("m3u8")).map_err(io("The playlist files could not be saved"))?;
@@ -366,24 +379,33 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
     }
 }
 
-/// The newest complete set in `root` that a second read of Music confirmed,
-/// and its manifest: what S7's "backed up this session" check reads before
-/// the first write. A set Music changed during is not one.
+/// The newest whole set in `root` that a second read of Music confirmed,
+/// and its manifest. A set Music changed during is not one.
 #[cfg_attr(not(test), expect(dead_code, reason = "read by the Music writer, which lands in phase 2"))]
 pub fn latest(root: &Path) -> Option<(PathBuf, Manifest)> {
-    let mut sets: Vec<(String, PathBuf)> = fs::read_dir(root)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            (name.starts_with(PREFIX) && !name.ends_with(PARTIAL) && e.path().is_dir()).then(|| (name, e.path()))
-        })
-        .collect();
-    sets.sort();
-    sets.into_iter().rev().find_map(|(_, path)| {
-        let manifest: Manifest = serde_json::from_slice(&fs::read(path.join("manifest.json")).ok()?).ok()?;
-        (manifest.verified == Verification::Matched).then_some((path, manifest))
-    })
+    let newest = prune::whole_sets(root).into_iter().filter(|s| s.matched).max_by_key(|s| (s.created, s.order))?;
+    let manifest = serde_json::from_slice(&fs::read(newest.path.join("manifest.json")).ok()?).ok()?;
+    Some((newest.path, manifest))
+}
+
+/// A set's name in order: its stamp as `YYYYMMDDHHMM` and its number (1 for
+/// none), as [`reserve`] makes them. None for any other name.
+pub fn set_order(name: &str) -> Option<(u64, u32)> {
+    let rest = name.strip_prefix(PREFIX)?;
+    let bytes = rest.as_bytes();
+    if bytes.len() < 13 || bytes[8] != b'-' || !bytes[..8].iter().chain(&bytes[9..13]).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let stamp = format!("{}{}", &rest[..8], &rest[9..13]).parse().ok()?;
+    let n = match &rest[13..] {
+        "" => 1,
+        tail => {
+            let digits = tail.strip_prefix('-')?;
+            let n: u32 = digits.parse().ok()?;
+            (n >= 2 && n.to_string() == digits).then_some(n)?
+        }
+    };
+    Some((stamp, n))
 }
 
 /// Music backups live beside the library backups, in their own folder.
@@ -404,47 +426,74 @@ pub struct MusicBackupDto {
 }
 
 /// One Music backup at a time.
-static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static RUNNING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// Takes a Music backup of the running library into `root`, one at a time.
-pub fn take(root: &Path) -> AppResult<(PathBuf, Manifest)> {
-    let _one = match RUNNING.try_lock() {
-        Ok(held) => held,
-        // A backup that failed by panicking is over.
-        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err(AppError::new(ErrorKind::Conflict, "A Music backup is already running."));
-        }
-    };
-    let read = crate::itunes_link::read_export;
-    let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
-    create_in(root, &sources)
+/// A set just taken, and the library bundle it is of: known only when
+/// Music named the same bundle before and after.
+#[derive(Debug)]
+pub struct Taken {
+    pub path: PathBuf,
+    pub manifest: Manifest,
+    pub library: Option<PathBuf>,
 }
 
-/// Takes a Music backup now, in the library backups' destination.
-#[tauri::command]
-pub async fn itunes_backup(state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>) -> AppResult<MusicBackupDto> {
-    let destination = root(&state.backup_destination());
-    crate::commands::blocking("itunes_backup", move || {
-        let (path, manifest) = take(&destination)?;
-        let (bundle_copied, mut note) = match &manifest.bundle {
-            BundleOutcome::Copied { .. } => (true, None),
-            BundleOutcome::Skipped { reason } => (false, Some(format!("The library bundle was not copied: {reason}."))),
-        };
-        if let Verification::ChangedDuringBackup { playlists } = &manifest.verified {
-            note = Some(format!("Music changed during the backup ({} playlists); take another when it is idle.", playlists.len()));
-        }
-        Ok(MusicBackupDto {
-            path: path.to_string_lossy().into_owned(),
-            playlists: manifest.playlists,
-            entries: manifest.entries,
-            without_file: manifest.without_file,
-            bundle_copied,
-            note,
-            verified: manifest.verified == Verification::Matched,
-        })
-    })
-    .await
+/// Takes a set while holding [`RUNNING`], then applies retention.
+fn take_held(root: &Path, sources: &Sources<'_>) -> AppResult<Taken> {
+    let (path, manifest) = create_in(root, sources)?;
+    let library = sources.bundle.clone().filter(|b| crate::itunes_link::library_bundle().as_ref() == Some(b));
+    let taken = Taken { path, manifest, library };
+    retain(root, &taken);
+    Ok(taken)
+}
+
+/// Retention after a set: only after a Matched one, so a verified set is
+/// always left. The set S7 passes with is at most a day old, so the 7-day
+/// rule keeps it without naming it.
+fn retain(root: &Path, taken: &Taken) {
+    if taken.manifest.verified == Verification::Matched {
+        prune::prune(root, std::slice::from_ref(&taken.path), rbl_core::time::unix_millis());
+    }
+}
+
+/// Back Up Now: a pinned set of the running library now, or Conflict if a
+/// backup is running.
+pub fn take(root: &Path) -> AppResult<Taken> {
+    let _one = RUNNING.try_lock().ok_or_else(|| AppError::new(ErrorKind::Conflict, "A Music backup is already running."))?;
+    let read = crate::itunes_link::read_export;
+    take_held(root, &Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep, pin: true })
+}
+
+/// A set for S7, waiting up to `wait` for a backup already running. None
+/// when `needed` says, once that one is over, that no set is needed now.
+pub fn take_waiting(root: &Path, sources: &Sources<'_>, wait: Duration, needed: &dyn Fn() -> bool) -> AppResult<Option<Taken>> {
+    let _one = RUNNING
+        .try_lock_for(wait)
+        .ok_or_else(|| AppError::new(ErrorKind::Conflict, "A Music backup is still running. Try again when it has finished."))?;
+    if !needed() {
+        return Ok(None);
+    }
+    take_held(root, sources).map(Some)
+}
+
+/// What the window is told of a Back Up Now.
+pub fn dto(taken: &Taken) -> MusicBackupDto {
+    let manifest = &taken.manifest;
+    let (bundle_copied, mut note) = match &manifest.bundle {
+        BundleOutcome::Copied { .. } => (true, None),
+        BundleOutcome::Skipped { reason } => (false, Some(format!("The library bundle was not copied: {reason}."))),
+    };
+    if let Verification::ChangedDuringBackup { playlists } = &manifest.verified {
+        note = Some(format!("Music changed during the backup ({} playlists); take another when it is idle.", playlists.len()));
+    }
+    MusicBackupDto {
+        path: taken.path.to_string_lossy().into_owned(),
+        playlists: manifest.playlists,
+        entries: manifest.entries,
+        without_file: manifest.without_file,
+        bundle_copied,
+        note,
+        verified: manifest.verified == Verification::Matched,
+    }
 }
 
 #[cfg(test)]
@@ -545,7 +594,7 @@ mod tests {
         let source = bundle(dir.path());
         let root = dir.path().join("Music backups");
         let read = |_: Detail| Ok(library());
-        let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &no_wait }).unwrap();
+        let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &no_wait, pin: false }).unwrap();
         assert!(!path.to_string_lossy().ends_with(PARTIAL));
         assert_eq!(manifest.verified, Verification::Matched);
         assert_eq!((manifest.playlists, manifest.entries, manifest.tracks, manifest.without_file, manifest.m3u8_files), (3, 3, 2, 1, 2));
@@ -559,7 +608,7 @@ mod tests {
         let (latest_path, _) = latest(&root).unwrap();
         assert_eq!(latest_path, path);
         // A second set never replaces the first.
-        let (second, _) = create_in(&root, &Sources { read: &read, bundle: None, wait: &no_wait }).unwrap();
+        let (second, _) = create_in(&root, &Sources { read: &read, bundle: None, wait: &no_wait, pin: false }).unwrap();
         assert_ne!(second, path);
         assert!(path.join("manifest.json").exists());
     }
@@ -575,7 +624,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
         };
-        let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &wait }).unwrap();
+        let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &wait, pin: false }).unwrap();
         assert!(matches!(manifest.bundle, BundleOutcome::Skipped { .. }));
         assert!(!path.join("Music Library.musiclibrary").exists());
         // The playlist export, the primary artefact, is still there.
@@ -592,7 +641,7 @@ mod tests {
             }
             Ok(export)
         };
-        let (_, manifest) = create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait }).unwrap();
+        let (_, manifest) = create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait, pin: false }).unwrap();
         assert_eq!(manifest.verified, Verification::ChangedDuringBackup { playlists: vec!["HOUSE/Disco".into()] });
         // Such a set does not count as a backup to write after.
         assert!(latest(dir.path()).is_none());
@@ -610,9 +659,91 @@ mod tests {
                 Ok(library())
             }
         };
-        assert!(create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait }).is_err());
+        assert!(create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait, pin: false }).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         assert!(latest(dir.path()).is_none());
+    }
+
+    /// A manifest made at `created` (ms since the epoch): for retention tests.
+    pub(super) fn manifest(created: u64, matched: bool) -> Manifest {
+        Manifest {
+            format: FORMAT,
+            created_at: rbl_core::time::format_utc(i64::try_from(created / 1000).unwrap(), 0),
+            library_id: String::new(),
+            playlists: 0,
+            entries: 0,
+            tracks: 0,
+            without_file: 0,
+            m3u8_files: 0,
+            bundle: BundleOutcome::Skipped { reason: String::new() },
+            verified: if matched { Verification::Matched } else { Verification::ChangedDuringBackup { playlists: vec![] } },
+        }
+    }
+
+    #[test]
+    fn set_names_are_read_with_their_number() {
+        assert_eq!(set_order("music-20261114-0931"), Some((202_611_140_931, 1)));
+        assert_eq!(set_order("music-20261114-0931-2"), Some((202_611_140_931, 2)));
+        assert_eq!(set_order("music-20261114-0931-10"), Some((202_611_140_931, 10)));
+        for bad in ["music-20261114-0931-1", "music-20261114-0931-02", "music-20261114-0931-", "music-2026111-0931", "music-20261114-0931.partial", "music-20261114-0931x", "other"] {
+            assert_eq!(set_order(bad), None, "{bad}");
+        }
+        assert!(set_order("music-20261114-0931-10") > set_order("music-20261114-0931-2"));
+    }
+
+    #[test]
+    fn one_backup_runs_at_a_time_and_a_waiting_one_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, running) = std::sync::mpsc::channel();
+        let slow = |_: Detail| {
+            let _ = started.send(());
+            std::thread::sleep(Duration::from_millis(300));
+            Ok(library())
+        };
+        let read = |_: Detail| Ok(library());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                take_waiting(dir.path(), &Sources { read: &slow, bundle: None, wait: &no_wait, pin: false }, WAIT, &|| true)
+            });
+            running.recv().unwrap();
+            let sources = Sources { read: &read, bundle: None, wait: &no_wait, pin: false };
+            // One that cannot wait long enough is refused, not blocked.
+            let refused = take_waiting(dir.path(), &sources, Duration::from_millis(10), &|| true).unwrap_err();
+            assert_eq!(refused.kind, ErrorKind::Conflict);
+            // One that waits takes no second set once the first made it unneeded.
+            let started = std::time::Instant::now();
+            assert!(take_waiting(dir.path(), &sources, WAIT, &|| false).unwrap().is_none());
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            assert!(first.join().unwrap().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn a_pinned_set_is_marked_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |_: Detail| Ok(library());
+        let (path, _) = create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait, pin: true }).unwrap();
+        assert!(path.join(PINNED).exists());
+        let (unpinned, _) = create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait, pin: false }).unwrap();
+        assert!(!unpinned.join(PINNED).exists());
+    }
+
+    #[test]
+    fn retention_runs_only_after_a_matched_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |_: Detail| Ok(library());
+        // Twenty sets from a year ago, more than retention keeps.
+        let old = rbl_core::time::unix_millis() - 365 * 86_400_000;
+        for _ in 0..20 {
+            let (path, _) = create_in(dir.path(), &Sources { read: &read, bundle: None, wait: &no_wait, pin: false }).unwrap();
+            fs::write(path.join("manifest.json"), serde_json::to_vec(&manifest(old, true)).unwrap()).unwrap();
+        }
+        let count = || fs::read_dir(dir.path()).unwrap().count();
+        let taken = |matched| Taken { path: dir.path().join("new"), manifest: manifest(old, matched), library: None };
+        retain(dir.path(), &taken(false));
+        assert_eq!(count(), 20, "nothing is deleted after an unverified set");
+        retain(dir.path(), &taken(true));
+        assert!(count() < 20, "a verified set lets retention run");
     }
 
     /// Reads the real Music library and writes a set where asked, nowhere
@@ -622,7 +753,7 @@ mod tests {
     fn real_music_backup() {
         let Some(to) = std::env::var_os("RBXPORT_MUSIC_BACKUP_TO") else { return };
         let read = crate::itunes_link::read_export;
-        let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
+        let sources = Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep, pin: false };
         let started = std::time::Instant::now();
         let (path, manifest) = create_in(Path::new(&to), &sources).unwrap();
         eprintln!("{} in {:?}\n{}", path.display(), started.elapsed(), serde_json::to_string_pretty(&manifest).unwrap());

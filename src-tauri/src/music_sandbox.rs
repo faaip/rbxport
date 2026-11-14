@@ -516,7 +516,7 @@ fn sandbox_run() {
 
     println!("\nBacking up Music first…");
     let read = crate::itunes_link::read_export;
-    let sources = crate::music_backup::Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep };
+    let sources = crate::music_backup::Sources { read: &read, bundle: crate::itunes_link::library_bundle(), wait: &std::thread::sleep, pin: false };
     let (set, manifest) = crate::music_backup::create_in(Path::new(&backup_to), &sources).expect("backup");
     assert_eq!(manifest.verified, crate::music_backup::Verification::Matched, "STOPPED: Music changed during the backup");
     println!("backup: {} ({} playlists, {} entries)", set.display(), manifest.playlists, manifest.entries);

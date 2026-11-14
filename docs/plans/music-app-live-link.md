@@ -1189,3 +1189,12 @@ Four phases, each one tested, run through /simplify, reviewed by Opus to GREEN, 
   - `real_music_backup` (ignored) reports its time.
 
 **Expected effect:** the first edit of a session no longer waits 20–30 s for a backup when shadow mode was on at launch, and a drop no longer waits 6.5 s for the file index. The remaining per-edit cost is the Apple Event reads (about 1.8 ms each), which Phase 1 makes visible.
+
+**Phase 2 as built (2026-11-14, after /simplify).** It deviates from the text above in these ways, with the same behaviour:
+- **One wait lock, not two.** `music_backup`'s `RUNNING` is bounded at 120 s (`take_waiting`, which re-checks "still needed" once it holds the lock). There is no separate `BACKING` lock. So an edit waits at most 120 s, not 120 s plus another 120 s, and the lock order is `EDITING → RUNNING → session`.
+- **The S7 session lives in `music_link`.** `Session`, `Refusal` and `Take` are there, and Back Up Now is `music_link::app::itunes_backup`. `music_backup` only takes sets, so the two modules no longer depend on each other.
+- **The background read lock is injected.** `BACKGROUND_READ` is taken in the `read` closure the background caller passes through `Sources`. `music_backup` has no `background` flag.
+- **`keep` is only the new set.** S7's set is at most a day old, so the 7-day rule always keeps it.
+- **The newest set holding a library-bundle copy is never deleted (Opus review, phase 2).** A set is Matched on its playlist export alone, and the bundle copy is skipped while Music writes. Without this rule, recent bundle-less sets could push out every copy of `Library.musicdb`.
+- **S7's 24 h is also checked against wall time.** `Instant` stands still while the Mac sleeps.
+- **Pruning is `music_backup::prune`** (`music_backup/prune.rs`). `set_order` and `PINNED` sit in `music_backup`, beside `reserve`, and `latest()` uses the same `whole_sets` as pruning.

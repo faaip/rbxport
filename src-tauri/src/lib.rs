@@ -739,7 +739,7 @@ pub fn run() {
             explorer::explorer_children,
             itunes_link::itunes_library,
             itunes_link::itunes_watch,
-            music_backup::itunes_backup,
+            music_link::app::itunes_backup,
             itunes_link::itunes_view_entries,
             itunes_link::itunes_match_tracks,
             music_link::app::itunes_link_open,

@@ -313,7 +313,7 @@ struct TestEnv {
     snapshot: Arc<MusicSnapshot>,
     start: Instant,
     gate: Result<(), String>,
-    backup: Result<(), String>,
+    backup: Result<Duration, String>,
     backups_asked: RefCell<Vec<Duration>>,
     paused: bool,
     locked: HashSet<u64>,
@@ -330,7 +330,7 @@ impl Env for TestEnv {
     fn gate(&self, _identity: Option<&Identity>) -> Result<(), String> {
         self.gate.clone()
     }
-    fn backup(&self, within: Duration) -> Result<(), String> {
+    fn backup(&self, within: Duration, _identity: &Identity) -> Result<Duration, String> {
         self.backups_asked.borrow_mut().push(within);
         self.backup.clone()
     }
@@ -359,7 +359,7 @@ fn env_with(music: Fake) -> TestEnv {
         snapshot,
         start: Instant::now(),
         gate: Ok(()),
-        backup: Ok(()),
+        backup: Ok(Duration::ZERO),
         backups_asked: RefCell::new(Vec::new()),
         paused: false,
         locked: HashSet::new(),
@@ -368,7 +368,8 @@ fn env_with(music: Fake) -> TestEnv {
 }
 
 fn link() -> LinkStore {
-    LinkStore { mode: Mode::Shadow, ticks: vec![DJ, LOOSE], ..LinkStore::default() }
+    let identity = Identity { source: 1, library_url: "/Music/Library.musiclibrary".into() };
+    LinkStore { mode: Mode::Shadow, ticks: vec![DJ, LOOSE], identity: Some(identity), ..LinkStore::default() }
 }
 
 fn journal() -> (tempfile::TempDir, Journal) {
@@ -1047,4 +1048,118 @@ fn journal_lines_written_before_timing_still_read() {
     std::fs::write(journal.path(), old).unwrap();
     journal.write(&end("later")).unwrap();
     assert_eq!(journal.unfinished_sends().unwrap(), Vec::new());
+}
+
+#[test]
+fn an_edit_with_no_recorded_library_takes_no_backup_and_is_refused() {
+    let env = env();
+    let (_dir, journal) = journal();
+    let mut link = LinkStore { identity: None, ..link() };
+    let report = run(&env, &mut link, &journal, &request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] }));
+    assert!(refused(&report).contains("No library was recorded"), "{report:?}");
+    assert!(env.backups_asked.borrow().is_empty());
+}
+
+#[test]
+fn an_edit_that_waited_for_a_backup_says_so() {
+    let mut env = env();
+    env.backup = Ok(Duration::from_secs(14));
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] }));
+    let backup = report.checks.iter().find(|c| c.name == "backup").unwrap();
+    assert!(backup.detail.contains("waited 14 s"), "{backup:?}");
+}
+
+#[test]
+fn a_background_job_runs_once_at_a_time_and_its_flag_clears_even_after_a_panic() {
+    static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let first = app::once(&FLAG, move || {
+        let _ = wait.recv();
+        panic!("the job failed");
+    })
+    .unwrap();
+    assert!(app::once(&FLAG, || {}).is_none(), "a second job does not start while the first runs");
+    go.send(()).unwrap();
+    assert!(first.join().is_err());
+    assert!(app::once(&FLAG, || {}).unwrap().join().is_ok(), "the flag was cleared by the panic");
+}
+
+fn taken(name: &str, matched: bool, library: Option<&str>) -> crate::music_backup::Taken {
+    use crate::music_backup::{BundleOutcome, Manifest, Verification};
+    let verified = if matched { Verification::Matched } else { Verification::ChangedDuringBackup { playlists: vec![] } };
+    let manifest = Manifest {
+        format: 1,
+        created_at: rbl_core::time::now(),
+        library_id: String::new(),
+        playlists: 0,
+        entries: 0,
+        tracks: 0,
+        without_file: 0,
+        m3u8_files: 0,
+        bundle: BundleOutcome::Skipped { reason: String::new() },
+        verified,
+    };
+    crate::music_backup::Taken { path: PathBuf::from(name), manifest, library: library.map(PathBuf::from) }
+}
+
+const BUNDLE: &str = "/Music/Library.musiclibrary";
+
+#[test]
+fn s7_takes_a_set_once_then_passes_on_it_for_that_library_only() {
+    let session = Session::new();
+    let takes = Cell::new(0);
+    let take = |needed: &dyn Fn() -> bool| {
+        assert!(needed());
+        takes.set(takes.get() + 1);
+        Ok(Some(taken("a", true, Some(BUNDLE))))
+    };
+    let lib = Path::new(BUNDLE);
+    assert_eq!(session.ensure(BACKUP_WITHIN, lib, &take), Ok(Duration::ZERO));
+    assert_eq!(session.ensure(BACKUP_WITHIN, lib, &take), Ok(Duration::ZERO));
+    assert_eq!(takes.get(), 1);
+    // A set of one library does not count for another: a new one is taken,
+    // and refused, being of the library Music has open.
+    assert!(session.ensure(BACKUP_WITHIN, Path::new("/Other.musiclibrary"), &take).is_err());
+    assert_eq!(takes.get(), 2);
+    // Nor once it is too old.
+    assert!(session.ensure(Duration::ZERO, lib, &take).is_ok());
+    assert_eq!(takes.get(), 3);
+}
+
+#[test]
+fn s7_refuses_a_set_music_changed_during_or_of_an_unknown_library() {
+    let session = Session::new();
+    let lib = Path::new(BUNDLE);
+    assert_eq!(session.ensure(BACKUP_WITHIN, lib, &|_| Ok(Some(taken("a", false, Some(BUNDLE))))), Err(Refusal::Changed));
+    // The bundle Music named moved during the take.
+    assert!(matches!(session.ensure(BACKUP_WITHIN, lib, &|_| Ok(Some(taken("b", true, None)))), Err(Refusal::Other(_))));
+    assert!(matches!(session.ensure(BACKUP_WITHIN, lib, &|_| Ok(Some(taken("c", true, Some("/Other")))) ), Err(Refusal::Other(_))));
+    let failed = |_: &dyn Fn() -> bool| Err(AppError::new(ErrorKind::Internal, "disk full"));
+    assert_eq!(session.ensure(BACKUP_WITHIN, lib, &failed), Err(Refusal::Other("disk full".into())));
+    // Nothing counted: the next edit takes a set.
+    let took = Cell::new(false);
+    let take = |_: &dyn Fn() -> bool| {
+        took.set(true);
+        Ok(Some(taken("d", true, Some(BUNDLE))))
+    };
+    assert!(session.ensure(BACKUP_WITHIN, lib, &take).is_ok());
+    assert!(took.get());
+}
+
+#[test]
+fn s7_passes_on_a_set_another_backup_made_while_it_waited() {
+    let session = Session::new();
+    let lib = Path::new(BUNDLE);
+    // The background backup, or Back Up Now, finished while this one waited.
+    let take = |needed: &dyn Fn() -> bool| {
+        std::thread::sleep(Duration::from_millis(20));
+        session.record(&taken("background", true, Some(BUNDLE)));
+        assert!(!needed());
+        Ok(None)
+    };
+    let waited = session.ensure(BACKUP_WITHIN, lib, &take).unwrap();
+    assert!(waited >= Duration::from_millis(20), "{waited:?}");
+    // With nothing made meanwhile, no set is a refusal.
+    assert!(Session::new().ensure(BACKUP_WITHIN, lib, &|_| Ok(None)).is_err());
 }

@@ -406,6 +406,16 @@ pub async fn itunes_library(reload: bool) -> AppResult<MusicLibraryDto> {
 static HEARD: AtomicU64 = AtomicU64::new(0);
 static SETTLING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the iTunes section is on and listening to Music.
+pub(crate) fn watching() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Held around each whole-library load made in the background (a backup's
+/// export, the drop file index), so they go one at a time. Never taken on an
+/// edit's own path, and nothing else is taken while it is held (§9.11).
+pub(crate) static BACKGROUND_READ: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// How long a burst may keep the read waiting: a steady stream of changes
 /// (an iCloud sync, say) still shows within this.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(700);
