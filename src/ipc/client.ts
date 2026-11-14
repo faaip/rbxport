@@ -191,6 +191,7 @@ async function realBackend(): Promise<Backend> {
     openView: (spec) => invoke<ViewHandle>("open_view", { spec }),
     fetchRows: (viewId, offset, len, extraColumns) => invoke<RowDto[]>("fetch_rows", { viewId, offset, len, extraColumns }),
     viewIdsInRange: (viewId, from, to) => invoke<string[]>("view_ids_in_range", { viewId, from, to }),
+    viewEntriesInRange: (viewId, from, to) => invoke<string[]>("view_entries_in_range", { viewId, from, to }),
     trackWaveform: async (trackId, kind, window) => {
       // Raw bytes rather than a JSON number array: the three-band detail tag
       // is 158 KB on a five-minute track and JSON would multiply that.
@@ -624,7 +625,7 @@ async function realBackend(): Promise<Backend> {
     itunesClearAlert: (id) => invoke<MusicLinkState>("itunes_clear_alert", { id }),
     itunesEdit: (request) => invoke<MusicEditReport>("itunes_edit", { request }),
     itunesShowLog: () => invoke<void>("itunes_show_log"),
-    itunesViewEntries: (viewId, ids) => invoke<MusicViewEntries>("itunes_view_entries", { viewId, ids: [...ids] }),
+    itunesViewEntries: (viewId, entries) => invoke<MusicViewEntries>("itunes_view_entries", { viewId, entries: [...entries] }),
     itunesMatchTracks: (ids, playlist) => invoke<MusicTrackMatch[]>("itunes_match_tracks", { ids: [...ids], playlist }),
     deviceLibraries: (path) => invoke<DeviceLibrary[]>("device_libraries", { path }),
     devicePlaylistCollectionTracks: (path, format, tracks) =>

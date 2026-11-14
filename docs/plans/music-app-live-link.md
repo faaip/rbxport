@@ -984,6 +984,20 @@ The by-content `reorder` path is deleted too.
 - SubBrowser allows a reorder with the filter bar set. Phase (b) now refuses that, so the UI should grey it out.
 - `canReorder` ignores a descending `trackNo` sort.
 
+**(a) as built (2026-11-14).**
+- **Rust.** `row_entry.rs` holds `EntryKey` and its fixture. `itunes_link::entry_key` and `entry_keys` mint the keys from the view's own `ItunesView`. `commands::fetch_rows` sets `entry` on an iTunes view's rows, and the new `view_entries_in_range` serves the selection paths. `itunes_view_entries` takes keys, matches each one exactly against the keys of the rows the view lists, and refuses the whole request otherwise.
+- **Window.**
+  - `selection.ts` gains `keyOf`, `isEntryKey`, `trackIdOf` and `trackIdsOf`. TrackTable selects by `keyOf(row)` and hands one `selectedIds` to everything that acts on tracks.
+  - Only an iTunes Remove gets keys.
+  - An iTunes list drops entry keys the rebuilt view no longer lists.
+  - The "Remove every copy?" question is gone.
+- **Deviations:**
+  - There is no branded `RowKey` type: the helpers carry the distinction.
+  - The `copyAbove`/`#slot` React-key workaround stays for rekordbox rows until (b).
+  - A row whose entry can't be named has no key: a click selects it by id, and a Remove naming it is refused.
+  - A range keeps such a row by its id, so list positions stay whole.
+  - The prune also drops selected copies that a search hides. That matches the backend, which refuses hidden keys anyway.
+
 ### 9.10 Speed (decided 2026-11-14; after per-row selection)
 
 Two Opus investigations, with numbers measured on the real library:

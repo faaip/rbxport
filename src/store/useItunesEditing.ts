@@ -31,7 +31,7 @@ export interface ItunesEditing {
   /** Tracks dragged onto an iTunes playlist: collection ids or `file:` ids. */
   append: (playlistId: string, ids: readonly string[]) => void;
   /** Remove from Playlist over the selected tracks of an open playlist view. */
-  removeTracks: (viewId: number, ids: readonly string[]) => Promise<boolean>;
+  removeTracks: (viewId: number, keys: readonly string[]) => Promise<boolean>;
   /** Resolves to whether it took: a failure has been reported. */
   setMode: (mode: MusicLinkState["mode"]) => Promise<boolean>;
   setTicks: (ticks: readonly string[]) => Promise<boolean>;
@@ -147,18 +147,13 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     })();
   }, [askDuplicates, expectedOf, nameOf, refuse, report, send]);
 
-  const removeTracks = useCallback(async (viewId: number, ids: readonly string[]): Promise<boolean> => {
+  const removeTracks = useCallback(async (viewId: number, keys: readonly string[]): Promise<boolean> => {
     try {
       const backend = await getBackend();
-      const { expected, entries, repeated } = await backend.itunesViewEntries(viewId, ids);
+      // Each selected row is its own entry (§9.9): one copy of a repeated
+      // track is that copy alone. A stale key refuses the whole Remove.
+      const { expected, entries } = await backend.itunesViewEntries(viewId, keys);
       if (expected.kind !== "playlist") return false;
-      // The list selects by track, so every copy of a selected track is
-      // named: said first, never done silently.
-      if (repeated > 0) {
-        const tracks = repeated === 1 ? "A selected track is" : `${repeated} selected tracks are`;
-        const sure = await ask(`${tracks} in ${expected.name} more than once. Remove every copy (${entries.length} entries)?`, { yes: "Remove", no: "Cancel" });
-        if (!sure) return false;
-      }
       await send({ kind: "remove", playlist: expected.id, entries }, [expected]);
       // Shadow mode removes nothing, so the selection stays.
       return false;
@@ -166,7 +161,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       refuse(errorMessage(e));
       return false;
     }
-  }, [ask, refuse, send]);
+  }, [refuse, send]);
 
   const call = useCallback(async (run: (backend: Awaited<ReturnType<typeof getBackend>>) => Promise<MusicLinkState>) => {
     try {

@@ -51,6 +51,11 @@ pub struct RowDto {
     pub missing: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The row's own entry in the one playlist the view shows
+    /// ([`crate::row_entry`]): set only where a playlist can hold a track
+    /// twice and the window must tell the copies apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

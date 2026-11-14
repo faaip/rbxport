@@ -336,3 +336,54 @@ export function inListOrder(ids: ReadonlySet<string>, listed: Iterable<string>):
   for (const id of ids) if (!placed.has(id)) ordered.push(id);
   return ordered;
 }
+
+/** What every entry key starts with (src-tauri/src/row_entry.rs). */
+const ENTRY = "entry:";
+
+/** Whether `key` is a row's entry key rather than a track id. */
+export function isEntryKey(key: string): boolean {
+  return key.startsWith(ENTRY);
+}
+
+/**
+ * What selects a row: its entry key where its list has them (a row of one
+ * playlist, which can hold a track twice: docs/plans/music-app-live-link.md
+ * §9.9), its id everywhere else. Selection, highlight and ranges go by it.
+ */
+export function keyOf(row: { id: string; entry?: string | undefined }): string {
+  return row.entry ?? row.id;
+}
+
+/**
+ * The track id a selection key stands for: an entry key's id is its last
+ * part (`entry:<list>:<count>:<hash>:<position>:<id>`, where the id may hold
+ * `:` itself); any other key is a track id already.
+ */
+export function trackIdOf(key: string): string {
+  if (!isEntryKey(key)) return key;
+  let at = ENTRY.length;
+  for (let part = 0; part < 4; part++) {
+    const next = key.indexOf(":", at);
+    if (next < 0) return key;
+    at = next + 1;
+  }
+  return key.slice(at);
+}
+
+/**
+ * The tracks a selection stands for, for everything that acts on tracks
+ * (play, drag out, Add To, analysis, the information panel): the same Set
+ * when it holds no entry keys, otherwise each track once, in its order.
+ */
+export function trackIdsOf(keys: ReadonlySet<string>): ReadonlySet<string> {
+  for (const key of keys) {
+    if (isEntryKey(key)) return new Set([...keys].map(trackIdOf));
+  }
+  return keys;
+}
+
+/** The tracks some keys stand for, each once, in their order. */
+export function uniqueTrackIds(keys: Iterable<string>): string[] {
+  return [...new Set([...keys].map(trackIdOf))];
+}
+

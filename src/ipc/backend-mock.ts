@@ -2140,6 +2140,20 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     return path;
   };
 
+  const idsInRange: Backend["viewIdsInRange"] = (viewId, from, to) => {
+    const [lo, hi] = from <= to ? [from, to] : [to, from];
+    const folder = folderViews.get(viewId);
+    if (folder) return wait(folder.slice(Math.max(0, lo), hi + 1).map((row) => row.id));
+    const view = views.get(viewId);
+    if (!view) return Promise.reject(new Error(`unknown view ${viewId}`));
+    const out: string[] = [];
+    for (let i = Math.max(0, lo); i <= Math.min(view.order.length - 1, hi); i++) {
+      const row = all[view.order[i] ?? 0];
+      if (row) out.push(row.id);
+    }
+    return wait(out);
+  };
+
   return {
     rekordboxBrowseSettings: () => Promise.resolve(null),
     librarySummary: () =>
@@ -2351,19 +2365,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return wait(out.subarray(first, first + Math.max(0, len)));
     },
 
-    viewIdsInRange: (viewId, from, to) => {
-      const [lo, hi] = from <= to ? [from, to] : [to, from];
-      const folder = folderViews.get(viewId);
-      if (folder) return wait(folder.slice(Math.max(0, lo), hi + 1).map((row) => row.id));
-      const view = views.get(viewId);
-      if (!view) return Promise.reject(new Error(`unknown view ${viewId}`));
-      const out: string[] = [];
-      for (let i = Math.max(0, lo); i <= Math.min(view.order.length - 1, hi); i++) {
-        const row = all[view.order[i] ?? 0];
-        if (row) out.push(row.id);
-      }
-      return wait(out);
-    },
+    viewIdsInRange: idsInRange,
+    // The mock's rows carry no entry keys, so a selection is by id.
+    viewEntriesInRange: idsInRange,
     trackPcmWaveform: (_trackId: string, _fromMs: number, _toMs: number, columns: number) => {
       // A deterministic stereo peak envelope for the browser build. The real
       // backend seeks into the source file and returns min/max pairs.
@@ -3792,10 +3796,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         : { what: request.edit.kind, verdict: { kind: "checked", sound: true }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
     ),
     itunesShowLog: () => wait(undefined),
-    itunesViewEntries: (_viewId, ids) => wait({
+    itunesViewEntries: (_viewId, entries) => wait({
       expected: MUSIC_LIBRARY.nodes[1]!.expected!,
-      entries: ids.map((_, position) => ({ position, track: "00000000000000A0" })),
-      repeated: 0,
+      entries: entries.map((_, position) => ({ position, track: "00000000000000A0" })),
     }),
     itunesMatchTracks: (ids) => wait(ids.map((id, i) => (id.startsWith("file:") ? { kind: "missing" as const } : { kind: "track" as const, id: `00000000000000B${i}`, held: false }))),
     explorerChildren: (path) => {

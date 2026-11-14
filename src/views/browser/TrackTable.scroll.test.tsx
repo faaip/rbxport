@@ -411,9 +411,10 @@ describe("the list's commands, from a key and from anywhere else (#431)", () => 
     let asked = 0;
     __setBackend({
       ...mock,
-      viewIdsInRange: (viewId: number, from: number, to: number) => {
+      // A selection is by what selects each row (§9.9), so its ranges are asked this way.
+      viewEntriesInRange: (viewId: number, from: number, to: number) => {
         if (from === 0 && to >= 400) asked += 1;
-        return mock.viewIdsInRange(viewId, from, to);
+        return mock.viewEntriesInRange(viewId, from, to);
       },
     });
     render({});

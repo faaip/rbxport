@@ -42,6 +42,8 @@ export interface TrackView {
   ensureRange: (start: number, end: number) => void;
   /** Ids between two row indices inclusive, resolved by the backend. */
   idsInRange: (from: number, to: number) => Promise<string[]>;
+  /** What selecting those rows selects: entry keys where they have them, ids elsewhere. */
+  entriesInRange: (from: number, to: number) => Promise<string[]>;
   /**
    * Looks at a cached track's file again and redraws its `[!]` if that
    * changed: rekordbox does it for the one row selected (#682).
@@ -352,6 +354,14 @@ export function useTrackView(
     },
     [state.viewId],
   );
+  const entriesInRange = useCallback(
+    async (from: number, to: number) => {
+      if (!state.viewId) return [];
+      const backend = await getBackend();
+      return backend.viewEntriesInRange(state.viewId, from, to);
+    },
+    [state.viewId],
+  );
 
   /*
    * A row's `[!]` is read when its page is fetched, and a page is kept until
@@ -406,9 +416,10 @@ export function useTrackView(
       fresh: rows ? () => false : fresh,
       ensureRange,
       idsInRange,
+      entriesInRange,
       recheckMissing,
     }),
-    [rows, seedCount, state.count, state.viewId, state.sourceKey, state.totals, state.error, token, sourceKey, rowAt, fresh, ensureRange, idsInRange, recheckMissing],
+    [rows, seedCount, state.count, state.viewId, state.sourceKey, state.totals, state.error, token, sourceKey, rowAt, fresh, ensureRange, idsInRange, entriesInRange, recheckMissing],
   );
 }
 

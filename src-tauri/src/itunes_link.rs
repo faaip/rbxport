@@ -541,68 +541,112 @@ fn entries_of(snapshot: &MusicSnapshot, playlist: &MusicPlaylist) -> Vec<SourceE
 pub struct ViewEntriesDto {
     pub expected: crate::music_link::Expected,
     pub entries: Vec<crate::music_link::Entry>,
-    /// Selected tracks the playlist holds more than once: every copy is in
-    /// `entries`, so the window asks before removing them all.
-    pub repeated: u32,
 }
 
-/// The entries the rows showing a chosen track (`chosen`) stand for, in
-/// view order, through each row's `origin`; and how many chosen tracks
-/// appear on more than one row.
-fn chosen_entries(
-    view: &rbl_index::folder::FolderView,
-    sources: &[SourceEntry],
-    chosen: impl Fn(&rbl_index::folder::FolderEntry) -> Option<String>,
-) -> Option<(Vec<crate::music_link::Entry>, u32)> {
-    let mut entries = Vec::new();
-    let mut copies: HashMap<String, u32> = HashMap::new();
-    for (entry, origin) in view.entries.iter().zip(&view.origin) {
-        if let Some(key) = chosen(entry) {
-            let source = sources.get(*origin)?;
-            entries.push(crate::music_link::Entry { position: source.position, track: source.track });
-            *copies.entry(key).or_default() += 1;
-        }
-    }
-    let repeated = u32::try_from(copies.values().filter(|n| **n > 1).count()).unwrap_or(u32::MAX);
-    Some((entries, repeated))
-}
-
-/// The entries of every row of an open single-playlist view showing one of
-/// `ids` (collection ids, or `file:` ids for loose files). The table selects
-/// by track, so every copy of a selected track is removed.
-#[tauri::command]
-pub async fn itunes_view_entries(state: State<'_, Arc<AppState>>, view_id: u32, ids: Vec<String>) -> AppResult<ViewEntriesDto> {
-    use rbl_index::folder::FolderEntry;
-    let gone = || AppError::new(ErrorKind::NotFound, "Only a single iTunes playlist's tracks can be removed from it.");
-    let view = VIEWS
+fn view_of(view_id: u32) -> Option<Arc<ItunesView>> {
+    VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|(id, _)| *id == view_id)
         .map(|(_, v)| Arc::clone(v))
-        .ok_or_else(gone)?;
+}
+
+/// What every entry key of the view shares: its playlist, and that
+/// playlist's count and order hash as the view was built.
+fn key_base(view: &ItunesView) -> Option<(String, u64, &str)> {
+    match &view.expected {
+        crate::music_link::Expected::Playlist { id, count, order, .. } => Some((hex(*id), *count, order.as_str())),
+        _ => None,
+    }
+}
+
+/// The view's row `at`: its place in Music's order, its id, and its entry.
+fn row_entry(view: &ItunesView, library: &rbl_index::Library, folder: &rbl_index::folder::FolderView, at: usize) -> Option<(u32, String, crate::music_link::Entry)> {
+    let source = view.entries.get(*folder.origin.get(at)?)?;
+    let id = crate::explorer::row_id(library, folder, folder.entries.get(at)?)?;
+    Some((source.position, id, crate::music_link::Entry { position: source.position, track: source.track }))
+}
+
+/// What selecting rows `from..=to` of an open single-playlist view selects:
+/// each row's entry key, or its id where its entry cannot be named, so the
+/// list's positions stay whole. None for any other view.
+pub(crate) fn selection_keys(view_id: u32, library: &rbl_index::Library, folder: &rbl_index::folder::FolderView, from: usize, to: usize) -> Option<Vec<String>> {
+    let keys = entry_keys(view_id, library, folder, from, to)?;
+    let lo = from.min(to);
+    Some(
+        keys.into_iter()
+            .enumerate()
+            .filter_map(|(at, key)| key.or_else(|| crate::explorer::row_id(library, folder, folder.entries.get(lo + at)?)))
+            .collect(),
+    )
+}
+
+/// The entry keys ([`crate::row_entry`]) of rows `from..=to` (either way
+/// round) of an open single-playlist view (plan §9.9), or None when the view
+/// is not one: its rows are then selected by id.
+pub(crate) fn entry_keys(view_id: u32, library: &rbl_index::Library, folder: &rbl_index::folder::FolderView, from: usize, to: usize) -> Option<Vec<Option<String>>> {
+    keys_of(&*view_of(view_id)?, library, folder, from, to)
+}
+
+fn keys_of(view: &ItunesView, library: &rbl_index::Library, folder: &rbl_index::folder::FolderView, from: usize, to: usize) -> Option<Vec<Option<String>>> {
+    let (list, count, hash) = key_base(view)?;
+    let (lo, hi) = if from <= to { (from, to) } else { (to, from) };
+    let hi = hi.min(folder.len().checked_sub(1)?);
+    Some(
+        (lo..=hi)
+            .map(|at| {
+                let (position, id, _) = row_entry(view, library, folder, at)?;
+                Some(crate::row_entry::EntryKey { list: list.clone(), count, hash: hash.to_owned(), position, id }.format())
+            })
+            .collect(),
+    )
+}
+
+/// The entries `keys` name in an open single-playlist view, each through a
+/// row the view lists. One key that is stale (the playlist changed since
+/// the view was built), malformed, repeated, of another playlist or not
+/// listed (hidden by a search) refuses the whole request: a Remove acts on
+/// exactly the rows that were selected, or on none.
+fn chosen_entries(
+    view: &ItunesView,
+    library: &rbl_index::Library,
+    folder: &rbl_index::folder::FolderView,
+    keys: &[String],
+) -> Result<Vec<crate::music_link::Entry>, String> {
+    let again = || "The playlist changed. Select the tracks again.".to_owned();
+    let (list, count, hash) = key_base(view).ok_or_else(again)?;
+    let wanted = keys
+        .iter()
+        .map(|key| crate::row_entry::EntryKey::parse(key).filter(|k| k.list == list && k.count == count && k.hash == hash).ok_or_else(again))
+        .collect::<Result<Vec<_>, _>>()?;
+    let listed: HashMap<(u32, String), crate::music_link::Entry> =
+        (0..folder.len()).filter_map(|at| row_entry(view, library, folder, at)).map(|(position, id, entry)| ((position, id), entry)).collect();
+    let mut seen = HashSet::new();
+    wanted
+        .into_iter()
+        .map(|key| {
+            let at = (key.position, key.id);
+            let entry = *listed.get(&at).ok_or_else(again)?;
+            seen.insert(at).then_some(entry).ok_or_else(again)
+        })
+        .collect()
+}
+
+/// The entries the selected rows of an open single-playlist view stand
+/// for, by their entry keys: each selected copy of a track is its own row.
+#[tauri::command]
+pub async fn itunes_view_entries(state: State<'_, Arc<AppState>>, view_id: u32, entries: Vec<String>) -> AppResult<ViewEntriesDto> {
+    let gone = || AppError::new(ErrorKind::NotFound, "Only a single iTunes playlist's tracks can be removed from it.");
+    let view = view_of(view_id).ok_or_else(gone)?;
     let folder = state.folder_view(view_id).ok_or_else(gone)?;
     let library = state.library()?;
     blocking("itunes_view_entries", move || {
-        let mut rows: HashSet<u32> = HashSet::new();
-        let mut files: HashSet<&std::path::Path> = HashSet::new();
-        for id in &ids {
-            match rbl_index::folder::loose_path(id) {
-                Some(path) => {
-                    files.insert(path);
-                }
-                None => rows.extend(library.row_of(id)),
-            }
-        }
-        let (entries, repeated) = chosen_entries(&folder, &view.entries, |entry| match *entry {
-            FolderEntry::Track(row) => rows.contains(&row).then(|| format!("row {row}")),
-            FolderEntry::File(index) => folder.file(index).filter(|f| files.contains(f.path.as_path())).map(|f| f.path.display().to_string()),
-        })
-        .ok_or_else(gone)?;
-        if entries.is_empty() {
+        let chosen = chosen_entries(&view, &library, &folder, &entries).map_err(|reason| AppError::new(ErrorKind::Conflict, reason))?;
+        if chosen.is_empty() {
             return Err(AppError::new(ErrorKind::NotFound, "Those tracks are no longer in the list."));
         }
-        Ok(ViewEntriesDto { expected: view.expected.clone(), entries, repeated })
+        Ok(ViewEntriesDto { expected: view.expected.clone(), entries: chosen })
     })
     .await
 }
@@ -1129,28 +1173,66 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_row_names_its_own_entry_and_a_repeated_track_is_counted() {
-        use crate::music_link::Entry;
+    /// HOUSE in Music's order: track 1 at 0, track 2 at 1, a cloud-only
+    /// entry at 2, track 2 again at 3. The view is sorted so the second copy
+    /// of track 2 comes first; library rows 5 and 7 are tracks 1 and 2.
+    fn house_view() -> (ItunesView, rbl_index::Library, rbl_index::folder::FolderView) {
         use rbl_index::folder::{FolderEntry, FolderView};
         let source = |position, track| SourceEntry { position, track, path: PathBuf::from("/m/x.mp3") };
-        // Music's order: track 1 at 0, track 2 at 1, a cloud-only entry at 2, track 2 again at 3.
-        let sources = vec![source(0, 1), source(1, 2), source(3, 2)];
-        // Sorted by title, descending: the second copy first.
-        let mut view = FolderView::default();
-        view.entries = vec![FolderEntry::Track(7), FolderEntry::Track(7), FolderEntry::Track(5)];
-        view.origin = vec![2, 1, 0];
-        let only = |want: u32| move |e: &FolderEntry| matches!(*e, FolderEntry::Track(r) if r == want).then(|| format!("row {want}"));
-        assert_eq!(chosen_entries(&view, &sources, only(5)), Some((vec![Entry { position: 0, track: 1 }], 0)));
-        assert_eq!(
-            chosen_entries(&view, &sources, only(7)),
-            Some((vec![Entry { position: 3, track: 2 }, Entry { position: 1, track: 2 }], 1))
-        );
-        // A row the sources cannot have made is no answer at all.
-        view.origin = vec![9, 1, 0];
-        assert_eq!(chosen_entries(&view, &sources, only(7)), None);
+        let view = ItunesView {
+            expected: crate::music_link::Expected::Playlist { id: 0xA1, name: "HOUSE".into(), parent: None, count: 4, order: "00000000000000AA".into() },
+            entries: vec![source(0, 1), source(1, 2), source(3, 2)],
+        };
+        let mut library = rbl_index::Library::default();
+        library.ids = (0..8).map(|n| 1000 + n).collect();
+        let mut folder = FolderView::default();
+        folder.entries = vec![FolderEntry::Track(7), FolderEntry::Track(7), FolderEntry::Track(5)];
+        folder.origin = vec![2, 1, 0];
+        (view, library, folder)
     }
 
+    #[test]
+    fn each_copy_of_a_repeated_track_has_its_own_entry_key() {
+        let (view, library, folder) = house_view();
+        let keys: Vec<String> = keys_of(&view, &library, &folder, 2, 0).unwrap().into_iter().map(Option::unwrap).collect();
+        assert_eq!(
+            keys,
+            [
+                "entry:00000000000000A1:4:00000000000000AA:3:1007",
+                "entry:00000000000000A1:4:00000000000000AA:1:1007",
+                "entry:00000000000000A1:4:00000000000000AA:0:1005",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_removes_exactly_its_own_entry_or_nothing() {
+        use crate::music_link::Entry;
+        let (view, library, mut folder) = house_view();
+        let key = |position: u32, id: u32| format!("entry:00000000000000A1:4:00000000000000AA:{position}:{id}");
+        // The second copy alone, then both copies.
+        assert_eq!(chosen_entries(&view, &library, &folder, &[key(3, 1007)]), Ok(vec![Entry { position: 3, track: 2 }]));
+        assert_eq!(
+            chosen_entries(&view, &library, &folder, &[key(1, 1007), key(3, 1007)]),
+            Ok(vec![Entry { position: 1, track: 2 }, Entry { position: 3, track: 2 }])
+        );
+        let refused = |keys: &[String], folder: &rbl_index::folder::FolderView| chosen_entries(&view, &library, folder, keys).is_err();
+        // A plain id, a repeated key, a stale count or hash, another
+        // playlist, a position that holds another track: nothing at all.
+        assert!(refused(&["1007".into()], &folder));
+        assert!(refused(&[key(3, 1007), key(3, 1007)], &folder));
+        assert!(refused(&["entry:00000000000000A1:5:00000000000000AA:3:1007".into()], &folder));
+        assert!(refused(&["entry:00000000000000A1:4:00000000000000BB:3:1007".into()], &folder));
+        assert!(refused(&["entry:00000000000000A2:4:00000000000000AA:3:1007".into()], &folder));
+        assert!(refused(&[key(0, 1007)], &folder));
+        // One good key and one bad one: nothing.
+        assert!(refused(&[key(1, 1007), key(2, 1007)], &folder));
+        // A copy a search hides is not listed, so it is not removed.
+        folder.entries.truncate(1);
+        folder.origin.truncate(1);
+        assert!(refused(&[key(1, 1007)], &folder));
+        assert_eq!(chosen_entries(&view, &library, &folder, &[key(3, 1007)]), Ok(vec![Entry { position: 3, track: 2 }]));
+    }
 
     fn snapshot() -> MusicSnapshot {
         let mut files = HashMap::new();

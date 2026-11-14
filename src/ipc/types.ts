@@ -10,6 +10,11 @@
 /** One row of the track table. Kept flat and small: ~200 bytes of JSON. */
 export interface RowDto {
   id: string;
+  /**
+   * The row's own entry in the one playlist the view shows, where a track
+   * can appear twice (src-tauri/src/row_entry.rs): what selects the row.
+   */
+  entry?: string;
   trackNo: number;
   title: string;
   artist: string;
@@ -294,6 +299,8 @@ export interface Backend {
   fetchRows(viewId: number, offset: number, len: number, extraColumns?: readonly string[]): Promise<RowDto[]>;
   /** Ids between two row indices inclusive; used for shift-click across unfetched rows. */
   viewIdsInRange(viewId: number, from: number, to: number): Promise<string[]>;
+  /** What selecting rows `from..=to` selects: entry keys where the rows have them, ids elsewhere. */
+  viewEntriesInRange(viewId: number, from: number, to: number): Promise<string[]>;
   /**
    * Raw waveform bytes for a track, or an empty array when it has no analysis.
    * Sent as bytes rather than JSON: a colour waveform is several kilobytes of
@@ -1125,7 +1132,8 @@ export interface Backend {
   /** Reveals the iTunes edit log in Finder. */
   itunesShowLog(): Promise<void>;
   /** The entries of every row showing one of `ids` in an open single-playlist iTunes view. */
-  itunesViewEntries(viewId: number, ids: readonly string[]): Promise<MusicViewEntries>;
+  /** The entries the selected rows' entry keys name; refused whole if any is stale. */
+  itunesViewEntries(viewId: number, entries: readonly string[]): Promise<MusicViewEntries>;
   /**
    * What each dragged track (collection id or `file:` id) is in Music, and
    * whether `playlist` (a node id) already holds it.
@@ -2353,8 +2361,6 @@ export type MusicTrackMatch = { kind: "track"; id: string; held: boolean } | { k
 export interface MusicViewEntries {
   expected: MusicExpected;
   entries: MusicEntry[];
-  /** Selected tracks the playlist holds more than once: every copy is in `entries`. */
-  repeated: number;
 }
 
 /** `ParentID` of a playlist or folder at the top of the tree. */

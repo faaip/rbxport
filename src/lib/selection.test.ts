@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyClick, clickSettles, contextPress, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, modifierFor, pressModifier, pressSelects, selectAll,
-  selectedTracks, type ExtendMove, type SelectionState,
+  selectedTracks, trackIdOf, trackIdsOf, keyOf, isEntryKey, type ExtendMove, type SelectionState,
 } from "./selection";
 
 describe("selection", () => {
@@ -265,3 +265,28 @@ describe("extendSelection", () => {
     expect([...s.ids].sort()).toEqual(["gone", "r4", "r5"]);
   });
 });
+
+describe("one row, one entry (§9.9)", () => {
+  // The same string is parsed in src-tauri/src/row_entry.rs.
+  const FIXTURE = "entry:00000000000000A1:4:0123456789ABCDEF:3:file:/Music/a:b.mp3";
+
+  it("selects a row by its entry where it has one, by its id elsewhere", () => {
+    expect(keyOf({ id: "7", entry: FIXTURE })).toBe(FIXTURE);
+    expect(keyOf({ id: "7" })).toBe("7");
+    expect(isEntryKey(FIXTURE)).toBe(true);
+    expect(isEntryKey("file:/x.mp3")).toBe(false);
+  });
+
+  it("reads the track out of an entry key, colons in a file id included", () => {
+    expect(trackIdOf(FIXTURE)).toBe("file:/Music/a:b.mp3");
+    expect(trackIdOf("entry:A1:3:AA:2:7")).toBe("7");
+    expect(trackIdOf("12345")).toBe("12345");
+  });
+
+  it("hands tracks on once each, and the same set when there are no entries", () => {
+    const plain = new Set(["1", "2"]);
+    expect(trackIdsOf(plain)).toBe(plain);
+    expect([...trackIdsOf(new Set(["entry:A1:3:AA:0:7", "entry:A1:3:AA:2:7", "entry:A1:3:AA:1:5"]))]).toEqual(["7", "5"]);
+  });
+});
+

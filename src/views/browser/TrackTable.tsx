@@ -21,8 +21,8 @@ import { PAGE_SIZE } from "@/lib/rowCache";
 import { SEEDED_ROWS } from "@/lib/session";
 import { formatBitrate, formatBpm, formatBytes, formatDuration, formatEpochDate, formatShortDate } from "@/lib/format";
 import {
-  applyClick, clickSettles, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, pressModifier, pressSelects, selectAll,
-  selectedTracks, type CursorMove, type ExtendMove, type SelectionState,
+  applyClick, clickSettles, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, isEntryKey, keyOf, pressModifier,
+  pressSelects, selectAll, selectedTracks, trackIdsOf, uniqueTrackIds, type CursorMove, type ExtendMove, type SelectionState,
 } from "@/lib/selection";
 import { ContextMenu } from "@/components/ContextMenu";
 import {
@@ -538,7 +538,7 @@ const TrackRow = memo(function TrackRow({
       data-even={index % 2 === 1 || undefined}
       style={{ transform: `translate3d(0, ${top}px, 0)` }}
       onMouseDown={(e) => {
-        if (pressSelects(e, selected, MAC)) onSelect(index, row.id, e);
+        if (pressSelects(e, selected, MAC)) onSelect(index, keyOf(row), e);
       }}
       onPointerDown={(e) => {
         suppressClick.current = false;
@@ -569,7 +569,7 @@ const TrackRow = memo(function TrackRow({
       // release has shown it was not a drag.
       onClick={(e) => {
         if (suppressClick.current) return;
-        if (clickSettles(e, selected, MAC)) onSelect(index, row.id, e);
+        if (clickSettles(e, selected, MAC)) onSelect(index, keyOf(row), e);
         // A click on the waveform also previews the track from there; the
         // row is selected as well, as rekordbox's is.
         if (row.analysed) previewFromClick(e, row.id, row.durationSec, previewCues ? row.hotCues : NO_CUES);
@@ -1113,6 +1113,8 @@ let subBrowserEngaged = false;
 
 function rowKey(row: RowDto | undefined, slot: number | string | bigint, keyed: Set<string>): string {
   if (!row) return `slot-${String(slot)}`;
+  // A row with its own entry is unique already, copies of a track included.
+  if (row.entry !== undefined) return row.entry;
   if (!keyed.has(row.id)) {
     keyed.add(row.id);
     return row.id;
@@ -1218,6 +1220,13 @@ export const TrackTable = memo(function TrackTable({
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowsRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<SelectionState>(emptySelection);
+  // The selection holds what selects each row (`keyOf`): entry keys in one
+  // playlist's view, ids elsewhere. Everything that acts on tracks takes these.
+  const selectedIds = useMemo(() => trackIdsOf(selection.ids), [selection.ids]);
+  const hasEntries = useMemo(() => [...selection.ids].some(isEntryKey), [selection.ids]);
+  // What Remove from Playlist names: an iTunes playlist's selected rows'
+  // own entries (§9.9); the tracks everywhere else.
+  const removalKeys = () => (itunesList ? [...selection.ids] : [...selectedIds]);
   const [dragKey, setDragKey] = useState<ColumnKey | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; target: ColumnKey } | null>(null);
   // Live during a header-edge drag. A ref, not state: this updates per
@@ -1432,12 +1441,12 @@ export const TrackTable = memo(function TrackTable({
       virtualizer.scrollToIndex(index);
       const row = view.rowAt(index);
       if (row) {
-        setSelection({ ids: new Set([row.id]), anchorIndex: index });
+        setSelection({ ids: new Set([keyOf(row)]), anchorIndex: index });
         return;
       }
-      // Off screen and not yet fetched: the backend resolves the id at that
-      // index, since the selection is by id and survives a re-sort.
-      void view.idsInRange(index, index).then((ids) => {
+      // Off screen and not yet fetched: the backend resolves the key at that
+      // index, since the selection is by key and survives a re-sort.
+      void view.entriesInRange(index, index).then((ids) => {
         const id = ids[0];
         setSelection(
           id === undefined
@@ -1460,7 +1469,8 @@ export const TrackTable = memo(function TrackTable({
       if (el && needsCentering(COL_HEADER_H + index * rowH, rowH, el.scrollTop, el.clientHeight, COL_HEADER_H)) {
         virtualizer.scrollToIndex(index, { align: "center" });
       }
-      setSelection({ ids: new Set([id]), anchorIndex: index });
+      const key = (await view.entriesInRange(index, index))[0] ?? id;
+      setSelection({ ids: new Set([key]), anchorIndex: index });
       return true;
     },
     [view, virtualizer, rowH],
@@ -1481,7 +1491,7 @@ export const TrackTable = memo(function TrackTable({
     const pending = topSelectedAfterResize.current;
     topSelectedAfterResize.current = null;
     if (!pending || pending.view.count === 0) return;
-    void pending.view.idsInRange(0, pending.view.count).then((all) => {
+    void pending.view.entriesInRange(0, pending.view.count).then((all) => {
       const first = all.findIndex((id) => pending.ids.has(id));
       const el = scrollRef.current;
       if (first < 0 || !el) return;
@@ -1530,13 +1540,33 @@ export const TrackTable = memo(function TrackTable({
   const listedIds = useCallback((): Promise<string[]> => {
     const held = listedCache.current;
     if (held && held.token === view.token && held.count === view.count) return held.ids;
-    const entry = { token: view.token, count: view.count, ids: view.idsInRange(0, view.count) };
+    const entry = { token: view.token, count: view.count, ids: view.entriesInRange(0, view.count) };
     listedCache.current = entry;
     entry.ids.catch(() => {
       if (listedCache.current === entry) listedCache.current = null;
     });
     return entry.ids;
   }, [view]);
+  // A Music playlist's view rebuilt from a new read: selected entries it no
+  // longer lists are dropped, so a stale highlight never stays and a stale
+  // key never reaches a Remove (§9.9).
+  useEffect(() => {
+    if (!hasEntries) return;
+    let live = true;
+    void listedIds().then((listed) => {
+      if (!live) return;
+      const now = new Set(listed);
+      setSelection((s) => {
+        const kept = [...s.ids].filter((key) => !isEntryKey(key) || now.has(key));
+        return kept.length === s.ids.size ? s : { ...s, ids: new Set(kept) };
+      });
+    }).catch(() => {
+      // The keys stay; a Remove with a stale one is refused whole.
+    });
+    return () => {
+      live = false;
+    };
+  }, [hasEntries, view.token, listedIds]);
   const cursorCommand = (move: CursorMove) => () => {
     if (view.count === 0) return false;
     const page = Math.max(1, Math.floor((scrollRef.current?.clientHeight ?? 0) / rowH) - 1);
@@ -1591,7 +1621,7 @@ export const TrackTable = memo(function TrackTable({
     // so never fetched.
     selectAll: () => {
       if (view.count === 0) return false;
-      void view.idsInRange(0, view.count).then((ids) => {
+      void view.entriesInRange(0, view.count).then((ids) => {
         setSelection((s) => selectAll(s, ids));
       });
       return true;
@@ -1636,7 +1666,7 @@ export const TrackTable = memo(function TrackTable({
       // Whatever is selected, plus the row grabbed if it was not part of it —
       // dragging an unselected row should move that row, not the selection
       // somewhere else on screen.
-      if (!selection.ids.has(row.id)) {
+      if (!selection.ids.has(keyOf(row))) {
         onDragTracks?.({ ids: [row.id], row, sourceKind: spec.source.kind, position: { spec, index } });
         return;
       }
@@ -1649,15 +1679,15 @@ export const TrackTable = memo(function TrackTable({
       let firstIndex = index;
       for (let i = 0; i < view.count; i += 1) {
         const at = view.rowAt(i);
-        if (at && selection.ids.has(at.id)) {
+        if (at && selection.ids.has(keyOf(at))) {
           first = at;
           firstIndex = i;
           break;
         }
       }
-      onDragTracks?.({ ids: [...selection.ids], row: first, sourceKind: spec.source.kind, position: { spec, index: firstIndex } });
+      onDragTracks?.({ ids: [...selectedIds], row: first, sourceKind: spec.source.kind, position: { spec, index: firstIndex } });
     },
-    [selection.ids, onDragTracks, spec, view],
+    [selection.ids, selectedIds, onDragTracks, spec, view],
   );
 
   // The ids travelling with the hand, and where they would land. Held here
@@ -1765,12 +1795,13 @@ export const TrackTable = memo(function TrackTable({
       const slot = items.find((item) => item.index === index)?.key ?? index;
       const copyAbove = items.some((item) =>
         item.index < index && item.index < view.count && view.rowAt(item.index)?.id === row.id);
-      setDragSourceKey(copyAbove ? `${row.id}#${String(slot)}` : row.id);
-      carrying.current = selection.ids.has(row.id) ? [...selection.ids] : [row.id];
+      setDragSourceKey(row.entry ?? (copyAbove ? `${row.id}#${String(slot)}` : row.id));
+      // Keys, for a reorder; the tracks behind them go to the desktop.
+      carrying.current = selection.ids.has(keyOf(row)) ? [...selection.ids] : [keyOf(row)];
       startDragOut(row, index);
       if (!nativeTrackDragging()) return false;
       nativeDrag.current = true;
-      void dragTracksToDesktop(carrying.current)
+      void dragTracksToDesktop(uniqueTrackIds(carrying.current))
         .catch((error: unknown) => onDragError?.(error instanceof Error ? error.message : String(error)))
         // AppKit can finish before WKWebView dispatches its DOM drop. Keep
         // the track payload through that dispatch, including on cancellation.
@@ -1804,7 +1835,7 @@ export const TrackTable = memo(function TrackTable({
     setDropAt(null);
     if (!onReorder || moved === null || at === null || moved.length === 0) return;
     void (async () => {
-      const all = await view.idsInRange(0, view.count);
+      const all = await view.entriesInRange(0, view.count);
       const moving = new Set(moved);
       // The boundary the line was drawn at, counted in ids that are staying:
       // the carried rows are lifted out first, so the rows above the line are
@@ -1824,7 +1855,7 @@ export const TrackTable = memo(function TrackTable({
       const modifier = pressModifier(e, MAC);
       if (modifier === "range" && selection.anchorIndex !== null) {
         const anchor = selection.anchorIndex;
-        void view.idsInRange(anchor, index).then((ids) => {
+        void view.entriesInRange(anchor, index).then((ids) => {
           setSelection((s) => applyClick(s, { id, index }, "range", ids));
         });
         return;
@@ -1871,7 +1902,7 @@ export const TrackTable = memo(function TrackTable({
   // `updateMissingStatus` only when one row is selected), so a file that
   // went missing after the list was read shows once its row is picked
   // (#682). A stick's rows are not collection tracks.
-  const onlySelected = selection.ids.size === 1 ? [...selection.ids][0] : undefined;
+  const onlySelected = selection.ids.size === 1 ? [...selectedIds][0] : undefined;
   const { recheckMissing } = view;
   useEffect(() => {
     if (onlySelected === undefined || spec.source.kind === "device") return;
@@ -1892,7 +1923,7 @@ export const TrackTable = memo(function TrackTable({
     }
     for (let i = 0; i < view.count; i++) {
       const row = view.rowAt(i);
-      if (row?.id === only) {
+      if (row !== undefined && keyOf(row) === only) {
         onSelectedRow(row);
         return;
       }
@@ -1914,7 +1945,7 @@ export const TrackTable = memo(function TrackTable({
       // Right-clicking a row the selection does not hold selects it first, as
       // every list does: otherwise the menu acts on something else.
       setSelection((current) =>
-        current.ids.has(row.id) ? current : { ids: new Set([row.id]), anchorIndex: index },
+        current.ids.has(keyOf(row)) ? current : { ids: new Set([keyOf(row)]), anchorIndex: index },
       );
       setTrackMenu({ ...at, row });
     },
@@ -1929,13 +1960,13 @@ export const TrackTable = memo(function TrackTable({
     if (selection.ids.size === 0) return found;
     for (let i = 0; i < view.count && found.length < selection.ids.size; i++) {
       const row = view.rowAt(i);
-      if (row !== undefined && selection.ids.has(row.id)) found.push(row);
+      if (row !== undefined && selection.ids.has(keyOf(row))) found.push(row);
     }
     return found;
   }, [selection.ids, view]);
   const onSelection = (run: ((ids: string[]) => unknown) | undefined) => () => {
     if (!run || selection.ids.size === 0) return false;
-    run([...selection.ids]);
+    run([...selectedIds]);
     return true;
   };
   useCommands({
@@ -1948,7 +1979,7 @@ export const TrackTable = memo(function TrackTable({
     // Relocate goes through the tracks in the order the list shows them.
     relocate: () => {
       if (!onRelocate || selection.ids.size === 0) return false;
-      const chosen = selection.ids;
+      const chosen = selectedIds;
       void view.idsInRange(0, view.count)
         .then((listed) => onRelocate(inListOrder(chosen, listed)))
         .catch(() => onRelocate([...chosen]));
@@ -1974,9 +2005,9 @@ export const TrackTable = memo(function TrackTable({
       source: spec.source.kind,
       selected: selection.ids.size,
       rows,
-      loose: hasLooseId(selection.ids),
+      loose: hasLooseId(selectedIds),
     });
-  }, [listScope, spec.source.kind, selection.ids, view.token, selectedRows]);
+  }, [listScope, spec.source.kind, selection.ids, selectedIds, view.token, selectedRows]);
   useEffect(() => () => publishListMenuState(listScope, null), [listScope]);
 
   // Whether the Delete key speaks to this list: rekordbox's list hears it
@@ -2071,7 +2102,7 @@ export const TrackTable = memo(function TrackTable({
     if (dispatch(event, platform, target, keyOverrides) !== null) return;
     const action = itunesList ? "removeFromPlaylist" : deleteKeyAction(spec.source.kind);
     // A loose file is one of an iTunes playlist's own entries; elsewhere it is not the list's.
-    if (action === null || selection.ids.size === 0 || (!itunesList && hasLooseId(selection.ids))) return;
+    if (action === null || selection.ids.size === 0 || (!itunesList && hasLooseId(selectedIds))) return;
     event.preventDefault();
     if (event.repeat || removing.current) return;
     if (readOnly) {
@@ -2085,7 +2116,7 @@ export const TrackTable = memo(function TrackTable({
       removeFromTagList: onRemoveFromTagList,
     }[action];
     if (remove === undefined) return;
-    const ids = [...selection.ids];
+    const ids = removalKeys();
     removing.current = true;
     void remove(ids)
       .then((removed) => {
@@ -2117,10 +2148,11 @@ export const TrackTable = memo(function TrackTable({
     // Titles come from whatever pages are cached; the ids are the whole
     // selection, cached or not. The scan runs top to bottom, so the titles
     // map holds the cached selected rows in list order.
+    // Tracks, not rows: two selected copies of one track are one track.
     const titles = new Map<string, string>();
-    for (let i = 0; i < view.count && titles.size < selection.ids.size; i++) {
+    for (let i = 0; i < view.count && titles.size < selectedIds.size; i++) {
       const row = view.rowAt(i);
-      if (row && selection.ids.has(row.id)) titles.set(row.id, row.title);
+      if (row && selection.ids.has(keyOf(row))) titles.set(row.id, row.title);
     }
     const report = (ids: Iterable<string>) => {
       const tracks = selectedTracks(ids, titles);
@@ -2138,7 +2170,7 @@ export const TrackTable = memo(function TrackTable({
     // Reported in list order, as rekordbox orders its selection (see
     // `inListOrder`). With every selected row cached the scan above has the
     // order already.
-    if (titles.size === selection.ids.size) {
+    if (titles.size === selectedIds.size) {
       report(titles.keys());
       return;
     }
@@ -2148,22 +2180,22 @@ export const TrackTable = memo(function TrackTable({
     // list order already, which makes the second report a no-op. Pages
     // arriving re-run this effect; they must not ask again.
     if (listOrder.current) {
-      report(listOrder.current.order ?? selection.ids);
+      report(listOrder.current.order ?? selectedIds);
       return;
     }
-    report(selection.ids);
-    if (selection.ids.size < 2) return;
+    report(selectedIds);
+    if (selectedIds.size < 2) return;
     const asked = { ids: selection.ids, token: view.token, order: null as string[] | null };
     listOrder.current = asked;
     void listedIds().then((listed) => {
       if (listOrder.current !== asked) return;
-      asked.order = inListOrder(asked.ids, listed);
+      asked.order = uniqueTrackIds(inListOrder(asked.ids, listed));
       report(asked.order);
     }).catch(() => {
       // The order only decides which track's colour the information panel
       // shows; the selection already reported stands.
     });
-  }, [selection.ids, view, onSelectedTracks, listedIds]);
+  }, [selection.ids, selectedIds, view, onSelectedTracks, listedIds]);
 
   // An arrow drawn to rekordbox's geometry rather than the text arrows that
   // stood in for it: those render in the body font and sit off the baseline.
@@ -2483,7 +2515,7 @@ export const TrackTable = memo(function TrackTable({
                 trafficKey={trafficKey}
                 trafficReach={preferences.view.trafficLight}
                 top={item.start - COL_HEADER_H}
-                selected={row ? selection.ids.has(row.id) : false}
+                selected={row ? selection.ids.has(keyOf(row)) : false}
                 played={row ? played.has(row.id) : false}
                 onSelect={handleSelect}
                 onOpen={handleOpen}
@@ -2511,7 +2543,7 @@ export const TrackTable = memo(function TrackTable({
           label="Track"
           context={{ inPlaylist: deviceMenu.inPlaylist, hasFile: true, readOnly: readOnly || deviceMenu.busy }}
           onChoose={(action) => {
-            const ids = [...selection.ids];
+            const ids = [...selectedIds];
             if (action.startsWith("deviceAddToPlaylist:")) deviceMenu.onAdd(action.slice("deviceAddToPlaylist:".length), ids);
             else if (action === "removeFromPlaylist") deviceMenu.onRemove(ids);
           }}
@@ -2531,11 +2563,11 @@ export const TrackTable = memo(function TrackTable({
             inPlaylist: spec.source.kind === "playlist" || itunesList,
             inHistory: spec.source.kind === "history",
             hasFile: true,
-            loose: hasLooseId(selection.ids),
+            loose: hasLooseId(selectedIds),
             readOnly,
           }}
           onChoose={(action) => {
-            const ids = [...selection.ids];
+            const ids = [...selectedIds];
             if (action.startsWith("addToPlaylist:")) {
               onAddToPlaylist?.(action.slice("addToPlaylist:".length), ids);
               return;
@@ -2573,7 +2605,7 @@ export const TrackTable = memo(function TrackTable({
                 onShowInFinder?.(trackMenu.row);
                 break;
               case "removeFromPlaylist":
-                void onRemoveFromPlaylist?.(ids);
+                void onRemoveFromPlaylist?.(removalKeys());
                 break;
               case "removeFromHistory":
                 void onRemoveFromHistory?.(ids);

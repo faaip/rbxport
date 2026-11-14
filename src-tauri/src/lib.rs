@@ -34,6 +34,7 @@ mod new_library;
 mod diagnostics;
 mod explorer;
 mod itunes_link;
+mod row_entry;
 #[cfg_attr(not(test), expect(dead_code, reason = "the Music writer that sends through it lands in phase 2 (docs/plans/music-app-live-link.md §8c)"))]
 mod music_firewall;
 mod music_backup;
@@ -561,6 +562,7 @@ pub fn run() {
             commands::open_view,
             commands::fetch_rows,
             commands::view_ids_in_range,
+            commands::view_entries_in_range,
             commands::track_waveform,
             commands::track_pcm_waveform,
             analysis::analyse_track,

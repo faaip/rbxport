@@ -324,7 +324,14 @@ pub async fn fetch_rows(
     let extra_columns = extra_columns.unwrap_or_default();
     let handle = Arc::clone(&state);
     if let Some(folder) = state.folder_view(view_id) {
-        let mut rows = crate::explorer::fetch_rows(library, folder, offset, len).await?;
+        let mut rows = crate::explorer::fetch_rows(Arc::clone(&library), Arc::clone(&folder), offset, len).await?;
+        // A single Music playlist's rows name their own entries (§9.9).
+        if !rows.is_empty() {
+            let last = offset as usize + rows.len() - 1;
+            for (row, key) in rows.iter_mut().zip(crate::itunes_link::entry_keys(view_id, &library, &folder, offset as usize, last).unwrap_or_default()) {
+                row.entry = key;
+            }
+        }
         if extra_columns.is_empty() {
             Ok(rows)
         } else {
@@ -455,6 +462,29 @@ pub async fn view_ids_in_range(
             .collect())
     })
     .await
+}
+
+/// What selecting rows `from..=to` selects: each row's entry key where the
+/// view has them (a single Music playlist, §9.9), its id everywhere else.
+/// [`view_ids_in_range`] still answers ids, for everything that wants tracks.
+#[tauri::command]
+pub async fn view_entries_in_range(
+    state: State<'_, Arc<AppState>>,
+    view_id: u32,
+    from: u32,
+    to: u32,
+) -> AppResult<Vec<String>> {
+    if let Some(folder) = state.folder_view(view_id) {
+        let library = state.library()?;
+        let keys = blocking("view_entries_in_range", move || {
+            Ok(crate::itunes_link::selection_keys(view_id, &library, &folder, from as usize, to as usize))
+        })
+        .await?;
+        if let Some(keys) = keys {
+            return Ok(keys);
+        }
+    }
+    view_ids_in_range(state, view_id, from, to).await
 }
 
 /// Waveform bytes for a track, as raw bytes rather than JSON.

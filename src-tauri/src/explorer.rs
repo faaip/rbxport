@@ -178,13 +178,18 @@ pub async fn ids_in_range(
             .get(lo..=hi)
             .unwrap_or(&[])
             .iter()
-            .filter_map(|entry| match *entry {
-                FolderEntry::Track(row) => library.ids.get(row as usize).map(ToString::to_string),
-                FolderEntry::File(index) => folder.file(index).map(|file| loose_id(&file.path)),
-            })
+            .filter_map(|entry| row_id(&library, &folder, entry))
             .collect())
     })
     .await
+}
+
+/// A folder view row's id: the library's id, or a loose file's `file:` id.
+pub(crate) fn row_id(library: &Library, folder: &FolderView, entry: &FolderEntry) -> Option<String> {
+    match *entry {
+        FolderEntry::Track(row) => library.ids.get(row as usize).map(ToString::to_string),
+        FolderEntry::File(index) => folder.file(index).map(|file| loose_id(&file.path)),
+    }
 }
 
 /// A row for a file the library does not hold. Unanalysed, unrated, no
@@ -219,6 +224,7 @@ fn loose_row(position: usize, name: &str, id: &str, tags: Option<&rbl_index::fol
         // Listed because it was just read off the disk.
         missing: false,
         extra: None,
+        entry: None,
     }
 }
 
