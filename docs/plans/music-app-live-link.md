@@ -459,7 +459,7 @@ win.
   - To keep the cost low, held emptyings collect in one line, e.g. "Music cleared 3 ratings", with *Apply* and *Keep*. Clearing a rating on the phone therefore costs one click.
 - **BPM.** BPM pushes after analysis ask once per batch ("Write BPM to 900 tracks in Music?"), so they don't keep tripping the field breaker. Choices the user already made in the R14 diff never ask again.
 - **Shrink alerts (§8a item 12)** gain a *That was me* button. It clears the alert, unlocks the playlist and makes the current state the new baseline.
-- **Deletes.** More than 2 playlist deletes in 24 h needs a stronger confirmation, and a Music backup taken within the last hour.
+- **Deletes.** ~~More than 2 playlist deletes in 24 h needs a stronger confirmation, and a Music backup taken within the last hour.~~ Dropped by the user on 2026-11-14 (§9.8): every delete has the one confirmation.
 - **Checkpoints and older backups.** Every backup moves the checkpoint, so a slow glitch could stay under the threshold across several checkpoints. Recovery may therefore need an *older* set. The set taken just before each checkpoint is pinned, so retention never deletes it.
 - **Holding UX:**
   - one held-changes list in the iTunes section header, grouped by cause, e.g. "Music: 140 ratings cleared, 12 Nov 14:02";
@@ -716,7 +716,7 @@ Names are compared after NFC normalisation. Requests get the expected state from
    - Only events in mode `Send` whose outcome is *sent and read back* add an expectation. Shadow, refused and aborted events never do. A shadow delete of HOUSE must not hide a real vanish of HOUSE.
    - An expectation is cleared as soon as a library read shows it, or after 2 min (matching the re-reads). After that, any difference alerts. A playlist alerts if it loses more than max(20, 10 %) of its entries, or more than half of at least 4, or vanishes beyond that baseline. It is then read-only until *That was me* or recovery. In P4a this state is in memory; P4b persists it.
 5. **S8 count.** The thresholds are: remove more than max(20, 10 %) of a playlist's entries; delete a playlist with more than 50 entries; or delete a folder. Any of these needs `confirmed = <count>` from the one confirmation (§8c item 1). Without it, the backend answers "needs confirmation" with the count and the text.
-   - More than 2 playlist deletes in 24 h needs a **stronger** confirmation (typing the playlist's name) and a backup from the last hour. The delete count is kept in the link store, so it survives restarts.
+   - ~~More than 2 playlist deletes in 24 h needs a stronger confirmation.~~ Dropped on 2026-11-14 (§9.8).
 6. **Backups (S7).** A Matched Music backup set is needed from this app session and from the last 24 h. Otherwise one is taken first ("Backing up Music…", about 20 s). A failure refuses the edit and says why. This step runs in shadow mode too, and the journal counts backups that were not Matched (for example while iCloud is busy), so it shows whether this gate would block real use.
 7. **Precondition (S5).** A live Apple Event read of `{id, persistent ID}` of every entry of the target, compared with `expected`. On a mismatch the edit is refused with "HOUSE changed in Music since you started. Your edit wasn't applied." and the library is read again.
    - **Remove** maps each `(position, track pid)` to an entry id from this same read. The pid at that position must match.
@@ -859,3 +859,17 @@ Left as is: `read_facts`' folder child **count**, which counts every live child.
 - `read_smart` pairs two reads by length only; check its pid set against the tree's user playlists.
 - A failed title read drops out silently; show a placeholder.
 - Tests: a user's own smart playlist inside a folder, `read_smart` length mismatch, and the empty-library path. The shadow Fake answers "every user playlist" with HOUSE only.
+
+### 9.8 Fixes from the first in-app shadow session (2026-11-14)
+
+The user ran the app (`RBXPORT_TEST=1`) in shadow mode: a top-level Create, renames, a Move, Removes and three playlist deletes. Every event was Matched or depended on an earlier one, and the backup was Matched. Changes:
+- **The typed confirmation is dropped** (the user's decision). The third playlist delete in a day no longer asks for the name typed or a backup from the last hour. Every delete still has its one count confirmation, and every edit a backup from the last 24 h. Old `link.json` files (`deletes`) and requests (`typedName`) still load.
+- **Delete wording.** The user read "Delete Amapiano (1 track)?" plus a note naming the song as deleting the song. Confirmations now say the songs stay in the library, edit text says "song", and the window's note for a playlist delete names no songs (the journal still does).
+- **New Playlist and New Folder ask for a name first**, so no "Untitled Playlist" reaches other devices once sending exists.
+- **A smart playlist's right-click** shows a greyed "Smart playlists are filled by Music and can't be edited here" instead of nothing.
+
+Still open from that session:
+- **Per-row selection.** Clicking one copy of a repeated track selects both. Three Opus designs were compared; the plan is a per-row key made in Rust (Music position, track, and that playlist's count and order hash), resolved against the view for Remove. It gets its own plan and review.
+- **rekordbox has the same bug, worse:** removing one copy of a repeated track from a rekordbox playlist removes every copy (`remove_tracks_with_undo`, crates/rbl-db/src/write.rs), and reordering moves every copy. Undo restores them. A separate fix.
+- **Dragging Collection tracks onto an iTunes playlist did nothing.** Not reproduced yet.
+- **NITs:** NamePrompt has no component test; a second name prompt while one is open would leave the first unsettled; the new strings aren't in `ui.json`.

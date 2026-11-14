@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -125,17 +125,21 @@ impl MusicEdit {
     /// A short description for the journal and the window.
     fn describe(&self, name: &dyn Fn(u64) -> String) -> String {
         match self {
-            Self::Append { playlist, tracks } => format!("add {} to {}", count(tracks.len() as u64, "track", "tracks"), name(*playlist)),
+            Self::Append { playlist, tracks } => format!("add {} to {}", count(tracks.len() as u64, "song", "songs"), name(*playlist)),
             Self::Remove { playlist, entries } => format!("remove {} from {}", count(entries.len() as u64, "entry", "entries"), name(*playlist)),
             Self::CreatePlaylist { parent, name: new } => format!("make playlist \"{new}\" in {}", parent.map_or("the top level".into(), name)),
             Self::CreateFolder { parent, name: new } => format!("make folder \"{new}\" in {}", parent.map_or("the top level".into(), name)),
             Self::Rename { id, name: new } => format!("rename {} to \"{new}\"", name(*id)),
             Self::Move { id, into } => format!("move {} into {}", name(*id), name(*into)),
-            Self::DeletePlaylist { id } => format!("delete playlist {}", name(*id)),
+            Self::DeletePlaylist { id } => format!("delete the playlist {} ({SONGS_STAY})", name(*id)),
             Self::DeleteFolder { id } => format!("delete folder {}", name(*id)),
         }
     }
 }
+
+/// What every delete says, so it is never read as losing music: a
+/// playlist's songs are never deleted from the library (§8c item 3).
+const SONGS_STAY: &str = "its songs stay in your library";
 
 fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
@@ -259,9 +263,6 @@ fn same_name(a: &str, b: &str) -> bool {
 pub struct Confirmation {
     /// The count the person was shown and agreed to.
     pub count: u64,
-    /// The playlist's name, typed: the stronger confirmation (§8c item 1).
-    #[serde(default)]
-    pub typed_name: Option<String>,
 }
 
 /// One request from the window.
@@ -311,10 +312,6 @@ pub struct LinkStore {
     pub ticks: Vec<u64>,
     #[serde(default)]
     pub identity: Option<Identity>,
-    /// When playlists were deleted, in seconds since 1970, for the 24 h
-    /// count. Only sent deletes are recorded.
-    #[serde(default)]
-    pub deletes: Vec<u64>,
     /// The latest request ids, oldest first.
     #[serde(default)]
     pub requests: VecDeque<String>,
@@ -355,10 +352,6 @@ impl LinkStore {
             }
         }
         out
-    }
-
-    fn deletes_within(&self, now: u64, window: u64) -> usize {
-        self.deletes.iter().filter(|at| now.saturating_sub(**at) < window || **at > now).count()
     }
 
     fn remember(&mut self, request: &str) {
@@ -556,10 +549,6 @@ pub trait Env {
     fn now(&self) -> Instant;
     /// Told how old the facts are as each event is checked: for tests.
     fn checked_at(&self, _age: Duration) {}
-    /// Seconds since 1970.
-    fn unix_now(&self) -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
-    }
 }
 
 /// One check the pipeline ran.
@@ -590,8 +579,8 @@ pub enum Verdict {
     Checked { sound: bool },
     /// The edit stopped at a check, before anything would be sent.
     Refused { reason: String },
-    /// The person must confirm `count` first; `typed` asks for the name.
-    NeedsConfirmation { count: u64, typed: bool, text: String },
+    /// The person must confirm `count` first.
+    NeedsConfirmation { count: u64, text: String },
 }
 
 /// What the window is told about one edit.
@@ -709,23 +698,16 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         _ => 0,
     };
     let shown = s8_count(edit, shown_total);
-    let now = env.unix_now();
-    let typed = matches!(edit, MusicEdit::DeletePlaylist { .. }) && link.deletes_within(now, 24 * 3600) >= 2;
     if let Some(needed) = needs_confirmation(edit, shown) {
-        let ok = request.confirmed.as_ref().is_some_and(|c| {
-            c.count == needed
-                && (!typed || c.typed_name.as_deref().zip(edit.target().and_then(|id| names.get(&id))).is_some_and(|(t, p)| same_name(t, &p.name)))
-        });
-        if !ok {
-            run.report.verdict = Verdict::NeedsConfirmation { count: needed, typed, text: confirmation_text(edit, needed, &name) };
+        if request.confirmed.as_ref().is_none_or(|c| c.count != needed) {
+            run.report.verdict = Verdict::NeedsConfirmation { count: needed, text: confirmation_text(edit, needed, &name) };
             return run.report;
         }
         run.pass("count", format!("{needed} confirmed"));
     }
 
-    // 6. Backups (S7). More than 2 playlist deletes a day need a fresh one.
-    let within = if typed { Duration::from_secs(3600) } else { Duration::from_secs(24 * 3600) };
-    if let Err(reason) = env.backup(within) {
+    // 6. Backups (S7).
+    if let Err(reason) = env.backup(Duration::from_secs(24 * 3600)) {
         return run.refuse("backup", format!("No Music backup could be made, so nothing was changed: {reason}"));
     }
     run.pass("backup", "a verified Music backup");
@@ -912,11 +894,23 @@ fn needs_confirmation(edit: &MusicEdit, count: u64) -> Option<u64> {
 }
 
 fn confirmation_text(edit: &MusicEdit, n: u64, name: &dyn Fn(u64) -> String) -> String {
-    let devices = "This also changes it on your iPhone and other devices.";
+    let stay = match n {
+        0 => "",
+        1 => " The song stays in your library.",
+        _ => " The songs stay in your library.",
+    };
     match edit {
-        MusicEdit::DeletePlaylist { id } => format!("Delete {} ({})? It is also removed from your iPhone and other devices.", name(*id), count(n, "track", "tracks")),
+        MusicEdit::DeletePlaylist { id } => format!(
+            "Delete the playlist {} ({})?{stay} The playlist is also removed from your iPhone and other devices.",
+            name(*id),
+            count(n, "song", "songs"),
+        ),
         MusicEdit::DeleteFolder { id } => format!("Delete the empty folder {}? It is also removed from your iPhone and other devices.", name(*id)),
-        MusicEdit::Remove { playlist, .. } => format!("Remove {} from {}? {devices}", count(n, "track", "tracks"), name(*playlist)),
+        MusicEdit::Remove { playlist, .. } => format!(
+            "Remove {} from {}?{stay} The playlist also changes on your iPhone and other devices.",
+            count(n, "song", "songs"),
+            name(*playlist),
+        ),
         _ => String::new(),
     }
 }
@@ -1149,6 +1143,9 @@ fn events(
                 EventOutcome::Unverified
             };
             let tracks: Vec<String> = planned.probes.iter().filter_map(|p| p.title().map(str::to_owned)).collect();
+            // The journal names every song; the window's note does not for a
+            // playlist delete, whose songs stay in the library.
+            let shown = if matches!(edit, MusicEdit::DeletePlaylist { .. }) { Vec::new() } else { tracks.clone() };
             let line = JournalLine::Event {
                 request: request.request.clone(),
                 n: next + 1,
@@ -1156,12 +1153,12 @@ fn events(
                 aeprint: planned.aeprint.clone(),
                 check: planned.check.clone(),
                 outcome,
-                tracks: tracks.clone(),
+                tracks,
             };
             if let Err(e) = run.journal.write(&line) {
                 return refused(next, e.full_message());
             }
-            run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check.clone(), outcome, tracks });
+            run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check.clone(), outcome, tracks: shown });
             if let Err(refusal) = planned.check {
                 return refused(next, format!("The firewall refused an event: {refusal}"));
             }
@@ -1540,7 +1537,6 @@ pub mod app {
             let report = run(&env, &mut store, &journal, &request);
             with_store(|_, held| {
                 held.requests = store.requests;
-                held.deletes = store.deletes;
                 Ok(())
             })?;
             Ok(report)

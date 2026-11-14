@@ -399,7 +399,7 @@ fn request(env: &TestEnv, edit: MusicEdit) -> EditRequest {
 }
 
 fn confirmed(mut request: EditRequest, count: u64) -> EditRequest {
-    request.confirmed = Some(Confirmation { count, typed_name: None });
+    request.confirmed = Some(Confirmation { count });
     request
 }
 
@@ -546,7 +546,7 @@ fn a_large_removal_asks_once_with_its_count() {
     let entries: Vec<Entry> = (0..25).map(|i| Entry { position: i, track: track_pid(u64::from(i + 1) % 5 + 1) }).collect();
     let ask = request(&env, MusicEdit::Remove { playlist: BIG, entries });
     let report = run(&env, &mut link(), &journal, &ask);
-    assert!(matches!(report.verdict, Verdict::NeedsConfirmation { count: 25, typed: false, .. }), "{report:?}");
+    assert!(matches!(report.verdict, Verdict::NeedsConfirmation { count: 25, .. }), "{report:?}");
     assert_eq!(env.music.reads.get(), 0, "asked before Music is read");
     let mut again = confirmed(ask, 25);
     again.request = "another".into();
@@ -588,23 +588,44 @@ fn no_event_is_checked_against_facts_older_than_five_seconds() {
 }
 
 #[test]
-fn a_third_delete_in_a_day_needs_the_name_typed_and_a_fresh_backup() {
+fn every_delete_asks_once_with_its_count_and_needs_a_backup_from_the_last_day() {
     let env = env();
     let (_dir, journal) = journal();
     let mut store = link();
-    let now = env.unix_now();
-    store.deletes = vec![now - 3600, now - 7200];
     let ask = request(&env, MusicEdit::DeletePlaylist { id: DISCO });
     let report = run(&env, &mut store, &journal, &ask);
-    assert!(matches!(report.verdict, Verdict::NeedsConfirmation { count: 1, typed: true, .. }), "{report:?}");
-    let mut wrong = confirmed(ask.clone(), 1);
-    wrong.request = "b".into();
-    assert!(matches!(run(&env, &mut store, &journal, &wrong).verdict, Verdict::NeedsConfirmation { .. }));
-    let mut right = wrong.clone();
-    right.request = "c".into();
-    right.confirmed = Some(Confirmation { count: 1, typed_name: Some("Disco".into()) });
-    assert!(sound(&run(&env, &mut store, &journal, &right)));
-    assert_eq!(env.backups_asked.borrow().last(), Some(&Duration::from_secs(3600)));
+    // It says the playlist's song stays in the library: no delete reads as losing music.
+    assert!(matches!(&report.verdict, Verdict::NeedsConfirmation { count: 1, text } if text.contains("(1 song)? The song stays in your library.")), "{report:?}");
+    let mut yes = confirmed(ask, 1);
+    yes.request = "b".into();
+    assert!(sound(&run(&env, &mut store, &journal, &yes)));
+    assert_eq!(env.backups_asked.borrow().last(), Some(&Duration::from_secs(24 * 3600)));
+}
+
+#[test]
+fn a_playlist_delete_names_its_songs_in_the_journal_but_not_in_the_window() {
+    let env = env();
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: DISCO }), 1));
+    assert!(sound(&report), "{report:?}");
+    assert!(report.what.contains("its songs stay in your library"), "{}", report.what);
+    assert!(report.events.iter().all(|e| e.tracks.is_empty()), "{:?}", report.events);
+    let journalled: Vec<Vec<String>> = lines(&journal).into_iter().filter_map(|l| match l {
+        JournalLine::Event { tracks, .. } => Some(tracks),
+        _ => None,
+    }).collect();
+    assert_eq!(journalled[0], vec![format!("track {:X}", track_pid(4))]);
+}
+
+#[test]
+fn settings_and_requests_from_before_the_typed_confirmation_was_dropped_still_load() {
+    let store: LinkStore = serde_json::from_str(r#"{"mode":"shadow","ticks":["A1"],"deletes":[1,2],"requests":[]}"#).unwrap();
+    assert_eq!(store.ticks, vec![0xA1]);
+    let request: EditRequest = serde_json::from_str(
+        r#"{"request":"r","edit":{"kind":"deletePlaylist","id":"A2"},"expected":[],"confirmed":{"count":1,"typedName":"Disco"}}"#,
+    )
+    .unwrap();
+    assert_eq!(request.confirmed, Some(Confirmation { count: 1 }));
 }
 
 #[test]

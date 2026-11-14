@@ -79,7 +79,10 @@ describe("iTunes edits", () => {
     const labels = (rows: ReturnType<typeof itunesTreeMenu>) => entriesOf(rows).map((r) => r.label);
     expect(labels(itunesTreeMenu("itunes"))).toEqual(["Choose Playlists…", "Reload iTunes Library"]);
     expect(itunesTreeMenu("itunesPlaylist")).toEqual([]);
-    expect(itunesTreeMenu("itunesSmartPlaylist", { editing: true })).toEqual([]);
+    expect(itunesTreeMenu("itunesSmartPlaylist", { editing: true })).toEqual([
+      { label: "Smart playlists are filled by Music and can't be edited here", action: null },
+    ]);
+    expect(itunesTreeMenu("itunesSmartPlaylist")).toEqual([]);
     expect(labels(itunesTreeMenu("itunesPlaylist", { editing: true, folders: [{ id: "music:D", name: "DJ" }] })))
       .toEqual(["Rename", "Move To Folder", "Delete Playlist"]);
     const folder = entriesOf(itunesTreeMenu("itunesFolder", { editing: true }));

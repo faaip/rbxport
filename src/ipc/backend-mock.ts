@@ -3788,7 +3788,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesClearAlert: (id) => wait((musicLink = { ...musicLink, alerts: musicLink.alerts.filter((a) => a.id !== id) })),
     itunesEdit: (request) => wait<MusicEditReport>(
       (request.edit.kind === "deletePlaylist" || request.edit.kind === "deleteFolder") && !request.confirmed
-        ? { what: request.edit.kind, verdict: { kind: "needsConfirmation", count: 1, typed: false, text: "Delete it? It is also removed from your iPhone and other devices." }, checks: [], events: [], journal: musicLink.journal }
+        ? { what: request.edit.kind, verdict: { kind: "needsConfirmation", count: 1, text: "Delete the playlist? The song stays in your library. The playlist is also removed from your iPhone and other devices." }, checks: [], events: [], journal: musicLink.journal }
         : { what: request.edit.kind, verdict: { kind: "checked", sound: true }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
     ),
     itunesShowLog: () => wait(undefined),

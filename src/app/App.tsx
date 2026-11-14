@@ -77,8 +77,8 @@ import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
-import { TypedConfirm } from "@/views/tree/TypedConfirm";
 import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
+import { NamePrompt, type NamePromptState } from "@/views/tree/NamePrompt";
 import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
 import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
@@ -1109,6 +1109,14 @@ function AppBody() {
     [runEdit, showPending, refuseLoose, analysisPrefs.writeKeyTag],
   );
 
+  // The name of a new Music playlist or folder, asked before it is made.
+  const [namePrompt, setNamePrompt] = useState<NamePromptState | null>(null);
+  const askName = useCallback(async (title: string, initial: string): Promise<string | null> => {
+    const name = await new Promise<string | null>((settle) => setNamePrompt({ title, initial, settle }));
+    setNamePrompt(null);
+    return name;
+  }, []);
+
   // Tracks a playlist already holds: left out, added again, or asked about
   // per Preferences. Null when the question was cancelled, which stops the add.
   const [duplicatePrompt, setDuplicatePrompt] = useState<{
@@ -1203,7 +1211,7 @@ function AppBody() {
     [t],
   );
   const itunesEdit = useItunesEditing({
-    itunes, report, refuse, ask: confirmItunes, askDuplicates,
+    itunes, report, refuse, ask: confirmItunes, askDuplicates, askName,
     untitled: { playlist: t("Untitled Playlist"), folder: t("Untitled Folder") },
   });
   /** The open list is one of Music's playlists, and edits to it are checked. */
@@ -3753,9 +3761,7 @@ function AppBody() {
           onCancel={() => setChoosingItunes(false)}
         />
       ) : null}
-      {itunesEdit.typedPrompt ? (
-        <TypedConfirm prompt={itunesEdit.typedPrompt} />
-      ) : null}
+      {namePrompt ? <NamePrompt prompt={namePrompt} /> : null}
       {/* Before Preferences, so the import preferences it opens are drawn over it. */}
       {syncOpen ? (
         <SyncManager onClose={() => setSyncOpen(false)} onSynced={refreshDevices} onOpenPreferences={setSettingsOpen} />

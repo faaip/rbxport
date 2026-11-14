@@ -2302,15 +2302,15 @@ export interface MusicEditRequest {
   edit: MusicEdit;
   /** One per object the edit touches; a Create's is its parent's (or the top's). */
   expected: MusicExpected[];
-  confirmed?: { count: number; typedName?: string | null } | null;
+  confirmed?: { count: number } | null;
 }
 
 export type MusicEditVerdict =
   /** Shadow mode: every check ran; nothing was sent. */
   | { kind: "checked"; sound: boolean }
   | { kind: "refused"; reason: string }
-  /** Confirm `count` first; `typed` asks for the playlist's name to be typed. */
-  | { kind: "needsConfirmation"; count: number; typed: boolean; text: string };
+  /** Confirm `count` first. */
+  | { kind: "needsConfirmation"; count: number; text: string };
 
 export interface MusicEditReport {
   what: string;

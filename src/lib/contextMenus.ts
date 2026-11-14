@@ -483,7 +483,9 @@ export function itunesTreeMenu(
     }
     return rows;
   }
-  if (!editing || kind === "itunesSmartPlaylist") return [];
+  if (!editing) return [];
+  // Music fills a smart playlist by its rules: say so rather than show nothing.
+  if (kind === "itunesSmartPlaylist") return [{ label: "Smart playlists are filled by Music and can't be edited here", action: null }];
   if (kind === "itunesFolder") {
     return [
       ...create,
