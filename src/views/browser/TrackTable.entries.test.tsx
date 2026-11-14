@@ -64,12 +64,14 @@ function houseBackend(): Backend {
   };
 }
 
-function render(libraryGeneration = 0) {
+const SET: ViewSpec = { source: { kind: "playlist", id: "9" }, sort: "title", descending: false, query: "" };
+
+function render(libraryGeneration = 0, spec: ViewSpec = HOUSE) {
   act(() => {
     root.render(
       <PreferencesProvider value={{ preferences: DEFAULT_PREFERENCES, update: noop, reset: noop }}>
         <TrackTable
-          spec={HOUSE}
+          spec={spec}
           onSortChange={noop}
           title="HOUSE"
           query=""
@@ -83,6 +85,10 @@ function render(libraryGeneration = 0) {
           libraryGeneration={libraryGeneration}
           onRate={noop}
           onRemoveFromItunes={(_viewId, keys) => {
+            removed.push([...keys]);
+            return Promise.resolve(false);
+          }}
+          onRemoveFromPlaylist={(keys) => {
             removed.push([...keys]);
             return Promise.resolve(false);
           }}
@@ -172,5 +178,17 @@ describe("a track a Music playlist holds twice", () => {
     key({ key: "Delete", code: "Delete" });
     await settle();
     expect(removed).toEqual([[entry(0, "7"), entry(2, "7")]]);
+  });
+
+  it("does the same in a rekordbox playlist: one copy, one entry", async () => {
+    render(0, SET);
+    await settle();
+    await settle();
+    press(1);
+    await settle();
+    expect(isSelected()).toEqual([false, true, false]);
+    key({ key: "Delete", code: "Delete" });
+    await settle();
+    expect(removed).toEqual([[entry(2, "7")]]);
   });
 });

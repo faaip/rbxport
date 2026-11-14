@@ -348,6 +348,8 @@ pub async fn fetch_rows(
             let mut rows = rows_to_dto(&library, window, offset);
             for (position, row) in rows.iter_mut().enumerate() {
                 row.track_no = view.track_no_at(offset.saturating_add(position));
+                // A playlist's rows name their own entries (§9.9).
+                row.entry = crate::row_entry::of_view_row(&view, offset.saturating_add(position), &row.id);
             }
             if !extra_columns.is_empty() { enrich_rows(&handle, &mut rows, &extra_columns)?; }
             Ok(rows)
@@ -482,6 +484,23 @@ pub async fn view_entries_in_range(
         .await?;
         if let Some(keys) = keys {
             return Ok(keys);
+        }
+    } else if let Ok(view) = state.view(view_id) {
+        if view.entry_base().is_some() {
+            let library = state.library()?;
+            return blocking("view_entries_in_range", move || {
+                let (lo, hi) = if from <= to { (from as usize, to as usize) } else { (to as usize, from as usize) };
+                let hi = hi.min(view.rows.len().saturating_sub(1));
+                Ok((lo..=hi)
+                    .filter_map(|at| {
+                        let id = library.ids.get(*view.rows.get(at)? as usize)?.to_string();
+                        // A row with no entry (none should) stays by id, so the
+                        // positions stay whole; an edit naming it is refused.
+                        Some(crate::row_entry::of_view_row(&view, at, &id).unwrap_or(id))
+                    })
+                    .collect())
+            })
+            .await;
         }
     }
     view_ids_in_range(state, view_id, from, to).await
@@ -4282,8 +4301,11 @@ pub async fn remove_tracks_from_playlist<R: tauri::Runtime>(
     playlist: String,
     tracks: Vec<String>,
 ) -> AppResult<EditHistoryDto> {
+    // The selected rows' own entries (§9.9): one copy of a repeated track is
+    // that copy alone.
+    let (expected, chosen) = keyed(&playlist, &tracks)?;
     recorded_edit(app, state, "remove_tracks_from_playlist", Touched::Playlists, "Remove Tracks from Playlist", move |w| {
-        w.remove_tracks_with_undo(&playlist, &tracks).map(|(_, edit)| LibraryEdit::RemovePlaylistTracks(edit))
+        w.remove_entries_with_undo(&playlist, &expected, &chosen).map(|(_, edit)| LibraryEdit::RemovePlaylistTracks(edit))
     }).await
 }
 
@@ -4851,6 +4873,28 @@ pub async fn remove_from_collection<R: tauri::Runtime>(
     .await
 }
 
+/// AppleScript's `remove`: every copy of each track, as a script names
+/// tracks, not rows (§9.9). The window removes by its rows' entries instead
+/// ([`remove_tracks_from_playlist`]).
+pub(crate) async fn remove_every_copy_from_playlist<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    playlist: String,
+    tracks: Vec<String>,
+) -> AppResult<EditHistoryDto> {
+    recorded_edit(app, state, "remove_every_copy_from_playlist", Touched::Playlists, "Remove Tracks from Playlist", move |w| {
+        w.remove_every_copy_with_undo(&playlist, &tracks).map(|(_, edit)| LibraryEdit::RemovePlaylistTracks(edit))
+    }).await
+}
+
+/// The entries the keys of a playlist edit name, or the refusal that sends
+/// the person back to the list: a stale, foreign or plain key is never
+/// turned into an edit by track.
+fn keyed(playlist: &str, keys: &[String]) -> AppResult<(rbl_db::write::EntryState, Vec<rbl_db::write::EntryRef>)> {
+    crate::row_entry::playlist_refs(playlist, keys)
+        .ok_or_else(|| AppError::new(ErrorKind::Conflict, "The playlist changed. Select the tracks again."))
+}
+
 /// A drag into a new order, or Renumber Track Order: one Undo (#499).
 #[tauri::command]
 pub async fn reorder_playlist<R: tauri::Runtime>(
@@ -4859,8 +4903,10 @@ pub async fn reorder_playlist<R: tauri::Runtime>(
     playlist: String,
     tracks: Vec<String>,
 ) -> AppResult<u32> {
+    // Every entry, by its own key, in the new order (§9.9).
+    let (expected, order) = keyed(&playlist, &tracks)?;
     recorded_edit(app, state, "reorder_playlist", Touched::Playlists, "Reorder Playlist", move |w| {
-        w.reorder_with_undo(&playlist, &tracks).map(|(_, edit)| LibraryEdit::ReorderPlaylist(edit))
+        w.reorder_entries_with_undo(&playlist, &expected, &order).map(|(_, edit)| LibraryEdit::ReorderPlaylist(edit))
     })
     .await
     .map(|dto| dto.generation)

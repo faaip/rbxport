@@ -891,7 +891,7 @@ fn read_lists(
 
     let mut stmt = conn.prepare(&format!(
         "SELECT `{key}`, ContentID FROM `{members}`
-         WHERE rb_local_deleted = 0 ORDER BY `{key}`, TrackNo",
+         WHERE rb_local_deleted = 0 ORDER BY `{key}`, TrackNo, ID",
         key = tables.list_key,
         members = tables.members,
     ))?;
@@ -902,7 +902,8 @@ fn read_lists(
         let (Some(playlist_id), Some(content_id)) = (playlist_id, content_id) else {
             continue;
         };
-        let content_key = content_id.parse::<u64>().unwrap_or(0);
+        // The same rule as every keyed write's (`rbl_db::write::playlist_entries`).
+        let Some(content_key) = rbl_db::write::entry_track(&content_id) else { continue };
         let (Some(&pi), Some(&row)) =
             (index_by_id.get(&playlist_id), content_row.get(&content_key))
         else {

@@ -998,6 +998,23 @@ The by-content `reorder` path is deleted too.
   - A range keeps such a row by its id, so list positions stay whole.
   - The prune also drops selected copies that a search hides. That matches the backend, which refuses hidden keys anyway.
 
+**(b) as built (2026-11-14).**
+- **One definition of a playlist's entries.** `rbl_db::write::playlist_entries`: live memberships whose `ContentID` is a live track, `ORDER BY TrackNo, ID`. `entry_track` is the "live track" rule (a number other than 0), and the index loader uses it too. `renumber_from` and `reorder` break ties by ID. The index cache is format 18.
+- **One order hash:** `rbl_core::order::order_hash`, used by the index, the writer and the Music link.
+- **The index.** `View::entry_base` (the playlist id, count and hash from the very rows the view was built from) and `entry_position` (stored track number less one). `row_entry::of_view_row` mints keys in `fetch_rows` and `view_entries_in_range`.
+- **The writer:**
+  - `remove_entries_with_undo` and `reorder_entries_with_undo` run in one transaction, check count, hash, position and track, refuse duplicates and (for a reorder) a partial order, and keep exact Undo and Redo;
+  - `remove_tracks_from_playlist` and `reorder_playlist` accept only keys of that playlist in one state (`row_entry::playlist_refs`);
+  - the by-content `remove_tracks_with_undo` and `reorder_with_undo` are deleted.
+- **Window.** A rekordbox playlist sends keys for Remove; Renumber sends keys (refused while a search narrows the list); moved rows are selected again after a reorder.
+- **Deviations:**
+  - **AppleScript's `remove`** (src-tauri/src/scripting/cocoa.rs) called the by-content command, which the plan missed. A script names tracks, not rows, so it now has its own `remove_every_copy_with_undo` and command, used by nothing else.
+  - **The by-content `remove_tracks` and `reorder` primitives stay,** used only by rbl-db's own tests and an example.
+  - **`copyAbove` stays** for lists without entries (histories, the Tag List).
+  - **The browser mock** (src/ipc/backend-mock.ts) still removes and reorders by track, and its rows carry no `entry`: it serves the e2e and dev builds, not the safety path.
+  - **The playlist's id and member rows are read under separate locks** in `entry_base_of`. A reload in between could only make the writer refuse.
+  - **The rekordbox reorder and Renumber are not yet tested from the window;** the writer tests cover them.
+
 ### 9.10 Speed (decided 2026-11-14; after per-row selection)
 
 Two Opus investigations, with numbers measured on the real library:

@@ -2488,29 +2488,70 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
-    /// Removes tracks while retaining the exact membership rows and ordering
-    /// needed to undo the operation without manufacturing replacement rows.
-    pub fn remove_tracks_with_undo(
+    /// Removes exactly the entries `chosen` names from `playlist`, keeping
+    /// the membership rows and the order needed to undo it
+    /// (docs/plans/music-app-live-link.md §9.9).
+    ///
+    /// Each entry is a place in [`playlist_entries`] and the track there. In
+    /// one transaction, nothing is written unless the playlist still holds
+    /// what `state` says the window saw, every place holds its track, and no
+    /// place is named twice: one copy of a repeated track is that copy alone.
+    pub fn remove_entries_with_undo(
         &mut self,
         playlist: &str,
-        contents: &[String],
+        state: &EntryState,
+        chosen: &[EntryRef],
     ) -> Result<(Changed, PlaylistTrackRemoval)> {
-        let conn = self.library.connection();
-        let mut statement = conn.prepare(
-            "SELECT ID, ContentID FROM djmdSongPlaylist
-             WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo, ID",
-        )?;
-        let memberships: Vec<(String, String)> = statement
-            .query_map(params![playlist], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(statement);
-        let order = memberships.iter().map(|(id, _)| id.clone()).collect();
-        let removed = memberships.into_iter()
-            .filter_map(|(id, content)| contents.contains(&content).then_some(id))
+        if chosen.is_empty() {
+            return Err(DbError::WriteRefused("no tracks to remove".to_owned()));
+        }
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        refuse_if_smart(&tx, playlist)?;
+        let entries = checked_entries(&tx, playlist, state)?;
+        let removed = memberships_of(&entries, chosen)?;
+        let order = numbered_members(&tx, playlist)?.into_iter().map(|(id, _)| id).collect();
+        let mut rows = 0;
+        let mut usn = next_usn(&tx)? - 1;
+        for id in &removed {
+            usn += 1;
+            rows += tx.execute(
+                "UPDATE djmdSongPlaylist SET rb_local_deleted = 1, rb_local_usn = ?1, updated_at = ?2
+                 WHERE ID = ?3 AND PlaylistID = ?4 AND rb_local_deleted = 0",
+                params![usn, stamp, id, playlist],
+            )?;
+        }
+        if rows != removed.len() {
+            return Err(DbError::Conflict(ENTRIES_CHANGED.to_owned()));
+        }
+        let usn = renumber(&tx, playlist, &stamp)?;
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok((Changed { rows, usn }, PlaylistTrackRemoval { playlist: playlist.to_owned(), removed, order }))
+    }
+
+    /// Removes every copy of each of `contents` from `playlist`: what
+    /// AppleScript's `remove` asks, since a script names tracks, not entries.
+    /// The window never calls this; it removes the entries its rows name
+    /// ([`Writer::remove_entries_with_undo`]).
+    pub fn remove_every_copy_with_undo(&mut self, playlist: &str, contents: &[String]) -> Result<(Changed, PlaylistTrackRemoval)> {
+        let entries = playlist_entries(self.library.connection(), playlist)?;
+        let state = EntryState::of(&entries);
+        let named: std::collections::HashSet<&str> = contents.iter().map(String::as_str).collect();
+        let chosen: Vec<EntryRef> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, content))| named.contains(content.as_str()))
+            .map(|(at, (_, content))| EntryRef { position: u32::try_from(at).unwrap_or(u32::MAX), content: content.clone() })
             .collect();
-        let edit = PlaylistTrackRemoval { playlist: playlist.to_owned(), removed, order };
-        let changed = self.remove_tracks(playlist, contents)?;
-        Ok((changed, edit))
+        // A script naming tracks the playlist does not hold changes nothing,
+        // as it always has.
+        if chosen.is_empty() {
+            return Ok((Changed { rows: 0, usn: 0 }, PlaylistTrackRemoval { playlist: playlist.to_owned(), removed: Vec::new(), order: Vec::new() }));
+        }
+        self.remove_entries_with_undo(playlist, &state, &chosen)
     }
 
     pub fn undo_track_removal(&mut self, edit: &PlaylistTrackRemoval) -> Result<Changed> {
@@ -2844,7 +2885,7 @@ impl Writer {
 
         let mut stmt = tx.prepare(
             "SELECT ContentID FROM djmdSongPlaylist
-             WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo",
+             WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo, ID",
         )?;
         let existing: Vec<String> = stmt
             .query_map(params![playlist], |r| r.get::<_, String>(0))?
@@ -2876,13 +2917,60 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
-    /// [`Writer::reorder`], keeping every membership row's `TrackNo` before
-    /// and after so the reorder can be undone and redone exactly (#499).
-    pub fn reorder_with_undo(&mut self, playlist: &str, order: &[String]) -> Result<(Changed, PlaylistReorder)> {
-        let before = numbered_members(self.library.connection(), playlist)?;
-        let changed = self.reorder(playlist, order)?;
-        let after = numbered_members(self.library.connection(), playlist)?;
-        Ok((changed, PlaylistReorder { playlist: playlist.to_owned(), before, after }))
+    /// Puts `playlist`'s entries in exactly the order `order` names them,
+    /// keeping every membership row's `TrackNo` before and after so it can be
+    /// undone and redone exactly (#499; docs/plans/music-app-live-link.md §9.9).
+    ///
+    /// `order` must name every entry once: a search or filter that hides
+    /// some cannot reorder, as a partial order would move rows the window
+    /// never showed. Memberships the index does not show (a track gone from
+    /// the collection) keep their order after the rest. Nothing is written
+    /// unless the playlist still holds what `state` says the window saw.
+    pub fn reorder_entries_with_undo(
+        &mut self,
+        playlist: &str,
+        state: &EntryState,
+        order: &[EntryRef],
+    ) -> Result<(Changed, PlaylistReorder)> {
+        self.prepare()?;
+        let stamp = time::now();
+        let tx = self.library.connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        refuse_if_smart(&tx, playlist)?;
+        let entries = checked_entries(&tx, playlist, state)?;
+        if order.len() != entries.len() {
+            return Err(DbError::Conflict("Clear the search or filter to reorder the whole playlist.".to_owned()));
+        }
+        let shown = memberships_of(&entries, order)?;
+        let before = numbered_members(&tx, playlist)?;
+        let listed: std::collections::HashSet<&str> = shown.iter().map(String::as_str).collect();
+        let sequence: Vec<&str> = shown
+            .iter()
+            .map(String::as_str)
+            .chain(before.iter().map(|(id, _)| id.as_str()).filter(|id| !listed.contains(id)))
+            .collect();
+        let now: std::collections::HashMap<&str, i64> = before.iter().map(|(id, no)| (id.as_str(), *no)).collect();
+        let mut usn = next_usn(&tx)? - 1;
+        let mut rows = 0;
+        for (index, id) in sequence.iter().enumerate() {
+            let number = i64::try_from(index + 1).unwrap_or(i64::MAX);
+            // Only rows whose number moves get a new USN, as `renumber` does.
+            if now.get(id) == Some(&number) {
+                continue;
+            }
+            usn += 1;
+            rows += tx.execute(
+                "UPDATE djmdSongPlaylist SET TrackNo = ?1, rb_local_usn = ?2, updated_at = ?3
+                 WHERE ID = ?4 AND PlaylistID = ?5 AND rb_local_deleted = 0",
+                params![number, usn, stamp, id, playlist],
+            )?;
+        }
+        if rows > 0 {
+            set_counter(&tx, usn)?;
+        }
+        let after = numbered_members(&tx, playlist)?;
+        tx.commit()?;
+        Ok((Changed { rows, usn: if rows > 0 { usn } else { 0 } }, PlaylistReorder { playlist: playlist.to_owned(), before, after }))
     }
 
     /// Puts a reordered playlist back in the order, and numbers, it had.
@@ -6226,6 +6314,87 @@ fn numbered_members(conn: &Connection, playlist: &str) -> Result<Vec<(String, i6
     Ok(found)
 }
 
+/// A playlist's entries as the index shows them and every keyed edit checks
+/// them (docs/plans/music-app-live-link.md §9.9): its live memberships whose
+/// track is a live track ([`entry_track`]), in `TrackNo, ID` order, as
+/// (membership row id, `ContentID`).
+pub fn playlist_entries(conn: &Connection, playlist: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.ID, m.ContentID FROM djmdSongPlaylist m
+         WHERE m.PlaylistID = ?1 AND m.rb_local_deleted = 0
+           AND EXISTS (SELECT 1 FROM djmdContent c WHERE c.ID = m.ContentID AND c.rb_local_deleted = 0)
+         ORDER BY m.TrackNo, m.ID",
+    )?;
+    let rows: Vec<(String, Option<String>)> = stmt
+        .query_map(params![playlist], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, content)| content.filter(|c| entry_track(c).is_some()).map(|c| (id, c)))
+        .collect())
+}
+
+/// The track a membership's `ContentID` names, as the index keys it: a
+/// number other than 0. Anything else is no entry, for the index and the
+/// writer alike.
+#[must_use]
+pub fn entry_track(content: &str) -> Option<u64> {
+    content.parse::<u64>().ok().filter(|n| *n != 0)
+}
+
+/// What a keyed edit expects a playlist to hold: the entry count and
+/// [`rbl_core::order::order_hash`] of its tracks that its keys were made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryState {
+    pub count: u64,
+    pub hash: String,
+}
+
+impl EntryState {
+    /// The state of these entries, as [`playlist_entries`] reads them: the
+    /// one way the index, the writer and the window's keys all count them.
+    #[must_use]
+    pub fn of(entries: &[(String, String)]) -> Self {
+        Self {
+            count: entries.len() as u64,
+            hash: rbl_core::order::order_hash(entries.iter().filter_map(|(_, content)| entry_track(content))),
+        }
+    }
+}
+
+/// One entry a keyed edit names: its place among [`playlist_entries`], and
+/// the track it must hold there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRef {
+    pub position: u32,
+    pub content: String,
+}
+
+const ENTRIES_CHANGED: &str = "The playlist changed. Select the tracks again.";
+
+/// The playlist's entries, refused unless they are still the ones `state`
+/// names.
+fn checked_entries(conn: &Connection, playlist: &str, state: &EntryState) -> Result<Vec<(String, String)>> {
+    let entries = playlist_entries(conn, playlist)?;
+    if EntryState::of(&entries) != *state {
+        return Err(DbError::Conflict(ENTRIES_CHANGED.to_owned()));
+    }
+    Ok(entries)
+}
+
+/// The membership rows `chosen` names in `entries`, refused unless each
+/// place holds its track and no place is named twice.
+fn memberships_of(entries: &[(String, String)], chosen: &[EntryRef]) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    chosen
+        .iter()
+        .map(|entry| match entries.get(entry.position as usize) {
+            Some((id, content)) if *content == entry.content && seen.insert(entry.position) => Ok(id.clone()),
+            _ => Err(DbError::Conflict(ENTRIES_CHANGED.to_owned())),
+        })
+        .collect()
+}
+
 /// The live rows of the Tag List or of one history session, with their
 /// `TrackNo`, in order (#508).
 fn numbered_rows(conn: &Connection, list: &RemovalList) -> Result<Vec<(String, i64)>> {
@@ -6709,7 +6878,7 @@ fn renumber(conn: &Connection, playlist: &str, stamp: &str) -> Result<i64> {
 fn renumber_from(conn: &Connection, playlist: &str, stamp: &str, next: &mut i64) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT ID, TrackNo FROM djmdSongPlaylist WHERE PlaylistID = ?1 AND rb_local_deleted = 0
-         ORDER BY TrackNo",
+         ORDER BY TrackNo, ID",
     )?;
     let rows: Vec<(String, i64)> = stmt
         .query_map(params![playlist], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?

@@ -22,7 +22,7 @@ import { SEEDED_ROWS } from "@/lib/session";
 import { formatBitrate, formatBpm, formatBytes, formatDuration, formatEpochDate, formatShortDate } from "@/lib/format";
 import {
   applyClick, clickSettles, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, isEntryKey, keyOf, pressModifier,
-  pressSelects, selectAll, selectedTracks, trackIdsOf, uniqueTrackIds, type CursorMove, type ExtendMove, type SelectionState,
+  pressSelects, selectAll, selectedTracks, trackIdOf, trackIdsOf, uniqueTrackIds, type CursorMove, type ExtendMove, type SelectionState,
 } from "@/lib/selection";
 import { ContextMenu } from "@/components/ContextMenu";
 import {
@@ -1224,9 +1224,10 @@ export const TrackTable = memo(function TrackTable({
   // playlist's view, ids elsewhere. Everything that acts on tracks takes these.
   const selectedIds = useMemo(() => trackIdsOf(selection.ids), [selection.ids]);
   const hasEntries = useMemo(() => [...selection.ids].some(isEntryKey), [selection.ids]);
-  // What Remove from Playlist names: an iTunes playlist's selected rows'
-  // own entries (§9.9); the tracks everywhere else.
-  const removalKeys = () => (itunesList ? [...selection.ids] : [...selectedIds]);
+  // What Remove from Playlist names: a playlist's selected rows' own
+  // entries (§9.9), so one copy of a repeated track is that copy alone; the
+  // tracks everywhere else (a history, the Tag List, a stick).
+  const removalKeys = () => (itunesList || spec.source.kind === "playlist" ? [...selection.ids] : [...selectedIds]);
   const [dragKey, setDragKey] = useState<ColumnKey | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; target: ColumnKey } | null>(null);
   // Live during a header-edge drag. A ref, not state: this updates per
@@ -1820,10 +1821,27 @@ export const TrackTable = memo(function TrackTable({
     scrollRef.current?.contains(target as Node) && rowsRef.current !== null &&
     y >= rowsRef.current.getBoundingClientRect().bottom;
 
+  // Rows moved by a reorder, selected again where they land once the list
+  // is read back: their entry keys change with the order (§9.9).
+  const reselect = useRef<{ from: number; to: number; token: string; tracks: string[] } | null>(null);
+  useEffect(() => {
+    const moved = reselect.current;
+    if (!moved || moved.token === view.token) return;
+    reselect.current = null;
+    void view.entriesInRange(moved.from, moved.to).then((keys) => {
+      // Only if those very tracks landed there: a refused reorder followed
+      // by some other change selects nothing.
+      const landed = keys.map(trackIdOf);
+      if (landed.length > 0 && landed.join("\n") === moved.tracks.join("\n")) {
+        setSelection({ ids: new Set(keys), anchorIndex: moved.from });
+      }
+    });
+  }, [view, view.token]);
+
   /**
    * Lands the carried rows at the line drawn, as the whole playlist's order.
    *
-   * `reorderPlaylist` is given every id, not the moved ones: the backend
+   * `reorderPlaylist` is given every row's entry key, not the moved ones: the backend
    * rewrites `TrackNo` from what it is handed, and a partial list would leave
    * the rest of the playlist to be appended in its old order.
    */
@@ -1846,6 +1864,11 @@ export const TrackTable = memo(function TrackTable({
       // In list order, not selection order, so a multi-row drag keeps its shape.
       const lifted = all.filter((id) => moving.has(id));
       if (lifted.length === 0) return;
+      // The moved rows' entries change with the order: they are selected
+      // again where they land once the list is read back.
+      if (lifted.some(isEntryKey)) {
+        reselect.current = { from: insertAt, to: insertAt + lifted.length - 1, token: view.token, tracks: lifted.map(trackIdOf) };
+      }
       onReorder([...staying.slice(0, insertAt), ...lifted, ...staying.slice(insertAt)]);
     })();
   });
@@ -2039,7 +2062,8 @@ export const TrackTable = memo(function TrackTable({
       return;
     }
     if (view.count === 0) return;
-    void view.idsInRange(0, view.count).then((ids) => {
+    // Every row's own entry, in the order shown (§9.9).
+    void view.entriesInRange(0, view.count).then((ids) => {
       if (ids.length > 0) onRenumber(ids);
     });
   });
@@ -2648,7 +2672,7 @@ export const TrackTable = memo(function TrackTable({
           onToggle={onColumnToggle}
           onAutoSize={onColumnAutoSize}
           onAutoSizeAll={onColumnAutoSizeAll}
-          renumber={onRenumber && spec.sort !== "trackNo" ? { disabled: query !== "", onRenumber: renumber } : undefined}
+          renumber={onRenumber && spec.sort !== "trackNo" ? { disabled: query !== "" || spec.filter !== undefined, onRenumber: renumber } : undefined}
           artworkMode={artworkMode}
           onClose={() => setMenu(null)}
         />

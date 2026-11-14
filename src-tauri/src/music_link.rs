@@ -238,20 +238,9 @@ fn children_by_parent(snapshot: &MusicSnapshot) -> HashMap<Option<u64>, Vec<u64>
     out
 }
 
-/// A fingerprint of a playlist's order: FNV-1a over its entries' track
-/// persistent IDs. It only has to tell "the same" from "changed"; the entry
-/// count is compared beside it.
-#[must_use]
-pub fn order_hash(tracks: impl IntoIterator<Item = u64>) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for track in tracks {
-        for byte in track.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-    format!("{hash:016X}")
-}
+/// A fingerprint of a playlist's order over its entries' track persistent
+/// IDs; the entry count is compared beside it.
+pub use rbl_core::order::order_hash;
 
 fn same_name(a: &str, b: &str) -> bool {
     a.nfc().eq(b.nfc())

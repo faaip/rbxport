@@ -50,6 +50,35 @@ impl EntryKey {
     }
 }
 
+/// The entry key of a rekordbox playlist view's row at view `position`,
+/// whose id is `id`; None for any other view.
+#[must_use]
+pub fn of_view_row(view: &rbl_index::View, position: usize, id: &str) -> Option<String> {
+    let base = view.entry_base()?;
+    Some(
+        EntryKey { list: base.list.clone(), count: base.count, hash: base.hash.clone(), position: view.entry_position(position)?, id: id.to_owned() }
+            .format(),
+    )
+}
+
+/// What a keyed edit of the rekordbox playlist `playlist` names: refused
+/// (None) unless every key parses, names `playlist`, and all share one
+/// count and hash. A plain track id is no key: an edit by track would act on
+/// every copy of it, which is what keys are for.
+#[must_use]
+pub fn playlist_refs(playlist: &str, keys: &[String]) -> Option<(rbl_db::write::EntryState, Vec<rbl_db::write::EntryRef>)> {
+    let keys = keys.iter().map(|key| EntryKey::parse(key)).collect::<Option<Vec<_>>>()?;
+    let first = keys.first()?;
+    let state = rbl_db::write::EntryState { count: first.count, hash: first.hash.clone() };
+    keys.iter()
+        .map(|key| {
+            (key.list == playlist && key.count == state.count && key.hash == state.hash)
+                .then(|| rbl_db::write::EntryRef { position: key.position, content: key.id.clone() })
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|refs| (state, refs))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "a fixture that must parse")]
 mod tests {
@@ -66,6 +95,19 @@ mod tests {
             EntryKey { list: "00000000000000A1".into(), count: 4, hash: "0123456789ABCDEF".into(), position: 3, id: "file:/Music/a:b.mp3".into() }
         );
         assert_eq!(key.format(), FIXTURE);
+    }
+
+    #[test]
+    fn a_keyed_edit_names_one_playlist_in_one_state() {
+        let key = |list: &str, hash: &str, position: u32, id: &str| format!("entry:{list}:3:{hash}:{position}:{id}");
+        let (state, refs) = playlist_refs("9", &[key("9", "AA", 2, "7"), key("9", "AA", 0, "7")]).unwrap();
+        assert_eq!(state, rbl_db::write::EntryState { count: 3, hash: "AA".into() });
+        assert_eq!(refs.iter().map(|r| (r.position, r.content.as_str())).collect::<Vec<_>>(), [(2, "7"), (0, "7")]);
+        // Another playlist, a mixed state, a plain id, nothing: refused.
+        assert!(playlist_refs("8", &[key("9", "AA", 2, "7")]).is_none());
+        assert!(playlist_refs("9", &[key("9", "AA", 2, "7"), key("9", "BB", 0, "7")]).is_none());
+        assert!(playlist_refs("9", &[key("9", "AA", 2, "7"), "7".into()]).is_none());
+        assert!(playlist_refs("9", &[]).is_none());
     }
 
     #[test]

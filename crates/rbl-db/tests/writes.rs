@@ -8,7 +8,7 @@
 use rbl_db::fixture::{self, playlist_id, track_id, Shape};
 use rbl_db::write::{
     CueRevision, FolderClash,
-    AnalysisRegistration, Changed, TrackField, Unsupported, Writer, ANALYSED_FULL, ATTRIBUTE_FOLDER,
+    AnalysisRegistration, Changed, EntryRef, EntryState, TrackField, Unsupported, Writer, ANALYSED_FULL, ATTRIBUTE_FOLDER,
     ATTRIBUTE_PLAYLIST, ROOT,
 };
 use rbl_db::{DbError, Library, OpenMode};
@@ -58,7 +58,7 @@ impl Fixture {
             .conn()
             .prepare(
                 "SELECT TrackNo FROM djmdSongPlaylist
-                 WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo",
+                 WHERE PlaylistID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo, ID",
             )
             .unwrap();
         stmt.query_map(params![playlist], |r| r.get(0))
@@ -5488,7 +5488,8 @@ fn undo_of_a_track_removal_refuses_a_playlist_changed_since() {
     let mut f = fixture();
     let list = f.writer.create_playlist("Set", ROOT).unwrap();
     f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
-    let (_, removal) = f.writer.remove_tracks_with_undo(&list, &[track_id(1)]).unwrap();
+    let (state, entries) = entries_now(&f, &list);
+    let (_, removal) = f.writer.remove_entries_with_undo(&list, &state, &entries[1..2]).unwrap();
     f.writer.add_tracks(&list, &[track_id(3)]).unwrap();
     let numbers = f.track_numbers(&list);
     assert!(matches!(f.writer.undo_track_removal(&removal), Err(DbError::Conflict(_))));
@@ -5496,6 +5497,168 @@ fn undo_of_a_track_removal_refuses_a_playlist_changed_since() {
     f.writer.remove_tracks(&list, &[track_id(3)]).unwrap();
     f.writer.undo_track_removal(&removal).unwrap();
     assert_eq!(f.track_numbers(&list), [1, 2, 3]);
+}
+
+/// A playlist's entries now, as the window would key them: their state, and
+/// a reference to each, in order (docs/plans/music-app-live-link.md §9.9).
+fn entries_now(f: &Fixture, playlist: &str) -> (EntryState, Vec<EntryRef>) {
+    let entries = rbl_db::write::playlist_entries(f.conn(), playlist).unwrap();
+    let state = EntryState::of(&entries);
+    let refs = entries
+        .iter()
+        .enumerate()
+        .map(|(at, (_, content))| EntryRef { position: u32::try_from(at).unwrap(), content: content.clone() })
+        .collect();
+    (state, refs)
+}
+
+fn contents_of(f: &Fixture, playlist: &str) -> Vec<String> {
+    members_of(f, playlist).into_iter().map(|(_, content, _)| content).collect()
+}
+
+/// §9.9: removing one copy of a repeated track removes that copy alone, and
+/// Undo and Redo put it back and take it out at its own place.
+#[test]
+fn removing_one_copy_of_a_repeated_track_leaves_the_other() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1)]).unwrap();
+    f.writer.add_tracks_with_undo(&list, &[track_id(0)], true).unwrap();
+    assert_eq!(contents_of(&f, &list), [track_id(0), track_id(1), track_id(0)]);
+    let before = members_of(&f, &list);
+    let (state, entries) = entries_now(&f, &list);
+    let (_, removal) = f.writer.remove_entries_with_undo(&list, &state, &entries[2..3]).unwrap();
+    assert_eq!(contents_of(&f, &list), [track_id(0), track_id(1)]);
+    assert_eq!(members_of(&f, &list)[0].0, before[0].0, "the first copy's own row stays");
+    f.writer.undo_track_removal(&removal).unwrap();
+    assert_eq!(members_of(&f, &list), before);
+    f.writer.redo_track_removal(&removal).unwrap();
+    assert_eq!(contents_of(&f, &list), [track_id(0), track_id(1)]);
+}
+
+/// §9.9: a keyed removal writes nothing unless the playlist is as the
+/// window saw it, each place holds its track, and no place is named twice.
+#[test]
+fn a_keyed_removal_refuses_whole_and_writes_nothing() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
+    let (state, entries) = entries_now(&f, &list);
+    let now = members_of(&f, &list);
+    let refused = |f: &mut Fixture, state: &EntryState, chosen: &[EntryRef]| {
+        matches!(f.writer.remove_entries_with_undo(&list, state, chosen), Err(DbError::Conflict(_)))
+    };
+    let stale = EntryState { count: 3, hash: "0000000000000000".into() };
+    assert!(refused(&mut f, &stale, &entries[..1]));
+    assert!(refused(&mut f, &EntryState { count: 4, ..state.clone() }, &entries[..1]));
+    let elsewhere = EntryRef { position: 0, content: track_id(2) };
+    assert!(refused(&mut f, &state, &[elsewhere]));
+    assert!(refused(&mut f, &state, &[entries[1].clone(), entries[1].clone()]));
+    let past = EntryRef { position: 9, content: track_id(0) };
+    assert!(refused(&mut f, &state, &[entries[0].clone(), past]));
+    assert_eq!(members_of(&f, &list), now, "nothing written");
+    // After a change elsewhere in the playlist, the old state is stale.
+    f.writer.add_tracks(&list, &[track_id(3)]).unwrap();
+    assert!(refused(&mut f, &state, &entries[..1]));
+}
+
+/// §9.9: a reorder names every entry once; a partial one (a search hid
+/// some rows) is refused, and dragging one copy moves that copy alone.
+#[test]
+fn a_keyed_reorder_moves_one_copy_and_refuses_a_partial_order() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1)]).unwrap();
+    f.writer.add_tracks_with_undo(&list, &[track_id(0)], true).unwrap();
+    let before = members_of(&f, &list);
+    let (state, entries) = entries_now(&f, &list);
+    assert!(matches!(
+        f.writer.reorder_entries_with_undo(&list, &state, &entries[..2]),
+        Err(DbError::Conflict(message)) if message.contains("search")
+    ));
+    assert_eq!(members_of(&f, &list), before, "nothing written");
+    // The second copy of track 0 to the top.
+    let order = [entries[2].clone(), entries[0].clone(), entries[1].clone()];
+    f.writer.reorder_entries_with_undo(&list, &state, &order).unwrap();
+    let after = members_of(&f, &list);
+    assert_eq!(contents_of(&f, &list), [track_id(0), track_id(0), track_id(1)]);
+    assert_eq!(after[0].0, before[2].0, "that very row moved");
+    assert_eq!(after[1].0, before[0].0, "the first copy stayed put");
+}
+
+/// §9.9: the index and every keyed write read a playlist's entries one way:
+/// live memberships of live tracks, tied track numbers by row id.
+#[test]
+fn a_playlists_entries_leave_out_dangling_rows_and_break_ties_by_id() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
+    let rows = members_of(&f, &list);
+    // Two rows with one number, and one whose track is no more.
+    f.conn().execute("UPDATE djmdSongPlaylist SET TrackNo = 1 WHERE ID = ?1", params![rows[1].0]).unwrap();
+    f.conn().execute("UPDATE djmdSongPlaylist SET ContentID = 'gone' WHERE ID = ?1", params![rows[2].0]).unwrap();
+    let entries = rbl_db::write::playlist_entries(f.conn(), &list).unwrap();
+    let mut tied = vec![rows[0].0.clone(), rows[1].0.clone()];
+    tied.sort();
+    assert_eq!(entries.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), tied);
+    assert_eq!(rbl_db::write::entry_track("gone"), None);
+    assert_eq!(rbl_db::write::entry_track("0"), None);
+    assert_eq!(rbl_db::write::entry_track(&track_id(1)), Some(10_001));
+}
+
+/// §9.9: a membership the index does not show (its track is gone), ahead
+/// of the chosen entry, shifts no place: the right row goes, and comes back.
+#[test]
+fn a_dangling_row_ahead_shifts_no_place() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
+    let rows = members_of(&f, &list);
+    f.conn().execute("UPDATE djmdSongPlaylist SET ContentID = '999999' WHERE ID = ?1", params![rows[0].0]).unwrap();
+    let before = members_of(&f, &list);
+    let (state, entries) = entries_now(&f, &list);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].content, track_id(2));
+    let (_, removal) = f.writer.remove_entries_with_undo(&list, &state, &entries[1..2]).unwrap();
+    let left: Vec<String> = members_of(&f, &list).into_iter().map(|(id, ..)| id).collect();
+    assert_eq!(left, [rows[0].0.clone(), rows[1].0.clone()], "the dangling row stays, track 2's row went");
+    f.writer.undo_track_removal(&removal).unwrap();
+    assert_eq!(members_of(&f, &list), before);
+    // A reorder keeps it after the rest, and undoes and redoes exactly.
+    let (state, entries) = entries_now(&f, &list);
+    let (_, reorder) = f.writer.reorder_entries_with_undo(&list, &state, &[entries[1].clone(), entries[0].clone()]).unwrap();
+    let after = members_of(&f, &list);
+    assert_eq!(after.iter().map(|(id, ..)| id.clone()).collect::<Vec<_>>(), [rows[2].0.clone(), rows[1].0.clone(), rows[0].0.clone()]);
+    f.writer.undo_reorder(&reorder).unwrap();
+    assert_eq!(members_of(&f, &list), before);
+    f.writer.redo_reorder(&reorder).unwrap();
+    assert_eq!(members_of(&f, &list), after);
+}
+
+/// A script naming a track the playlist does not hold changes nothing.
+#[test]
+fn a_script_removing_a_track_not_there_changes_nothing() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0)]).unwrap();
+    let before = members_of(&f, &list);
+    let (changed, removal) = f.writer.remove_every_copy_with_undo(&list, &[track_id(5)]).unwrap();
+    assert_eq!(changed.rows, 0);
+    assert!(removal.is_empty());
+    assert_eq!(members_of(&f, &list), before);
+}
+
+/// AppleScript names tracks, not rows: its `remove` takes every copy.
+#[test]
+fn a_script_removes_every_copy_of_a_track() {
+    let mut f = fixture();
+    let list = f.writer.create_playlist("Set", ROOT).unwrap();
+    f.writer.add_tracks(&list, &[track_id(0), track_id(1)]).unwrap();
+    f.writer.add_tracks_with_undo(&list, &[track_id(0)], true).unwrap();
+    let (_, removal) = f.writer.remove_every_copy_with_undo(&list, &[track_id(0)]).unwrap();
+    assert_eq!(contents_of(&f, &list), [track_id(1)]);
+    f.writer.undo_track_removal(&removal).unwrap();
+    assert_eq!(contents_of(&f, &list), [track_id(0), track_id(1), track_id(0)]);
 }
 
 /// A playlist's live membership rows as (row id, track id, `TrackNo`), in order.
@@ -5595,7 +5758,9 @@ fn a_reorder_undoes_and_redoes_every_number() {
     let list = f.writer.create_playlist("Set", ROOT).unwrap();
     f.writer.add_tracks(&list, &[track_id(0), track_id(1), track_id(2)]).unwrap();
     let before = members_of(&f, &list);
-    let (_, reorder) = f.writer.reorder_with_undo(&list, &[track_id(2), track_id(0), track_id(1)]).unwrap();
+    let (state, entries) = entries_now(&f, &list);
+    let order = [entries[2].clone(), entries[0].clone(), entries[1].clone()];
+    let (_, reorder) = f.writer.reorder_entries_with_undo(&list, &state, &order).unwrap();
     assert!(!reorder.is_empty());
     let after = members_of(&f, &list);
     assert_eq!(after.iter().map(|(_, c, _)| c.clone()).collect::<Vec<_>>(), [track_id(2), track_id(0), track_id(1)]);
@@ -5611,7 +5776,8 @@ fn undo_of_a_reorder_refuses_a_playlist_changed_since() {
     let mut f = fixture();
     let list = f.writer.create_playlist("Set", ROOT).unwrap();
     f.writer.add_tracks(&list, &[track_id(0), track_id(1)]).unwrap();
-    let (_, reorder) = f.writer.reorder_with_undo(&list, &[track_id(1), track_id(0)]).unwrap();
+    let (state, entries) = entries_now(&f, &list);
+    let (_, reorder) = f.writer.reorder_entries_with_undo(&list, &state, &[entries[1].clone(), entries[0].clone()]).unwrap();
     f.writer.add_tracks(&list, &[track_id(2)]).unwrap();
     let now = members_of(&f, &list);
     assert!(matches!(f.writer.undo_reorder(&reorder), Err(DbError::Conflict(_))));
@@ -5625,7 +5791,8 @@ fn redo_of_a_reorder_refuses_a_playlist_changed_since() {
     let mut f = fixture();
     let list = f.writer.create_playlist("Set", ROOT).unwrap();
     f.writer.add_tracks(&list, &[track_id(0), track_id(1)]).unwrap();
-    let (_, reorder) = f.writer.reorder_with_undo(&list, &[track_id(1), track_id(0)]).unwrap();
+    let (state, entries) = entries_now(&f, &list);
+    let (_, reorder) = f.writer.reorder_entries_with_undo(&list, &state, &[entries[1].clone(), entries[0].clone()]).unwrap();
     f.writer.undo_reorder(&reorder).unwrap();
     f.writer.add_tracks(&list, &[track_id(2)]).unwrap();
     let now = members_of(&f, &list);

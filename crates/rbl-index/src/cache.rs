@@ -61,7 +61,10 @@ use crate::{Cue, Cues, Library, Playlists, Row, TagCategory};
 /// browser's row preview draws (issue #533).
 /// 17 stores each My Tag's id beside its name, which the track filter's tag
 /// columns match tracks by (issue #779).
-pub const FORMAT: u32 = 17;
+/// 18 orders each playlist's members by `TrackNo, ID` and leaves out a
+/// membership whose `ContentID` is not a track id, as every keyed write reads
+/// them (docs/plans/music-app-live-link.md §9.9).
+pub const FORMAT: u32 = 18;
 
 const MAGIC: &[u8; 4] = b"RBLX";
 

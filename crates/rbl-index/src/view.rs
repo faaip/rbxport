@@ -242,6 +242,21 @@ pub struct View {
     /// The open playlist's tally for the status bar, before any search or
     /// filter narrowed it; `None` for every list rekordbox does not tally.
     totals: Option<ListTotals>,
+    /// What every row's entry key shares, for a view of one ordinary
+    /// playlist: see [`EntryBase`].
+    entry_base: Option<EntryBase>,
+}
+
+/// What every entry key of a view of one ordinary playlist shares
+/// (docs/plans/music-app-live-link.md §9.9): the playlist, and its entry
+/// count and order hash as this view was built, before any search or
+/// filter. A row's place among the entries is its stored track number less
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryBase {
+    pub list: String,
+    pub count: u64,
+    pub hash: String,
 }
 
 /// rekordbox's status-bar tally of an open playlist:
@@ -295,6 +310,21 @@ impl View {
     pub fn totals(&self) -> Option<ListTotals> {
         self.totals
     }
+
+    /// What this view's entry keys share, if it is a view of one ordinary
+    /// playlist.
+    #[must_use]
+    pub fn entry_base(&self) -> Option<&EntryBase> {
+        self.entry_base.as_ref()
+    }
+
+    /// The place among its playlist's entries of the row at view `position`,
+    /// for a view with an [`EntryBase`].
+    #[must_use]
+    pub fn entry_position(&self, position: usize) -> Option<u32> {
+        self.entry_base.as_ref()?;
+        self.playlist_track_nos.as_ref()?.get(position)?.checked_sub(1)
+    }
 }
 
 impl Library {
@@ -311,6 +341,10 @@ impl Library {
         let source_rows = self.source_rows(&spec.source);
         let totals = matches!(&spec.source, TrackSource::Playlist(_) | TrackSource::SmartPlaylist(_))
             .then(|| self.totals_of(&source_rows));
+        let entry_base = match &spec.source {
+            TrackSource::Playlist(index) => self.entry_base_of(*index, &source_rows),
+            _ => None,
+        };
         let mut rows: Vec<(Row, u32)> = source_rows.into_iter().enumerate()
             .map(|(position, row)| (row, u32::try_from(position.saturating_add(1)).unwrap_or(u32::MAX)))
             .collect();
@@ -344,7 +378,21 @@ impl Library {
             }
         }
         let (rows, numbers): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-        View { rows, playlist_track_nos: playlist_numbers.then_some(numbers), totals }
+        View { rows, playlist_track_nos: playlist_numbers.then_some(numbers), totals, entry_base }
+    }
+
+    /// The [`EntryBase`] of an ordinary playlist's view, from the very rows
+    /// it was built from.
+    fn entry_base_of(&self, index: usize, source_rows: &[Row]) -> Option<EntryBase> {
+        let playlists = self.playlists();
+        if playlists.is_folder(index) || playlists.is_smart(index) {
+            return None;
+        }
+        Some(EntryBase {
+            list: playlists.ids.get(index)?.to_string(),
+            count: source_rows.len() as u64,
+            hash: rbl_core::order::order_hash(source_rows.iter().filter_map(|row| self.ids.get(*row as usize).copied())),
+        })
     }
 
     /// Sums rows the way rekordbox's status bar does; see [`ListTotals`].
@@ -372,6 +420,7 @@ impl Library {
                 rows: previous.rows.clone(),
                 playlist_track_nos: previous.playlist_track_nos.clone(),
                 totals: previous.totals,
+                entry_base: previous.entry_base.clone(),
             };
         }
         let matched: Vec<_> = previous.rows.iter().copied().enumerate()
@@ -380,7 +429,7 @@ impl Library {
         let playlist_track_nos = previous.playlist_track_nos.as_ref().map(|numbers| {
             matched.iter().filter_map(|&(position, _)| numbers.get(position).copied()).collect()
         });
-        View { rows: matched.into_iter().map(|(_, row)| row).collect(), playlist_track_nos, totals: previous.totals }
+        View { rows: matched.into_iter().map(|(_, row)| row).collect(), playlist_track_nos, totals: previous.totals, entry_base: previous.entry_base.clone() }
     }
 
     pub(crate) fn row_matches(&self, row: Row, folded_query: &str) -> bool {
