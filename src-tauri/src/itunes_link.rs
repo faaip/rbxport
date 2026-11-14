@@ -227,7 +227,8 @@ pub(crate) fn snapshot() -> AppResult<Arc<MusicSnapshot>> {
 }
 
 /// Reads Music's library and keeps it. The new generation when it differs
-/// from the last read, which is what the window is told about.
+/// from the last read, which is what the window is told about; a new
+/// generation also starts the background drop index build ([`prebuild`]).
 fn refresh() -> AppResult<Option<u64>> {
     let began = std::time::Instant::now();
     let fresh = native::read()?;
@@ -244,6 +245,8 @@ fn refresh() -> AppResult<Option<u64>> {
         crate::music_link::app::observe(last, &fresh);
     }
     *held = Some((generation, Arc::new(fresh)));
+    drop(held);
+    prebuild();
     Ok(Some(generation))
 }
 
@@ -252,9 +255,7 @@ fn forget() {
         *held = None;
     }
     // The paths the edits held go with the read.
-    if let Ok(mut held) = FILES.lock() {
-        *held = None;
-    }
+    FILES.clear();
     VIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
@@ -414,7 +415,8 @@ pub(crate) fn watching() -> bool {
 
 /// Held around each whole-library load made in the background (a backup's
 /// export, the drop file index), so they go one at a time. Never taken on an
-/// edit's own path, and nothing else is taken while it is held (§9.11).
+/// edit's own path or by a drop. The drop index build takes the index's own
+/// locks under it; nothing holding those takes it (§9.11).
 pub(crate) static BACKGROUND_READ: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// How long a burst may keep the read waiting: a steady stream of changes
 /// (an iCloud sync, say) still shows within this.
@@ -665,31 +667,96 @@ pub async fn itunes_view_entries(state: State<'_, Arc<AppState>>, view_id: u32, 
     .await
 }
 
-/// Every library track with a file here, by its file, NFC: read once per
-/// library generation, as matching a drop needs.
-static FILES: Mutex<Option<(u64, Arc<FileIndex>)>> = Mutex::new(None);
-
 /// Music tracks by their file's path, NFC.
 type FileIndex = HashMap<PathBuf, Vec<u64>>;
 
-fn file_index() -> AppResult<Arc<FileIndex>> {
-    let generation = current().map_or(0, |(g, _)| g);
-    if let Some((at, index)) = FILES.lock().ok().and_then(|held| held.clone()) {
-        if at == generation {
+/// The drop file index for one library generation: built once however many
+/// ask for it, a drop waiting for a build already under way.
+struct IndexCache {
+    building: parking_lot::Mutex<()>,
+    held: parking_lot::Mutex<Option<(u64, Arc<FileIndex>)>>,
+}
+
+impl IndexCache {
+    const fn new() -> Self {
+        Self { building: parking_lot::Mutex::new(()), held: parking_lot::Mutex::new(None) }
+    }
+
+    fn clear(&self) {
+        *self.held.lock() = None;
+    }
+
+    fn held(&self, generation: u64) -> Option<Arc<FileIndex>> {
+        self.held.lock().as_ref().filter(|(at, _)| *at == generation).map(|(_, index)| Arc::clone(index))
+    }
+
+    /// The index for `generation`, built from `files` if not held. Kept only
+    /// if `keep` still says so once it is built, so a build that outlives
+    /// the section, or its generation, holds no paths.
+    fn get(
+        &self,
+        generation: u64,
+        keep: impl Fn(u64) -> bool,
+        files: impl FnOnce() -> AppResult<Vec<(u64, PathBuf)>>,
+    ) -> AppResult<Arc<FileIndex>> {
+        if let Some(index) = self.held(generation) {
             return Ok(index);
         }
+        let _one = self.building.lock();
+        if let Some(index) = self.held(generation) {
+            return Ok(index);
+        }
+        let began = std::time::Instant::now();
+        let mut index: FileIndex = HashMap::new();
+        for (track, path) in files()? {
+            index.entry(rbl_core::durable::nfc_path(&path)).or_default().push(track);
+        }
+        tracing::info!(target: "music_speed", ms = rbl_core::time::millis(began.elapsed()), files = index.len(), "drop file index built");
+        let index = Arc::new(index);
+        // Asked while holding `held`: turning the section off clears `ACTIVE`
+        // before `forget` takes it, so no stale index lands after the clear.
+        let mut held = self.held.lock();
+        if keep(generation) {
+            *held = Some((generation, Arc::clone(&index)));
+        }
+        Ok(index)
     }
-    let began = std::time::Instant::now();
-    let mut index: HashMap<PathBuf, Vec<u64>> = HashMap::new();
-    for (track, path) in native::all_files()? {
-        index.entry(rbl_core::durable::nfc_path(&path)).or_default().push(track);
+}
+
+/// Every library track with a file here, by its file, NFC: read once per
+/// library generation, as matching a drop needs.
+static FILES: IndexCache = IndexCache::new();
+
+fn generation() -> u64 {
+    current().map_or(0, |(g, _)| g)
+}
+
+/// Kept while the section is on and `built` is still the newest read.
+fn still_current(built: u64) -> bool {
+    ACTIVE.load(Ordering::SeqCst) && generation() == built
+}
+
+fn file_index() -> AppResult<Arc<FileIndex>> {
+    FILES.get(generation(), still_current, native::all_files)
+}
+
+/// Builds the drop file index in the background for the newest read, while
+/// editing is on, so a drop need not wait for it (§9.11 phase 3). Reads
+/// come one settled change at a time, and a build for a generation already
+/// held is a lookup, so each request is its own short thread.
+pub(crate) fn prebuild() {
+    if !ACTIVE.load(Ordering::SeqCst) || current().is_none() || !crate::music_link::app::editing() {
+        return;
     }
-    tracing::info!(target: "music_speed", ms = rbl_core::time::millis(began.elapsed()), files = index.len(), "drop file index built");
-    let index = Arc::new(index);
-    if let Ok(mut held) = FILES.lock() {
-        *held = Some((generation, Arc::clone(&index)));
-    }
-    Ok(index)
+    std::thread::spawn(|| {
+        // Taken before the index's own lock, so a drop never waits on it
+        // behind a backup's library export.
+        let _one = BACKGROUND_READ.lock();
+        // Read now, not when asked: a later read may have come meanwhile.
+        if let Err(e) = FILES.get(generation(), still_current, native::all_files) {
+            tracing::warn!(target: "music_link", "the drop file index could not be built: {}", e.message);
+        }
+    });
 }
 
 /// What a dropped file is in Music.
@@ -1268,6 +1335,45 @@ mod tests {
             ],
             files,
         }
+    }
+
+    #[test]
+    fn a_drop_waiting_on_a_build_shares_it_and_a_stale_build_is_not_kept() {
+        let cache = IndexCache::new();
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let (started, building) = std::sync::mpsc::channel();
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let counted = &builds;
+        let slow = move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(vec![(7, PathBuf::from("/Music/a.mp3"))])
+        };
+        let files = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![(7, PathBuf::from("/Music/a.mp3"))])
+        };
+        std::thread::scope(|scope| {
+            let background = scope.spawn(|| cache.get(1, |_| true, slow).unwrap());
+            building.recv().unwrap();
+            let dropped = scope.spawn(|| cache.get(1, |_| true, files).unwrap());
+            finish.send(()).unwrap();
+            let dropped = dropped.join().unwrap();
+            assert_eq!(dropped.get(&PathBuf::from("/Music/a.mp3")), Some(&vec![7]));
+            assert!(Arc::ptr_eq(&dropped, &background.join().unwrap()));
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "built once for both");
+        // A newer generation builds again; one built after the section went
+        // off, or after the generation moved on, is not kept.
+        cache.get(2, |_| false, files).unwrap();
+        cache.get(2, |_| true, files).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+        cache.get(2, |_| true, files).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 3, "held");
+        cache.clear();
+        cache.get(2, |_| true, files).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
     }
 
     #[test]

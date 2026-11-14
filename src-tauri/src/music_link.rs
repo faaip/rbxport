@@ -1507,6 +1507,11 @@ pub mod app {
         .await
     }
 
+    /// Whether Music editing (shadow mode) is on.
+    pub(crate) fn editing() -> bool {
+        LINK.lock().as_ref().is_some_and(|(_, store)| store.mode == Mode::Shadow)
+    }
+
     /// The recorded library, while the link is open in shadow mode.
     fn editing_identity() -> Option<Identity> {
         LINK.lock().as_ref().filter(|(_, store)| store.mode == Mode::Shadow).and_then(|(_, store)| store.identity.clone())
@@ -1528,6 +1533,13 @@ pub mod app {
             let _clear = Clear(flag);
             job();
         }))
+    }
+
+    /// What turning editing on starts in the background: S7's backup and the
+    /// drop file index.
+    fn editing_started(backups: PathBuf) {
+        start_background_backup(backups);
+        crate::itunes_link::prebuild();
     }
 
     /// Takes S7's backup in the background once editing is on, so the first
@@ -1631,7 +1643,7 @@ pub mod app {
             *link = Some((dir, store));
             drop(link);
             if editing {
-                start_background_backup(backups);
+                editing_started(backups);
             }
             Ok(out)
         })
@@ -1680,7 +1692,7 @@ pub mod app {
             })?;
             // After `LINK` is released: the backup reads it.
             if mode == Mode::Shadow {
-                start_background_backup(backups);
+                editing_started(backups);
             }
             Ok(out)
         })
