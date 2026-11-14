@@ -110,7 +110,7 @@ impl MusicEdit {
     }
 
     /// Every playlist or folder whose facts the edit needs.
-    fn touched(&self) -> Vec<u64> {
+    pub(crate) fn touched(&self) -> Vec<u64> {
         match self {
             Self::Move { id, into } => vec![*id, *into],
             other => other.target().into_iter().collect(),
@@ -254,7 +254,7 @@ fn name_in(snapshot: &MusicSnapshot, id: u64) -> String {
     snapshot.playlists.iter().find(|p| p.id == id).map_or_else(|| hex(id), |p| p.name.clone())
 }
 
-fn same_name(a: &str, b: &str) -> bool {
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
     a.nfc().eq(b.nfc())
 }
 
@@ -3393,6 +3393,9 @@ pub mod app {
     static BASELINED: AtomicBool = AtomicBool::new(false);
     /// Sent Appends whose entries are read again (§9.13 item 5).
     static REREADS: Mutex<Vec<Reread>> = Mutex::new(Vec::new());
+    /// Edits Music confirmed that its library hasn't shown yet
+    /// (`music_pending`). Taken alone: nothing else is locked under it.
+    static PENDING: Mutex<Vec<crate::music_pending::Awaited>> = Mutex::new(Vec::new());
     /// The re-read worker is running.
     static REREADING: AtomicBool = AtomicBool::new(false);
 
@@ -3516,6 +3519,60 @@ pub mod app {
         pub suspended: Option<Suspension>,
         pub paused: bool,
         pub journal: String,
+        /// Edits Music confirmed that its library hasn't shown yet: for the
+        /// window to draw as waiting, never to edit from.
+        pub pending: Vec<PendingDto>,
+    }
+
+    /// One edit waiting for Music's library, by node id (`music_pending`).
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PendingDto {
+        pub id: String,
+        pub label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub listed: Option<ListedDto>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub named: Option<FromTo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub parent: Option<FromTo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub count: Option<CountDto>,
+        pub gone: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ListedDto {
+        /// The folder's node id, or empty for the top level.
+        pub parent: String,
+        pub name: String,
+        pub folder: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct FromTo {
+        pub from: String,
+        pub to: String,
+    }
+
+    #[derive(Debug, Clone, Serialize)]
+    pub struct CountDto {
+        pub before: u64,
+        pub after: u64,
+    }
+
+    fn pending_dto(a: &crate::music_pending::Awaited) -> PendingDto {
+        let p = &a.parts;
+        PendingDto {
+            id: node_id(a.object),
+            label: a.label.clone(),
+            listed: p.listed.as_ref().map(|l| ListedDto { parent: l.parent.map_or_else(String::new, node_id), name: l.name.clone(), folder: l.folder }),
+            named: p.named.as_ref().map(|(from, to)| FromTo { from: from.clone(), to: to.clone() }),
+            parent: p.parent.map(|(from, to)| FromTo { from: node_id(from), to: node_id(to) }),
+            count: p.count.map(|(before, after)| CountDto { before, after }),
+            gone: p.gone.is_some(),
+        }
     }
 
     /// A hold, by node id.
@@ -3540,6 +3597,11 @@ pub mod app {
             suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
             journal: Journal::at(dir).path().to_string_lossy().into_owned(),
+            pending: {
+                let mut pending = PENDING.lock();
+                crate::music_pending::settle(&mut pending, None, Instant::now());
+                pending.iter().map(pending_dto).collect()
+            },
         }
     }
 
@@ -3559,6 +3621,7 @@ pub mod app {
     /// Called in the order the reads were kept, under `itunes_link`'s
     /// JUDGING, and never holding SNAPSHOT.
     pub(crate) fn observe(before: Option<&MusicSnapshot>, after: &MusicSnapshot) {
+        crate::music_pending::settle(&mut PENDING.lock(), Some(after), Instant::now());
         let mut link = LINK.lock();
         let Some((dir, store)) = link.as_mut() else { return };
         let first = !BASELINED.swap(true, Ordering::SeqCst);
@@ -3963,9 +4026,16 @@ pub mod app {
         AppError::new(ErrorKind::Conflict, "Another iTunes edit is still running.")
     }
 
+    /// What Edit › Undo calls an edit, by the names in the newest read.
+    fn label_now(recorded: &Recorded) -> String {
+        let snapshot = crate::itunes_link::latest();
+        recorded.label(&|id: u64| snapshot.as_deref().map_or_else(|| crate::itunes_link::hex(id), |s| super::name_in(s, id)))
+    }
+
     /// The app's side of one run: the store copied out, so a slow edit never
     /// holds it, and what it changed merged back field by field (§9.13
-    /// item 8); then the re-reads of what it sent. Called holding `EDITING`.
+    /// item 8); then the re-reads of what it sent, and what the window draws
+    /// as waiting for Music's library. Called holding `EDITING`.
     fn run_one<R: tauri::Runtime>(app: &tauri::AppHandle<R>, backups: PathBuf, request: &EditRequest) -> AppResult<Report> {
         let (env, mut store, journal) = RealEnv::open(app, backups)?;
         let mut report = run(&env, &mut store, &journal, request);
@@ -3976,6 +4046,14 @@ pub mod app {
         }
         if let Some(applied) = &report.applied {
             reread_later(app, applied);
+            // Built, and the newest read taken, before PENDING is locked:
+            // nothing is locked under it.
+            let awaited = crate::music_pending::Awaited::of(applied, label_now(applied), Instant::now());
+            let read = crate::itunes_link::latest();
+            let mut pending = PENDING.lock();
+            crate::music_pending::add(&mut pending, awaited);
+            // A slow edit Music's library already shows waits for nothing.
+            crate::music_pending::settle(&mut pending, read.as_deref(), Instant::now());
         }
         Ok(report)
     }
@@ -3990,11 +4068,18 @@ pub mod app {
             let _one = EDITING.try_lock().ok_or_else(busy)?;
             // Never an undo or the canary from the window, whatever it sent.
             let request = EditRequest { purpose: super::Purpose::Window, ..request };
+            // On what Music's library hasn't shown yet, it waits. Read once
+            // first where Music's notice may not have come (macOS 11, 12).
+            let waiting = || crate::music_pending::refusal_for_edit(&PENDING.lock(), &request.edit, Instant::now());
+            if waiting().is_some() && !crate::itunes_link::read_is_current() {
+                crate::itunes_link::refresh_now(&app)?;
+            }
+            if let Some(why) = waiting() {
+                return Err(AppError::new(ErrorKind::Conflict, why));
+            }
             let report = run_one(&app, backups, &request)?;
             if let Some(applied) = &report.applied {
-                let snapshot = crate::itunes_link::latest();
-                let name = |id: u64| snapshot.as_deref().map_or_else(|| crate::itunes_link::hex(id), |s| super::name_in(s, id));
-                state.edit_history.lock().record_music(applied.label(&name), applied.clone());
+                state.edit_history.lock().record_music(label_now(applied), applied.clone());
                 crate::commands::announce_history(&app, &state);
             }
             Ok(report)
@@ -4023,11 +4108,20 @@ pub mod app {
         if state.edit_history.lock().music_next(undo).is_none_or(|next| next.seq != entry.seq) {
             return Err(AppError::new(ErrorKind::Conflict, format!("Choose {} again: the history changed meanwhile.", if undo { "Undo" } else { "Redo" })));
         }
-        // iTunesLibrary read now, so the inverse is built from Music's state.
-        // What it still cannot build, Music no longer holds, unless the read
-        // shows the state before the edit while it is recent (iTunesLibrary
-        // lags), or no read was taken (the link not watching).
-        crate::itunes_link::refresh_now(app)?;
+        // The inverse is built from Music's state: iTunesLibrary is read
+        // now, unless the last read already shows every change Music has
+        // announced. What it still cannot build, Music no longer holds,
+        // unless the read shows the state before the edit while it is
+        // recent (iTunesLibrary lags), or no read was taken (the link not
+        // watching).
+        if !crate::itunes_link::read_is_current() {
+            crate::itunes_link::refresh_now(app)?;
+        }
+        // An edit Music's library still hasn't shown waits, with no Keep or
+        // Take Out: the window shows it waiting.
+        if let Some(why) = crate::music_pending::refusal_for_step(&PENDING.lock(), &entry.record, Instant::now()) {
+            return Err(AppError::new(ErrorKind::Conflict, why));
+        }
         let snapshot = crate::itunes_link::snapshot()?;
         let ran = match entry.record.inverse(&snapshot) {
             Ok(request) => Ok(run_one(app, crate::music_backup::root(&state.backup_destination()), &request)?),

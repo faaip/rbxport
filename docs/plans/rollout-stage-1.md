@@ -100,6 +100,9 @@ Undo says "Music hasn't shown that edit in rbxport yet. Try again in a
 moment.", wait a few seconds and press ⌘Z again; that is expected, not a
 finding.
 
+Undo history lives only while the app runs. After a restart, Redo is
+unavailable: make the item again instead.
+
 | # | Do this | Expect in Music |
 |---|---|---|
 | 5.1 | Right-click "rbxport sandbox" › Create New Playlist, name it `stage1 A`. | "stage1 A" appears in the folder, empty. |

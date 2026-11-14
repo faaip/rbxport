@@ -45,6 +45,7 @@ mod music_shadow;
 #[cfg(all(test, target_os = "macos"))]
 mod music_sandbox;
 mod music_link;
+mod music_pending;
 mod device_library;
 mod link;
 mod rx3_link;

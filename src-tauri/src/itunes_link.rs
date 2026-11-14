@@ -233,10 +233,18 @@ pub(crate) fn snapshot() -> AppResult<Arc<MusicSnapshot>> {
 /// generation also starts the background drop index build ([`prebuild`]).
 fn refresh() -> AppResult<Option<u64>> {
     let began = std::time::Instant::now();
+    let heard_then = HEARD.load(Ordering::SeqCst);
     let fresh = native::read()?;
     let read_ms = rbl_core::time::millis(began.elapsed());
     let mut held =
         SNAPSHOT.lock().map_err(|_| AppError::new(ErrorKind::Internal, "The Music library state was poisoned."))?;
+    // Reads may overlap: one begun before the read kept knows less, and
+    // must not take its place.
+    if !keeps(heard_then, COVERED.load(Ordering::SeqCst)) {
+        tracing::info!(target: "music_speed", read_ms, "Music read left: a newer one is kept");
+        return Ok(None);
+    }
+    COVERED.store(heard_then, Ordering::SeqCst);
     let changed = !held.as_ref().is_some_and(|(_, last)| **last == fresh);
     tracing::info!(target: "music_speed", read_ms, changed, "Music read");
     if !changed {
@@ -448,6 +456,35 @@ pub async fn itunes_library(reload: bool) -> AppResult<MusicLibraryDto> {
 static HEARD: AtomicU64 = AtomicU64::new(0);
 static SETTLING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// `HEARD` when the read kept began, set under the `SNAPSHOT` lock: no
+/// change heard since means that read shows every change Music has
+/// announced.
+static COVERED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a read begun when `heard_then` changes had been heard may stand
+/// in for the read kept, begun at `kept`.
+fn keeps(heard_then: u64, kept: u64) -> bool {
+    heard_then >= kept
+}
+/// Music's change notification is being heard (macOS 13 and later).
+static NOTIFYING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the newest read already shows every change Music has announced,
+/// so an Undo needs no read of its own first: the section is on, Music's
+/// notification is heard, a read was taken, and nothing has been heard
+/// since it began or is waiting to be read.
+pub(crate) fn read_is_current() -> bool {
+    current_by(
+        ACTIVE.load(Ordering::SeqCst) && NOTIFYING.load(Ordering::SeqCst) && current().is_some(),
+        SETTLING.load(Ordering::SeqCst),
+        HEARD.load(Ordering::SeqCst),
+        COVERED.load(Ordering::SeqCst),
+    )
+}
+
+fn current_by(watched: bool, settling: bool, heard: u64, covered: u64) -> bool {
+    watched && !settling && heard <= covered
+}
 
 /// Whether the iTunes section is on and listening to Music.
 pub(crate) fn watching() -> bool {
@@ -513,7 +550,9 @@ pub async fn itunes_watch<R: tauri::Runtime>(app: tauri::AppHandle<R>, on: bool)
         let _ = tx.blocking_send(native::watch(on_change));
     })
     .map_err(|e| fail().with_detail(e.to_string()))?;
-    rx.recv().await.ok_or_else(fail)?
+    let notifying = rx.recv().await.ok_or_else(fail)??;
+    NOTIFYING.store(on && notifying, Ordering::SeqCst);
+    Ok(notifying)
 }
 
 /// Opens a Music playlist, or every playlist of a folder, as a view: its
@@ -1408,6 +1447,18 @@ mod tests {
         cache.clear();
         cache.get(2, |_| true, files).unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_read_is_current_only_with_nothing_heard_since_it_began() {
+        assert!(current_by(true, false, 4, 4));
+        assert!(!current_by(true, false, 5, 4), "a change heard since");
+        assert!(!current_by(true, true, 4, 4), "a change waiting to be read");
+        assert!(!current_by(false, false, 4, 4), "no notification, or no read");
+        // A slow read begun before the one kept is left, so it can't make
+        // an older library look current.
+        assert!(keeps(5, 5) && keeps(6, 5));
+        assert!(!keeps(4, 5));
     }
 
     #[test]

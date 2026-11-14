@@ -106,3 +106,77 @@ confirmed the edit.
 
 Also: the log says "planned, not sent" for events that *were* sent. That's
 misleading; it should be fixed.
+
+## Placeholder design (second Opus pass, 2026-11-14; the user asked to build 1–3)
+
+The user asked to build three items:
+1. the status line;
+2. dropping the forced read before an undo, when it's safe;
+3. the placeholders.
+
+**Look.** A waiting node is italic and dim, with a one-word badge in the
+`.live` style:
+- **new**, **renamed**, **moved** or **deleted**: a struck-through node for an
+  undone Create;
+- **held** beats **waiting**, and **waiting** beats **live**.
+
+There is no spinner in the tree. Counts show the new value, dimmed. A status
+line reads "Waiting for Music's library: Rename “A”." (or "(3 edits)").
+
+**Rules for waiting nodes and edits.**
+- **Each part shows only while the library still shows the exact "before"
+  state.** Then the library wins, in either arrival order, and nothing is
+  ever shown twice.
+- **A waiting node is read-only.**
+  - There are no edit menu rows, no drop, no drag, no rename and no Move
+    target. A folder whose child list is waiting isn't a target either.
+  - Its open list is read-only.
+  - A new playlist that is still waiting opens an empty list with a note.
+- **A second edit, or a ⌘Z, on a waiting object or its parent is refused**
+  with "Wait a moment: Music's library hasn't shown “X” yet." Nothing is
+  queued, and the refusal comes without a forced read or a Keep/Take Out
+  question.
+- **After 2 minutes,** the placeholder is dropped and a warning shows, with
+  Reload. There is no hold.
+
+**Safety.**
+- **Merged nodes carry `expected: null`,** which `send` already refuses.
+- **The editing hook reads the raw library only.**
+- **The backend refuses edits to waiting objects.**
+- **The shrink watcher's inputs stay as they are.** `Awaited` is built beside
+  them, from the same `sent()` hook.
+
+**Data.**
+- `LinkDto.pending`: `{ id, label, listed?, named?, parent?, count?, gone?,
+  late }`. These are parts, not one kind, to leave room for the later delete
+  phase. `at` is the time of the last event.
+- A pure function, `withPending(library, pending)`, in `src/lib/itunes.ts`.
+
+**Fix first.** `selectedNode` in App.tsx is a copy kept from the click. Look
+it up by id in the current tree instead, so a hold that arrives, or a node
+that stops waiting, takes effect.
+
+**Delete Playlist (later phase).**
+- **It has no Undo, by the user's decision.**
+- **The count must be moved to 0 from read-backs,** and saved, before the
+  empty playlist is deleted. The "empty playlist gone, no hold" rule then
+  covers it.
+
+## As built (2026-11-14)
+
+- **Backend.**
+  - `music_pending.rs` keeps the edits waiting. `PENDING` in `music_link::app` is a leaf lock, built and settled outside any other lock.
+  - `LinkDto.pending` gives them to the window.
+  - Edits and Undo/Redo on what is waiting are refused, never past 2 minutes. On macOS 11 and 12 rbxport reads once first, because Music's notice may not come.
+  - `itunes_link::read_is_current` lets an Undo skip its forced read. A read that began before the read kept is now left rather than kept (`keeps`), so a slow overlapping read can't make an old library look current.
+- **Frontend.**
+  - `withPending` draws the waiting edits in the tree.
+  - Badges: new, renamed, moved, changed, deleted. Labels are italic and dim; a deleted one is struck through.
+  - Waiting nodes are read-only.
+  - The iTunes bar shows "Waiting for Music's library to show: …" and "Undoing in Music: …".
+  - The open list's edit check now reads the current tree.
+- **Deferred.**
+  - The "late" warning with Reload after 2 minutes. An expired entry is only logged and dropped.
+  - Struck-through rows for Removes in the open list.
+  - Forced re-reads at 30 s and 2 min for Create, Rename and Move.
+  - Serialising `itunes_watch` toggles, so `NOTIFYING` follows the registered observer exactly (review N4).
