@@ -1998,6 +1998,26 @@ fn expecting(before: u64, after: u64, at: Instant) -> Vec<Expectation> {
 }
 
 #[test]
+fn an_empty_playlist_gone_raises_nothing_and_a_full_one_still_does() {
+    let ticked: HashSet<u64> = [HOUSE, LOOSE].into_iter().collect();
+    let now = Instant::now();
+    // HOUSE held nothing (rbxport's own Create, undone, say); LOOSE held 9.
+    let before = counts(&[(HOUSE, 0), (LOOSE, 9)]);
+    assert_eq!(shrink_alerts(&before, &counts(&[(LOOSE, 9)]), &ticked, &mut Vec::new(), now), []);
+    let raised = shrink_alerts(&before, &counts(&[]), &ticked, &mut Vec::new(), now);
+    assert_eq!(raised.iter().map(|a| (a.id, a.after)).collect::<Vec<_>>(), [(LOOSE, None)]);
+    // The same at the first read after a restart, against the saved counts.
+    let saved: std::collections::BTreeMap<u64, u64> = [(HOUSE, 0), (LOOSE, 9)].into_iter().collect();
+    assert_eq!(baseline_alerts(&saved, &counts(&[(LOOSE, 9)])), []);
+    let raised = baseline_alerts(&saved, &counts(&[]));
+    assert_eq!(raised.iter().map(|a| (a.id, a.after)).collect::<Vec<_>>(), [(LOOSE, None)]);    // Emptied by an edit rbxport sent, then gone within its window: still
+    // a sent edit's hold.
+    let mut open = expecting(3, 0, now);
+    let raised = shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[]), &ticked, &mut open, now);
+    assert!(raised.len() == 1 && raised[0].sent_edit && raised[0].after.is_none(), "{raised:?}");
+}
+
+#[test]
 fn an_append_to_an_empty_playlist_then_cut_to_three_alerts() {
     let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
     let now = Instant::now();

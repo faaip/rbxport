@@ -2931,7 +2931,8 @@ fn shrank(before: u64, after: u64) -> bool {
 /// tolerated while it is open. A cut below that alerts by the `shrank` rule
 /// against the count after. An Append still not shown after [`EXPECT_FOR`]
 /// alerts (it never closes silently); a Remove that still shows more than
-/// it should lost nothing, and closes then.
+/// it should lost nothing, and closes then. A playlist that had no entries
+/// and is gone raises nothing ([`lost`]).
 #[must_use]
 pub fn shrink_alerts(
     before: &MusicSnapshot,
@@ -2964,7 +2965,7 @@ pub fn shrink_alerts(
             continue;
         }
         let was = p.items.len() as u64;
-        if is.is_none_or(|n| shrank(was, n)) {
+        if lost(&p.name, was, is) {
             out.push(alert(was, false));
         }
     }
@@ -3038,15 +3039,32 @@ pub fn baseline_alerts(counts: &std::collections::BTreeMap<u64, u64>, now: &Musi
         .filter_map(|(id, was)| {
             let found = by_id.get(id);
             let is = found.map(|p| p.items.len() as u64);
-            is.is_none_or(|n| shrank(*was, n)).then(|| ShrinkAlert {
+            let name = found.map_or_else(|| hex(*id), |p| p.name.clone());
+            lost(&name, *was, is).then_some(ShrinkAlert {
                 id: *id,
-                name: found.map_or_else(|| hex(*id), |p| p.name.clone()),
+                name,
                 before: *was,
                 after: is,
                 sent_edit: false,
             })
         })
         .collect()
+}
+
+/// Whether a ticked playlist that held `was` entries, and now `is` (None:
+/// gone), must be held, with no edit rbxport sent to explain it. One that held none and is
+/// gone lost nothing, and nothing can be sent to it any more: it is logged,
+/// not held. Undoing rbxport's own Create is such a delete, and the read
+/// that shows it may come after a restart.
+fn lost(name: &str, was: u64, is: Option<u64>) -> bool {
+    match is {
+        Some(n) => shrank(was, n),
+        None if was == 0 => {
+            tracing::info!(target: "music_link", playlist = %name, "an empty ticked playlist is gone from Music; nothing to hold");
+            false
+        }
+        None => true,
+    }
 }
 
 /// A shrink alert as a hold's reason (§9.13 P4b-2 item 2).

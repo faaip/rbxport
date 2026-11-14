@@ -1595,6 +1595,15 @@ Added to decision (a); the per-playlist switches stay.
 - **Turning it off** clears every switch, including one for a playlist Music doesn't list right now. It leaves the top-level switch alone.
 - **Two fixes came with it.** Questions asked from inside a dialog show above it (`ba1a8df6`); before, the Send question was hidden behind Choose Playlists. And Escape on a question answers No without cancelling the dialog behind it.
 
+#### An empty playlist that vanishes is not held (2026-11-14, the user, during stage 1)
+
+- **What happened.** In stage 1, step 5.2, undoing rbxport's own Create was sent and checked. About 8 s later, the next iTunesLibrary read no longer listed the playlist, and the shrink watcher held it: "it is gone from Music". The hold then refused the next ⌘Z.
+- **The first fix, dropped.** It was a "gone" expectation for rbxport's own delete. The Opus review found it couldn't survive a restart during the lag: the counts merge doesn't carry removals, and `EXPECTED` is kept in memory only.
+- **The rule instead (the user's choice).** A ticked playlist that held 0 entries and is gone is logged, not held, whoever deleted it. This applies both in `shrink_alerts` and at the first read after a start (`baseline_alerts`), through `lost()`.
+  - Nothing can be lost from an empty playlist, and nothing can be sent to a playlist that no longer exists.
+  - Such a hold could never clear by itself.
+- **Unchanged.** A playlist that held entries and vanishes is still held. A sent-edit expectation that ends in a gone playlist (deleted by hand within 2 min of an Append or Remove) still raises a sent-edit hold.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.
