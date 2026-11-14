@@ -873,3 +873,129 @@ Still open from that session:
 - **rekordbox has the same bug, worse:** removing one copy of a repeated track from a rekordbox playlist removes every copy (`remove_tracks_with_undo`, crates/rbl-db/src/write.rs), and reordering moves every copy. Undo restores them. A separate fix.
 - **Dragging Collection tracks onto an iTunes playlist did nothing.** Not reproduced yet.
 - **NITs:** NamePrompt has no component test; a second name prompt while one is open would leave the first unsettled; the new strings aren't in `ui.json`.
+
+### 9.9 Plan: one row, one entry (per-row selection, iTunes and rekordbox playlists; revised after Opus review round 1)
+
+**The bug.** The track table selects by track id (`SelectionState.ids`, src/lib/selection.ts). A playlist can hold one track twice, and both copies share that id, so clicking one copy selects and highlights both.
+- **iTunes lists:** Remove names every copy, after a "Remove every copy?" question.
+- **rekordbox playlists:** it is worse. `remove_tracks_with_undo` (crates/rbl-db/src/write.rs) removes every membership with that ContentID without asking, and a drag to reorder moves every copy. Undo restores both.
+
+Three Opus designs were compared on 2026-11-14. This plan takes the general shape, a row's own entry for every list, with the adversarial key contents. The user asked for both bugs to be fixed.
+
+**The entry key.** It is a new field, `RowDto.entry: Option<String>`, never `key`: `key` is already the musical key. Rust makes it; the window never does. It is skipped when `None`, so every other payload stays byte-identical. Only rows of a view of **one ordinary rekordbox playlist** or **one iTunes playlist** carry one. Every other row keeps using its id: the collection, histories, the Tag List, smart playlists, folder views, Explorer and devices. Format, in a shared module with `format`/`parse` and one fixture string tested from Rust and from TS:
+
+```
+entry:<list>:<count>:<hash>:<position>:<trackId>
+```
+
+- `list`: the rekordbox playlist id, or the Music playlist's persistent ID in hex.
+- `count`, `hash`: the list's entry count and a hash of its ordered track ids, from the very read the view was built from. The hash is FNV-1a 64, as `order_hash`. For iTunes these are `Expected::Playlist`'s `count` and `order`.
+- `position`: the entry's 0-based place in the list's own order. For iTunes, cloud-only entries are included (`SourceEntry.position`).
+- `trackId`: the row's id, last, so a `file:` id with `:` in it still parses.
+
+The key survives a sort or search, and goes stale as soon as that list changes anywhere.
+
+**One definition of a rekordbox playlist's entries.** It is used by the index, the key and every writer:
+- the live memberships (`rb_local_deleted = 0`) whose ContentID is a live track in `djmdContent`;
+- in the order `ORDER BY TrackNo, ID`;
+- hashed over the ContentIDs as u64.
+
+Today these disagree:
+- The index loader orders by `PlaylistID, TrackNo` with no tiebreak, and drops dangling memberships (crates/rbl-index/src/load.rs:892-909).
+- The writer reads `ORDER BY TrackNo, ID` without the join (write.rs:2499).
+- `renumber_from` and `reorder` order by `TrackNo` alone.
+
+All of them move to one shared query or function. A fixture test covers a playlist with a dangling membership and two rows with the same TrackNo. Visible change: rows with a tied TrackNo now show in ID order. Before, that order was undefined.
+
+**Backend, iTunes.** `itunes_view_entries(view_id, entries)` refuses the whole request, never a part of it, unless every key passes all of these:
+- it parses;
+- its `list` is the view's playlist;
+- its `count` and `hash` equal the view's `expected`;
+- the view's `origin` maps a *listed* row to a source entry with that `position` and that track;
+- no key appears twice.
+
+It then sends the view's `expected`, as today. The live `compare` and the position-and-track check in `steps` stay the final gates. `repeated` and the "Remove every copy?" question go.
+
+**Backend, rekordbox Remove.** A new `Writer::remove_entries_with_undo(playlist, entries)`, inside one write transaction:
+- It reads the entries by the shared definition.
+- It refuses with nothing written (`Conflict`, "The playlist changed; select the tracks again.") unless the key's `list` equals `playlist`, the count and hash match, each `position` holds its ContentID, and no key appears twice.
+- It marks exactly those membership rows deleted and renumbers.
+- It records `PlaylistTrackRemoval { removed: membership ids, order }`, with `order` read in the same transaction, so Undo and Redo are unchanged.
+
+`remove_tracks_from_playlist` accepts only parseable keys for an ordinary playlist and refuses anything else. The by-content `remove_tracks_with_undo` path is deleted. Its only callers are TrackTable through App and SubBrowser, and a silent fallback would bring back "remove every copy".
+
+**Backend, rekordbox Reorder.** `reorder_playlist` takes the full new order as keys. A new `reorder_entries_with_undo`, in one transaction:
+- It refuses unless the keys name exactly the positions 0..count, each once, all with that `list`, `count` and `hash`. So it refuses a partial order: a drag or Renumber Track Order while a search or the filter bar narrows the list.
+- It reads `before` with `numbered_members` inside the transaction.
+- It writes the TrackNo per membership id, and keeps `after`, so Undo and Redo stay exact.
+
+The by-content `reorder` path is deleted too.
+
+**Frontend.**
+- **Range reads.** `view_ids_in_range` still answers **track ids**. A new `view_entries_in_range` answers `entry ?? id` and is used only by the selection paths: shift-range, Select All, extend, cursor keys and reorder.
+- **`selection.ts`:**
+  - a branded `RowKey`;
+  - `keyOf(row) = row.entry ?? row.id`;
+  - `trackIdOf(key)`;
+  - `trackIdsOf(keys)`: the same Set when no key is an entry, otherwise deduplicated in list order.
+- **`TrackTable.tsx`.** Every "is this row selected" test, and every place a selection is made, uses `keyOf(row)`. The React row key is `keyOf(row)`, and the `copyAbove` / `#slot` workaround goes. Every other consumer of `selection.ids` gets track ids through one `selectedTrackIds = useMemo(() => trackIdsOf(selection.ids))`. The implementation lists each one:
+  - `locateHere`;
+  - `onSelectedRow`, `onSelectedTracks` (its title/size logic counts tracks);
+  - `recheckMissing`, `openTrackMenu`;
+  - `hasLooseId` (three places), relocate, Show in Finder;
+  - analysis, Add To, export;
+  - the device menu;
+  - `onSelection`.
+- **Only three callbacks take keys:** `onRemoveFromPlaylist`, `onRemoveFromItunes` and `onReorder`.
+- **`carrying`** holds keys for the reorder, plus the track ids for a drag out (`dragTracksToDesktop`), separately.
+- **After a refresh,** the selection is trimmed to keys still listed, so a stale highlight never stays. After a reorder, the moved rows are reselected from the new view by their new positions. After a Remove, the selection clears.
+- **SubBrowser** gets the same treatment: its remove and reorder paths take keys.
+- **`backend-mock.ts`** and `types.ts` are updated.
+
+**Tests.**
+- **Rust:**
+  - key round-trip (a `file:` path with `:` included);
+  - each refusal, iTunes and rekordbox: stale count or hash, wrong list (including a copied playlist with the same contents), a position holding another track, a key hidden by search, a duplicate key, an evicted view, one bad key in a batch (nothing written), a partial reorder, a plain id;
+  - removing copy 2 leaves copy 1 (iTunes and rekordbox), and rekordbox Undo and Redo restore the order;
+  - reorder moves only copy 2;
+  - Renumber in a sorted (not searched) view works;
+  - the dangling-membership and tied-TrackNo fixture;
+  - non-keyed views serialise without `entry`.
+- **TS:**
+  - two rows sharing one id: a click highlights one row, Delete sends one key, a shift-range over both selects both;
+  - a drag out carries deduplicated track ids;
+  - `locateHere` still finds a track in a keyed playlist;
+  - a refresh with a changed list prunes stale keys;
+  - no "every copy" question;
+  - the existing TrackTable tests pass unchanged.
+
+**Phases.**
+- **(a)** iTunes only: the entry key on iTunes views, selection, iTunes Remove. Review, then commit. rekordbox views carry no `entry` in (a).
+- **(b)** rekordbox: the shared entry definition, `entry` on rekordbox playlist views, Remove and Reorder by key, SubBrowser. Review, then commit. Every rekordbox write test runs on a fixture, never on the real library.
+
+**Implementation notes** (from the GREEN review, round 2):
+- **Bump the index cache format version in (b).** A cached index (crates/rbl-index/src/cache.rs) keeps the old member order, so its keys would refuse until a full reload.
+- **"Live track" is one function,** shared by the index and the writer. ContentIDs that aren't numbers are dropped on both sides, and a test checks it.
+- **A partial reorder says why:** "Clear the search to renumber" rather than "The playlist changed". The command is greyed while a search or the filter narrows the list.
+- **Reselect moved rows only after the view has refreshed,** from the new view's keys at the moved positions.
+
+**Known follow-ups, not in this plan:**
+- The same "selected by track" behaviour in histories, the Tag List and device playlists.
+- SubBrowser allows a reorder with the filter bar set. Phase (b) now refuses that, so the UI should grey it out.
+- `canReorder` ignores a descending `trackNo` sort.
+
+### 9.10 Speed (decided 2026-11-14; after per-row selection)
+
+Two Opus investigations, with numbers measured on the real library:
+- An Apple Event read costs about 1.8 ms; the 445 parent reads took 0.79 s.
+- `location` of all 41,922 items costs 6.5 s.
+- The per-session backup writes for 11 s, and is estimated at 20–30 s in total.
+
+The checks are cheap. The slowness is two whole-library jobs on the click path: the per-session backup, and the drop file index, rebuilt after any Music change. The user chose the changes that keep every rule:
+1. Take the backup in the background once shadow mode or the section is on. An edit still waits for a Matched set (S7 unchanged).
+2. Build the drop file index in the background on each refresh. `read_facts` still resolves every track live (S5).
+3. Make the backup faster: the 5 s still-wait is replaced by a before/after bundle check; the m3u8 files get one F_FULLFSYNC before the manifest, not one each; the bundle is an APFS clone where it can be.
+4. One bulk Apple Event for every playlist's parent, if Music answers a full aligned list. Otherwise keep the per-playlist reads. The count bracket and the two-reads-agree rule stay.
+5. Instrumentation: `ms` per check, `at` and `ms` on event and end lines, an Apple Event count per edit, and timing for the file index, refresh and backup phases.
+
+Not chosen: reusing a backup across restarts (it would change S7). For P4b: the 58-song delete is estimated at 15–30 s today and 4–10 s with these changes.
