@@ -1282,3 +1282,206 @@ An Opus review asked whether the remaining process is over-cautious. Its verdict
      - Remove on 2–3 low-value playlists the user picks.
    - **Stage 3:** Remove everywhere. Deletes come later, in their own phase.
 5. **The built app's signing and Automation grant** run alongside the above.
+
+### 9.13 P4b plan: sending (2026-11-14, from §9.12; revised after Opus review round 1)
+
+**Interview decisions:**
+- **(a) Per-playlist switches.** Choose Playlists gets a *Send edits* switch on ticked playlists and folders, and one for the top level. Each is off by default. Anything not switched on stays in shadow.
+- **(b) The version check asks first.** On the first edit after a Music or macOS change, rbxport asks: "Music was updated. Run a quick check on the sandbox playlists? (about 30 s)". Until a check passes, every edit except the check itself runs in shadow, and its note says "not sent: check first".
+- **(c) A self-made certificate, not a Developer ID.** The built app is signed with a stable self-made code-signing certificate, so its Music Automation grant survives rebuilds.
+- **(d) No automatic undo.** On an unknown outcome, rbxport stops, suspends sending and holds the playlist. Undo is a separate button.
+- **(e) One kind of delete may be sent: undoing rbxport's own Create.** It must be that exact pid, made by a Create rbxport sent, and the live check must show it empty, as the firewall already requires. No other delete is ever sent in P4b. `DeletePlaylist` and `DeleteFolder` from the window stay in shadow whatever the switch says.
+
+**Unchanged from P4a:** every check in §9.2 steps 1–8 before the first event, the firewall, S7, S8, and the journal format (it gains fields).
+
+#### Phase P4b-1: the send path (full review loop)
+
+1. **The send decision, made once at Begin and journalled as `sends`.** A switch changed during an edit does not change it; Pause is still checked before every event. An edit sends only if all of these hold:
+   - **(i)** the mode is Shadow (the UI calls it "Editing on");
+   - **(ii)** it is not a delete (but see (e));
+   - **(iii)** every object it touches is send-enabled:
+     - **Append, Remove:** the target.
+     - **Rename:** the object.
+     - **Move:** the playlist *and* the destination folder.
+     - **Create:** the parent folder, or `send_top` at the top level.
+
+     A switch on a folder is inherited by everything inside, by the same walk as `LinkStore::ticked`.
+   - **(iv)** this Music version and macOS build have passed the canary;
+   - **(v)** the version and library gate (§9.2 step 2) passed. In shadow a failure there is only logged, but it always blocks sending, so a different library never receives edits;
+   - **(vi)** sending is not suspended (item 4).
+
+   **The canary is the only exception to (iv),** and only for its own sandbox playlist (P4b-2). **A playlist or folder made by a sent Create** joins both the ticks and the send set at once. The link store gains `send: BTreeSet<u64>`, `send_top: bool`, `holds` and `suspended`, all `#[serde(default)]`.
+2. **The send path and its guard.**
+   - `send_change` leaves `#[cfg(test)]`. It is called from one place: `Env::send(&CheckedChange)`, which `RealEnv` passes to `music_sender::send_change`.
+   - A source test fails if `send_change` is named anywhere other than `music_sender.rs`, that one call in `music_link.rs`, and `music_sandbox.rs`.
+   - `send()`'s same-process check stays, and gets a test.
+3. **The event loop when sending.** Each event is planned against Music as it is now, not against the pre-edit snapshot.
+   - **Facts each event.** Each event gets its own facts; the verified read-back of the event before can serve as them.
+   - **Continuity instead of a stale precondition.** Before event N+1, the fresh read must equal event N's read-back state. Where that read-back serves as the facts, the check compares a read with itself, milliseconds apart; no extra read is implied. Event 1 is checked against `expected`, as today. A difference is a *clean stop* (item 4b), not a failure.
+   - **No reads against the old snapshot after a send.** These reads do not cross-check the pre-edit `Known` (iTunesLibrary): read-backs, and the facts for events after the first. They use targeted reads:
+     - the entries read, counted first and counted again after;
+     - `read_name_and_parent`;
+     - `read_tree` for a Create.
+
+     Alternatively, each verified event is applied to `Known` before the next read. Either way, a correct Remove that empties a playlist, a Create in a folder and a Move into a folder all pass.
+
+   Per event:
+   1. **Facts and firewall:** facts at most `FRESH` old, then `check_change`. A refusal is a clean stop.
+   2. **Probes:** stop (clean) on any probe Mismatch, or on an Unverified probe of the edit's own target. An Unverified probe on the library-playlist container of an Append's track is allowed.
+   3. **Hard-rule baseline:** just before the send, count `tracks of library playlist`. For a Remove, also note whether the removed track's persistent ID resolves in the library.
+   4. **Journal first:** write the event line before sending (AEPrint, `sent: "pending"`).
+   5. **Send** exactly one event.
+   6. **Complete the line:** Music's answer and the read-back.
+   7. **Read back:**
+      - **Remove:** the count is one less, that entry id is gone, and the rest of the ordered (entry id, track) list is unchanged.
+      - **Append:** the count is one more; the new last entry has the right track, and its id is the one `duplicate` answered; everything before it is unchanged.
+      - **Rename:** the name equals the new one (NFC), and the parent is unchanged.
+      - **Move:** the parent is the destination, and the name is unchanged.
+      - **Create:** the parent's child list (or the top level's) has exactly one new child, of the right class and name. Its pid is recorded.
+   8. **Hard-rule check, per event:**
+      - **The count:** the library track count must not have *decreased* across this send. An increase is an iCloud or iPhone add.
+      - **After a Remove:** if the removed track resolved before, it must still resolve. A playlist entry that was never a library track (an Apple Music track not added to the library) is not checked.
+
+   The read-backs check the target only. Side effects on other playlists are caught by stage 1's whole-library diff and by the shrink detector.
+4. **Three kinds of stop:**
+   - **(a) Refused before any send.** As today: a note with *Try Again*. No hold.
+   - **(b) Clean stop after some sends, with the state known.** Causes: Stop or Pause pressed, a continuity difference (an iPhone edit, say), stale facts, a firewall refusal, or a probe Mismatch on the next event.
+     - The edit ends `Stopped { at, reason }`.
+     - What was applied is journalled and undoable.
+     - The note says how far it got. No hold, no suspension.
+   - **(c) Indeterminate.** Causes: a send error or timeout, Music relaunched between send and read-back, a read-back mismatch, or a hard-rule trip. On a send error or timeout, rbxport still reads back and journals whether the event was applied.
+     - Every touched playlist gets a **hold**. A top-level Create holds nothing; the suspension covers it.
+     - Sending is **suspended** with a reason.
+     - The banner shows.
+     - A hard-rule trip also marks this version as not passed, so the canary must run again, and the banner names the track and the newest backup set.
+   - **Persistence:** holds and the suspension are persisted in the link store at the moment of failure. Only *I've checked it in Music* clears them.
+   - **Also set at startup:**
+     - an unfinished Send journal sets both (with the reason "an edit was cut off"), whatever it touched;
+     - an unreadable journal sets the suspension.
+5. **Shrink expectations, judged against Music's own read-back.** A sent edit records (playlist, count before, count after, and for an Append the entry ids `duplicate` answered).
+   - **While open (up to 2 min):** each snapshot is judged against the count after. The one exception: a snapshot exactly equal to the count before is lagging, and is tolerated only until the expectation times out.
+   - **Alerts:** anything below the count after, by the `shrank` rule, alerts. That includes a count between the two, and a cut to below the count before.
+   - **Closing:** the expectation closes when a snapshot shows at least the count after. Another device may have added meanwhile, so the exact count is not needed. If it times out without one, that alerts too: "HOUSE never showed the edit". It never closes silently.
+   - **For an Append, the forced re-reads** at 30 s and 2 min (P4b-2) are one Apple Event read of the target's entry ids. Any answered id that is missing becomes a hold: "iCloud dropped N added entries".
+6. **UI.**
+   - **Choose Playlists:** the *Send edits* switches, including the top level. Turning one on asks once: "Edits to HOUSE will change it in Music, your iPhone and other devices. Deleting stays off for now."
+   - **The tree:** a small "live" mark on send-enabled nodes.
+   - **The note after a sent edit:** "Sent to Music: removed 2 entries from HOUSE. Checked." After a clean stop: "Stopped after 7 of 25: HOUSE changed in Music. The 7 are in Undo."
+   - **Long edits:** an edit of more than 5 events shows progress with *Stop* (`itunes_stop` sets a flag checked before each event).
+   - **The banner** lists every hold and the suspension with their reasons, with *Show Log* and *I've checked it in Music*. Held playlists are read-only in the window.
+   - **R17:** Library Protection and a running rekordbox no longer grey out iTunes edits, because they don't touch master.db. Find the code that greys Music Remove today and limit it to rekordbox targets. One review round is enough for this, as for item 7.
+7. **S14.**
+   - **Allowed:** the 4 settled statuses.
+   - **"Waiting for iCloud":** shown only for the pending ones (unknown, waiting, not uploaded). The note says how long the track has been in the library, since "not uploaded" may never change.
+   - **Final, not allowed (listed explicitly):** ineligible, removed, error, duplicate, no longer available, prerelease. These are refused with "This track can't be added: iCloud lists it as <status>, and might drop it from the playlist."
+   - **Unlisted:** any status not on these lists is refused with its raw code.
+8. **Store merge-back.** `itunes_edit` merges field by field, and never overwrites the whole store with an old copy: requests, ticks and send for new playlists, holds, the suspension.
+9. **Tests** (the Fake applies changes and keeps Music's quirks: -1728 for every track of an empty playlist, no working `whose parent`):
+   - **The decision:**
+     - the decision table: mode, kind, each edit kind's switches, folder inheritance, version, gate, suspension;
+     - the decision is fixed at Begin;
+     - a Move into a folder that isn't send-enabled runs in shadow;
+     - a non-canary edit never sends while the version is unpassed;
+     - deletes never send (except (e), in P4b-2).
+   - **False positives:** Remove to empty, Create in a folder and Move into a folder pass their read-backs.
+   - **Injected faults:**
+     - the wrong entry removed, or two removed;
+     - an append to another playlist;
+     - an answered id that differs from the one appended;
+     - a Create landing at the top level instead of in the folder, or two made;
+     - a rename of another playlist;
+     - an error after the change was applied;
+     - a timeout.
+
+     Each is kind (c): no further event, a hold, the suspension.
+   - **The hard rule:**
+     - a Fake that deletes the library track on Remove is caught after the first event;
+     - an iCloud add mid-edit does not trip the check;
+     - an entry that is not a library track does not trip it.
+   - **Clean stops:** Stop pressed, and a continuity difference mid-edit (an iPhone edit), each kind (b).
+   - **The journal and persistence:**
+     - a write failure blocks the send;
+     - the event line is written before the send;
+     - an unfinished Send journal, and an unreadable one, suspend sending at startup;
+     - the suspension survives a restart.
+   - **Shrink:**
+     - an Append to an empty playlist (0 → 15), then a cut to 3, alerts;
+     - an Append to a non-empty playlist (10 → 25), then a cut to 13: below the `shrank` threshold for snapshots, so it is caught by the entry-id re-read (P4b-2), which raises a hold;
+     - an iPhone add within the window (25 → 26) closes the expectation without an alert;
+     - an expectation that times out with only the count before ever shown alerts;
+     - a snapshot lagging at the count before, within the window, does not alert.
+   - **Other backend:** the `send_change` source test; the store merge.
+   - **Frontend:**
+     - the switches, their inheritance, and the confirmation;
+     - the banner and *I've checked it*;
+     - held playlists are read-only;
+     - the notes for each kind;
+     - R17.
+
+#### Phase P4b-2: undo, detection, canary (full loop)
+
+1. **Undo** for Append, Remove, Rename, Move between folders, and Create (decision (e)), wired as in §9.3. The pids of sent Creates are recorded in the link store. The pipeline checks the recorded pid where it decides the delete, so a stale or forged history entry can never name another empty playlist.
+   - **Wiring:**
+     - Music entries go in `EditHistory` with their own sequence;
+     - `step_history` branches before `edit_gate`;
+     - each inverse runs through the same pipeline and the same per-event checks, with its §9.3 precondition.
+   - **What an inverse needs:**
+     - Its playlist must still be send-enabled, and not held. Otherwise it is refused and the entry kept.
+     - An edit stopped partway is undoable for what was applied, using the journal's event lines.
+   - **Not in history:** shadow edits never enter it.
+   - **Not undoable yet:** a Move back to the top level.
+2. **One shrink detector that survives restarts.**
+   - **A persisted baseline:** each ticked playlist's count, saved in the link store at each read. The first read after launch is compared with it, so a loss while rbxport was closed alerts.
+   - **Forced re-reads:** a snapshot refresh is forced at 30 s and 2 min after a sent edit, and judged by P4b-1 item 5. For an Append, the answered entry ids are also read.
+   - **One kind of hold:** a shrink alert becomes a hold in the same record, with the reason "lost N entries". The banner replaces the *That Was Me* submenu.
+3. **The canary** (b) replaces the `TESTED` list.
+   - **Passing versions** are kept in `link.json`, seeded with 1.5.6 / 24G517.
+   - **Setup, once:** the user confirms the sandbox folder ("rbxport sandbox") and a dummy track (artist "rbxport sandbox"). rbxport records their pids and ticks the folder, so the firewall's allowlist (S2) admits it. No *Send edits* switch is needed, because the canary is the exception.
+   - **The canary playlist:** "rbxport canary", made in that folder by a sent Create if missing. Its pid is recorded too. The canary refuses to run if the playlist holds anything other than tracks by "rbxport sandbox".
+   - **Events:** Append the dummy, Remove it, Rename the playlist, Rename it back. Each gets the full per-event checks, the hard-rule check included. The Remove is the point: it guards against a Music version where `delete` changes meaning.
+   - **A pass** records the version.
+   - **A failure** is kind (c), on the canary playlist. Edits stay in shadow.
+4. **Tests:**
+   - **Undo:**
+     - each inverse and its refused precondition;
+     - undo of a Create deletes only that empty pid, and is refused once it holds anything, or if the pid is not one rbxport recorded;
+     - Undo and Redo ordering against rekordbox entries;
+     - undo of a partial edit.
+   - **Shrink:**
+     - a baseline loss across a restart alerts;
+     - a forced re-read after a truncation alerts.
+   - **Canary:**
+     - pass and fail;
+     - a sandbox that is missing, or whose pid changed;
+     - a canary playlist holding a foreign track;
+     - the ask-first flow and the "not sent: check first" note.
+
+#### Phase P4b-3: the built app (one round)
+
+- **The certificate.** Make a code-signing certificate ("rbxport local", Keychain Access → Certificate Assistant → Code Signing):
+  - give it a long validity, because a new certificate means a new Automation prompt;
+  - trust it as "Always Trust" for code signing;
+  - check it with `security find-identity -v -p codesigning`.
+- **Build** with `APPLE_SIGNING_IDENTITY="rbxport local" corepack pnpm tauri build`, and expect a keychain "Always Allow" prompt the first time.
+- **Why the grant lasts.** The Automation grant follows the designated requirement (identifier plus certificate leaf), so it lasts across rebuilds. Check it with `codesign -dr -`.
+- **Already in place:** the hardened runtime keeps `com.apple.security.automation.apple-events`, which is there, and the usage string is there too.
+- **R18:** the build is the user's own. Where the feature lives upstream stays open.
+
+#### Rollout (as §9.12)
+
+1. **Stage 1: the sandbox only, in the built app.** Expected outcomes:
+   - every edit kind and each undo: sent and checked;
+   - a 25-event Append burst, then removing it: sent and checked;
+   - Stop halfway: a clean stop, then undo;
+   - an iPhone edit mid-edit: a clean stop;
+   - quitting Music mid-edit: a clean stop if between events; if during a send, indeterminate, with a hold and a check;
+   - the canary: passes;
+   - a read-only whole-library diff before and after: only the sandbox changed.
+
+   Real playlists stay in shadow. That is the second shadow session.
+2. **Stage 2, after a Back Up Now:**
+   - send turned on for additive use on the ticked playlists;
+   - Remove on 2–3 low-value playlists the user chooses;
+   - a few days of use, then a journal review;
+   - measure per-event cost with the §9.11 timings.
+3. **Stage 3:** send everywhere. Window deletes get their own phase later.
