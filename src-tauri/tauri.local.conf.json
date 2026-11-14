@@ -1,0 +1,11 @@
+{
+  "productName": "rbxport local",
+  "identifier": "com.rbxport.app.local",
+  "bundle": {
+    "targets": ["app"],
+    "createUpdaterArtifacts": false,
+    "macOS": {
+      "signingIdentity": "rbxport local"
+    }
+  }
+}

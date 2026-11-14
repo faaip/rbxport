@@ -10,6 +10,7 @@
     "dev:web": "vite",
     "dev:mock": "cross-env RBL_MOCK=1 vite",
     "build": "tsc --noEmit && vite build",
+    "build:local": "tauri build --config src-tauri/tauri.local.conf.json",
     "build:mock": "cross-env RBL_MOCK=1 vite build --outDir dist-mock --emptyOutDir",
     "clean": "node scripts/cleanup.mjs",
     "deploy": "node scripts/deploy.mjs",

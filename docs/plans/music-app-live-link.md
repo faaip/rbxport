@@ -1574,6 +1574,17 @@ Decided with the user after P4b-2's reviews. /simplify ran, then two Opus rounds
   - The *That Was Me* wording.
   - No App-level test of Keep or Take Out.
 
+#### P4b-3 as built (2026-11-14): the local signed app
+
+/simplify ran, then one Opus round: GREENLIGHT, with NITs only. The user's steps are in `docs/development/local-build.md`. Differences from the plan above:
+
+- **A config overlay, not just `APPLE_SIGNING_IDENTITY`.** The plan's `APPLE_SIGNING_IDENTITY="rbxport local" corepack pnpm tauri build` fails: `createUpdaterArtifacts` needs the release's private key. `corepack pnpm build:local` merges `src-tauri/tauri.local.conf.json` instead. It turns off update archives, builds only the `.app`, and sets `signingIdentity` "rbxport local", so the build can't fall back to an ad-hoc signature by mistake.
+- **Its own identifier and name: `com.rbxport.app.local`, "rbxport local.app".** The released rbxport 1.10.0 is installed as `com.rbxport.app`, signed with the release Developer ID. Sharing its identifier would make the two apps undo each other's Automation grant. The executable stays `Contents/MacOS/rbxport`.
+- **No self-updates.** The released app swaps itself for a new release without asking. Any build whose identifier isn't `com.rbxport.app` refuses check, download and restart (`local_build_refusal`, through `managed_refusal` in `src-tauri/src/update.rs`), and never contacts the download server. Without this, a release would replace the local build and its grant.
+- **The usage string now says rbxport makes edits in Music,** not only reads.
+- **Settings start fresh in the new app.** They are kept per bundle, so the iTunes section and the ticked playlists are set again. `link.json` and the journal live under `~/Library/Application Support/rbxport/backups`, shared by every copy.
+- **Open:** nothing stops two copies (the dev app and the local build, say) from editing Music at once. The doc says to run one at a time. Before rollout stage 2, add an inter-process lock in `music-link/`; a second copy would then read only. It touches the send path, so it gets the full review loop.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.

@@ -29,8 +29,8 @@
   <true/>
 
   <!--
-    The iTunes section's edits are checked by asking Music about its
-    playlists through Apple Events; the hardened runtime refuses them without
+    The iTunes section's edits are checked, and where Send edits is on made,
+    through Apple Events to Music; the hardened runtime refuses them without
     this. It prompts nothing by itself: macOS asks only when rbxport first
     sends Music an event (docs/plans/music-app-live-link.md §8a item 23).
   -->

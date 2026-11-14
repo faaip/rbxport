@@ -233,16 +233,36 @@ fn nix_refusal() -> AppError {
     AppError::new(ErrorKind::Internal, "Nix installs this copy of rbxport's updates.")
 }
 
-/// The refusal for a copy whose updates a package manager or store installs,
-/// if this is one.
-fn managed_refusal() -> Option<AppError> {
-    if store_install() {
+/// The refusal for a copy that must not take the download server's updates,
+/// if this is one: a local build, or a copy a store or package manager
+/// updates.
+fn managed_refusal(identifier: &str) -> Option<AppError> {
+    if let Some(refusal) = local_build_refusal(identifier) {
+        Some(refusal)
+    } else if store_install() {
         Some(store_refusal())
     } else if nix_install() {
         Some(nix_refusal())
     } else {
         None
     }
+}
+
+/// The identifier release builds carry (`tauri.conf.json`).
+const RELEASE_IDENTIFIER: &str = "com.rbxport.app";
+
+/// Refuses updates in a build with another identifier, such as the
+/// self-signed "rbxport local" build (`docs/development/local-build.md`).
+/// The download server's update would swap that build for a release build:
+/// without its changes, signed with another certificate, and so without the
+/// Music Automation grant the local certificate keeps across rebuilds.
+fn local_build_refusal(identifier: &str) -> Option<AppError> {
+    (identifier != RELEASE_IDENTIFIER).then(|| {
+        AppError::new(
+            ErrorKind::Internal,
+            "This is a local build. It doesn't update itself: rebuild it from source.",
+        )
+    })
 }
 
 /// Why this build cannot replace itself, if it cannot, mirroring the refusal
@@ -365,6 +385,9 @@ pub async fn check_for_update(
     app: AppHandle,
     updates: tauri::State<'_, std::sync::Arc<Updates>>,
 ) -> AppResult<UpdateCheckDto> {
+    if let Some(refusal) = local_build_refusal(&app.config().identifier) {
+        return Err(refusal);
+    }
     let current_version = app.package_info().version.to_string();
     if store_install() {
         *updates.pending.lock() = None;
@@ -486,7 +509,7 @@ pub async fn download_update(
     app: AppHandle,
     updates: tauri::State<'_, std::sync::Arc<Updates>>,
 ) -> AppResult<UpdateReadyDto> {
-    if let Some(refusal) = managed_refusal() {
+    if let Some(refusal) = managed_refusal(&app.config().identifier) {
         return Err(refusal);
     }
     if let Some(refusal) = self_update_refusal(cfg!(debug_assertions), bundle_type().as_ref()) {
@@ -596,7 +619,7 @@ pub async fn restart_to_update(
     app: AppHandle,
     updates: tauri::State<'_, std::sync::Arc<Updates>>,
 ) -> AppResult<()> {
-    if let Some(refusal) = managed_refusal() {
+    if let Some(refusal) = managed_refusal(&app.config().identifier) {
         return Err(refusal);
     }
     let (update, placement) = {
@@ -911,6 +934,19 @@ mod tests {
     }
 
     #[test]
+    fn the_local_build_is_refused_updates_and_a_release_build_is_not() {
+        let release: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(release["identifier"], RELEASE_IDENTIFIER);
+        assert!(local_build_refusal(RELEASE_IDENTIFIER).is_none());
+        let local: serde_json::Value = serde_json::from_str(include_str!("../tauri.local.conf.json")).unwrap();
+        let refusal = local_build_refusal(local["identifier"].as_str().unwrap()).expect("the local build is refused");
+        assert!(refusal.to_string().contains("local build"));
+        // The certificate is what keeps Music's grant across rebuilds; without
+        // it the build would be signed ad hoc and asked again every time.
+        assert_eq!(local["bundle"]["macOS"]["signingIdentity"], "rbxport local");
+    }
+
+    #[test]
     fn a_store_check_offers_nothing_and_names_the_store() {
         let dto = store_check("1.2.0".to_owned());
         assert!(dto.store_install);
@@ -976,7 +1012,7 @@ mod tests {
         // Without the Nix launcher's variable, this test process is not one.
         if std::env::var_os(NIX_ENV).is_none() && std::env::var_os("APPIMAGE").is_none() {
             assert!(!nix_install());
-            assert!(managed_refusal().is_none() || cfg!(windows));
+            assert!(managed_refusal(RELEASE_IDENTIFIER).is_none() || cfg!(windows));
         }
         // And an AppImage build may still replace itself.
         assert!(self_update_refusal(false, Some(&BundleType::AppImage)).is_none());
