@@ -36,8 +36,8 @@ export interface ChoosePlaylistsProps {
   mode: MusicLinkState["mode"];
   send: readonly string[];
   sendTop: boolean;
-  /** Asks once before a switch is turned on; resolves to whether to. */
-  confirmSend: (name: string) => Promise<boolean>;
+  /** Asks this question (`sendQuestion`) once before a switch is turned on; resolves to whether to. */
+  confirmSend: (question: string) => Promise<boolean>;
   onSave: (choice: PlaylistChoice) => void;
   onCancel: () => void;
 }
@@ -45,6 +45,21 @@ export interface ChoosePlaylistsProps {
 /** What turning a Send edits switch on asks first. */
 export function sendQuestion(name: string): string {
   return `Edits to ${name} will change it in Music, your iPhone and other devices. Deleting stays off for now.`;
+}
+
+/**
+ * What the "all" switch asks first: how many playlists and folders it turns
+ * on, the first few by name, and, when a folder is among them, that it covers
+ * what is in it.
+ */
+export function sendAllQuestion(items: readonly { name: string; folder: boolean }[]): string {
+  const counted = (n: number, noun: string) => (n === 0 ? [] : [`${n} ticked ${noun}${n === 1 ? "" : "s"}`]);
+  const folders = items.reduce((n, i) => n + (i.folder ? 1 : 0), 0);
+  const what = [...counted(items.length - folders, "playlist"), ...counted(folders, "folder")].join(" and ");
+  const named = items.slice(0, 3).map((i) => `"${i.name}"`).join(", ") + (items.length > 3 ? ` and ${items.length - 3} more` : "");
+  const inside = folders === 0 ? "" : `, and to everything in ${folders === 1 ? "that folder" : "those folders"}, including playlists added to ${folders === 1 ? "it" : "them"} later`;
+  const it = items.length === 1 ? "it" : "them";
+  return `Send edits to ${what} (${named})${inside}? Edits to ${it} will change ${it} in Music, your iPhone and other devices. Deleting stays off for now.`;
 }
 
 export function ChoosePlaylists({ library, problem, ticked, mode, send, sendTop, confirmSend, onSave, onCancel }: ChoosePlaylistsProps) {
@@ -73,12 +88,28 @@ export function ChoosePlaylists({ library, problem, ticked, mode, send, sendTop,
   const editing = editMode === "shadow";
 
   /** Turning a switch on asks once; turning it off does not. */
-  const askOn = (on: boolean, name: string, set: (on: boolean) => void) => {
+  const askOn = (on: boolean, question: string, set: (on: boolean) => void) => {
     if (on) set(false);
-    else void confirmSend(name).then((yes) => yes && set(true));
+    else void confirmSend(question).then((yes) => yes && set(true));
   };
   const flip = (id: string, name: string) =>
-    askOn(sending.has(id), name, (on) => setSending((current) => (on ? new Set(current).add(id) : toggle(current, id))));
+    askOn(sending.has(id), sendQuestion(name), (on) => setSending((current) => (on ? new Set(current).add(id) : toggle(current, id))));
+
+  // The "all" switch: Send on every ticked playlist and folder the section
+  // shows, by their own boxes (a folder's covers what is in it). It is on
+  // when they all are. Turning it off turns every switch off, a playlist
+  // Music doesn't list right now included: off is the safe side.
+  const roots = useMemo(
+    () => nodes.filter((n) => n.kind !== "smart" && picked.has(n.id) && !covered.has(n.id)),
+    [nodes, picked, covered],
+  );
+  const allOn = roots.length > 0 && roots.every((n) => sending.has(n.id) || sendCovered.has(n.id));
+  const flipAll = () =>
+    askOn(
+      allOn,
+      sendAllQuestion(roots.map((n) => ({ name: n.name, folder: n.kind === "folder" }))),
+      (on) => setSending((current) => (on ? new Set([...current, ...roots.map((n) => n.id)]) : new Set())),
+    );
 
   // A tick under a ticked folder is dropped, since the folder covers it; a
   // tick whose playlist Music does not list right now is kept, so a list
@@ -148,10 +179,16 @@ export function ChoosePlaylists({ library, problem, ticked, mode, send, sendTop,
             {t("Editing on: edits are sent to Music only where Send is ticked; elsewhere they are checked, not sent")}
           </label>
           {editing ? (
-            <label className={styles.top}>
-              <input type="checkbox" aria-label="Send edits to the top level" checked={top} onChange={() => askOn(top, "the top level", setTop)} />
-              {t("Send new playlists and folders made at the top level")}
-            </label>
+            <>
+              <label className={styles.top}>
+                <input type="checkbox" aria-label="Send edits to every ticked playlist" checked={allOn} disabled={roots.length === 0} onChange={flipAll} />
+                {t("Send edits to every ticked playlist")}
+              </label>
+              <label className={styles.top}>
+                <input type="checkbox" aria-label="Send edits to the top level" checked={top} onChange={() => askOn(top, sendQuestion("the top level"), setTop)} />
+                {t("Send new playlists and folders made at the top level")}
+              </label>
+            </>
           ) : null}
         </fieldset>
         <div className={dialog.buttons}>

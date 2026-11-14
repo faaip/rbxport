@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { confirmHandler } from "@/ipc/confirmHost";
 import { ConfirmHost } from "./ConfirmDialog";
@@ -63,4 +63,15 @@ it("asks above other dialogs that share its backdrop, such as Choose Playlists",
   act(() => { void confirmHandler()?.("Send edits?"); });
   expect(host.querySelector("[role=presentation]")?.className).toContain("asking");
   act(() => buttons().find((b) => b.textContent === "No")?.click());
+});
+
+it("answers No on Escape without the dialog behind it seeing the key", async () => {
+  const behind = vi.fn();
+  window.addEventListener("keydown", behind);
+  let answer: Promise<boolean> | undefined;
+  act(() => { answer = confirmHandler()?.("Send edits?"); });
+  act(() => { document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await expect(answer).resolves.toBe(false);
+  expect(behind).not.toHaveBeenCalled();
+  window.removeEventListener("keydown", behind);
 });

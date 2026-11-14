@@ -71,8 +71,9 @@ Playlists…**:
 1. **Tick "rbxport sandbox".** Its playlists come with it.
 2. **Choose "Editing on".**
 3. **Tick Send on "rbxport sandbox" only**, and confirm when asked. The
-   playlists inside follow it. Leave Send off everywhere else, and leave "Send
-   new playlists and folders made at the top level" off.
+   playlists inside follow it. Leave Send off everywhere else. Leave **Send
+   edits to every ticked playlist** and "Send new playlists and folders made
+   at the top level" off.
 4. **Click OK.**
 
 **Expect:** "rbxport sandbox" and "rbxport dummies" in the iTunes section.

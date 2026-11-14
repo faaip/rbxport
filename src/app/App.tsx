@@ -78,7 +78,7 @@ import { useItunesEditing } from "@/store/useItunesEditing";
 import { stillSending } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
-import { ChoosePlaylists, sendQuestion } from "@/views/tree/ChoosePlaylists";
+import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
 import { ItunesStatus } from "@/views/tree/ItunesStatus";
 import { NamePrompt, type NamePromptState } from "@/views/tree/NamePrompt";
 import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
@@ -3771,7 +3771,7 @@ function AppBody() {
           mode={itunes.link?.mode ?? "readOnly"}
           send={itunes.link?.send ?? []}
           sendTop={itunes.link?.sendTop ?? false}
-          confirmSend={(name) => confirmItunes(sendQuestion(name), { yes: "Send Edits", no: "Cancel" })}
+          confirmSend={(question) => confirmItunes(question, { yes: "Send Edits", no: "Cancel" })}
           onSave={({ ticks, mode, send, sendTop }) => {
             void (async () => {
               // Editing turned back on with Send edits still on: ask again.

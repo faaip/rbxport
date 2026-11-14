@@ -33,15 +33,18 @@ export function ConfirmHost() {
   // answered yes by a stray Enter.
   useEffect(() => { if (current) no.current?.focus(); }, [current]);
 
+  // Escape answers No, and only that: caught before the dialog the question
+  // was asked from sees it, so it doesn't close that dialog as well.
   useEffect(() => {
     if (!current) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
+      event.stopImmediatePropagation();
       answer(false);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [current, answer]);
 
   if (!current) return null;

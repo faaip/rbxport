@@ -1587,6 +1587,14 @@ Decided with the user after P4b-2's reviews. /simplify ran, then two Opus rounds
 - **Settings start fresh in the new app.** They are kept per bundle, so the iTunes section and the ticked playlists are set again. `link.json` and the journal live under `~/Library/Application Support/rbxport/backups`, shared by every copy.
 - **Open:** nothing stops two copies (the dev app and the local build, say) from editing Music at once. The doc says to run one at a time. Before rollout stage 2, add an inter-process lock in `music-link/`; a second copy would then read only. It touches the send path, so it gets the full review loop.
 
+#### The "all" Send switch (2026-11-14, the user, during stage 1)
+
+Added to decision (a); the per-playlist switches stay.
+- **What it does.** Choose Playlists has *Send edits to every ticked playlist*. It turns Send on for every ticked, non-smart playlist and folder the dialog shows, and not one inside a ticked folder, which is covered already. It asks one question first, giving the count, the first three names and, when a folder is among them, that it covers everything in it, including playlists added later.
+- **When it shows as on.** Only while every such playlist and folder has Send on. It doesn't follow ticks made later.
+- **Turning it off** clears every switch, including one for a playlist Music doesn't list right now. It leaves the top-level switch alone.
+- **Two fixes came with it.** Questions asked from inside a dialog show above it (`ba1a8df6`); before, the Send question was hidden behind Choose Playlists. And Escape on a question answers No without cancelling the dialog behind it.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.
