@@ -2321,6 +2321,8 @@ export interface MusicEditReport {
     aeprint: string;
     check: { Ok: null } | { Err: string };
     outcome: "matched" | "mismatch" | "unverified" | "dependsOnEarlier";
+    /** The titles Music gave for the tracks and entries the event names. */
+    tracks: string[];
   }[];
   journal: string;
 }

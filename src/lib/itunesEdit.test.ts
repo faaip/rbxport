@@ -44,6 +44,16 @@ describe("iTunes edits", () => {
     });
   });
 
+  it("names the tracks Music says the edit acts on", () => {
+    const event = (tracks: string[]) => ({ what: "x", aeprint: "", check: { Ok: null }, outcome: "matched" as const, tracks });
+    expect(shadowNote(report({ events: [event(["Gypsy Woman"]), event(["Show Me Love"])] })).text).toBe(
+      "Shadow mode: checked, not sent. Music would remove 2 entries from \"HOUSE\": “Gypsy Woman”, “Show Me Love”. All checks matched.",
+    );
+    const many = shadowNote(report({ events: ["a", "b", "c", "d", "e", "f", "g"].map((t) => event([t])) })).text;
+    expect(many).toContain("“e” and 2 more.");
+    expect(many).not.toContain("“f”");
+  });
+
   it("refuses a drop with tracks Music lacks, and asks only about tracks already there", () => {
     const plan = appendPlan([
       { kind: "track", id: "B1", held: false },

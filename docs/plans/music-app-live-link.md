@@ -803,7 +803,12 @@ Names are compared after NFC normalisation. Requests get the expected state from
 
 ### 9.5 Before P4b (sending)
 
-1. **A few days of shadow use** on the real library. Every Mismatch, Unverified-for-another-reason, or non-Matched backup in the journal is explained.
+1. **A shadow pass on the real library, ended by evidence, not by days** (decided 2026-11-14, after an Opus review of whether shadow was needed). Shadow can't see the sending code, and what a long soak samples ends as a refusal. What it does test is the pipeline against real data, and that comes per edit:
+   - a read-only diff of the child lists, snapshot against live (done 2026-11-14, see §9.7);
+   - `real_shadow` on the 3 hardest playlists: the largest, the one with the most cloud-only entries, and one holding a track twice;
+   - one in-app shadow session with an edit matrix: every edit kind on a top-level target, a nested folder, a cloud-heavy playlist and a Unicode name; Remove with the table sorted and searched, and Remove of a second copy; a delete over 50 entries, and a third delete (typed name); deliberate negatives (edit on the iPhone after opening, Pause, quit Music).
+   - **Done when:** every begin line has an end line; no firewall refusal or probe Mismatch that wasn't deliberate; every refusal explained; backups Matched; fixes merged. Shadow use can go on alongside, and any unexplained Mismatch reopens the gate.
+   - **P4b also:** a probe Mismatch, or an Unverified on the edit's own target, stops the edit before sending (today `events()` only journals it).
 2. **Sandbox additions**, with `sandbox_run` driving the P4 pipeline rather than hand-built events:
    - **P4-1:** move a playlist to the top level (find the specifier);
    - each undo inverse from §9.3, including recreate-with-entries;
@@ -837,3 +842,20 @@ Built in shadow mode only. /simplify ran, then two Opus code reviews, ending GRE
   - Append reads each track's cloud status one at a time.
   - The `itunesPlaylists` preference stays, as the one-time source when the backend's ticks are first made.
 - **Test caveat:** the source test for the "real-Music tests are ignored and read an env var" rule splits on `#[test]`, so an attribute written just before the next test can land in the wrong block.
+
+### 9.7 Child lists and track titles (2026-11-14)
+
+**Child lists.** A read-only diff on the real library: all 16 folders matched, but the top level differed both ways, so every top-level Create refused.
+- iTunesLibrary lists 4 playlists Music doesn't have: older second entries for the smart playlists "Sidst tilføjet", "Recently Played" and "Uhørt!" (other persistent IDs), and an empty "Spoken Text".
+- Music lists 2 built-in smart playlists, Favourite Songs and Music Videos (`cUsP`, special kind none), that iTunesLibrary hides (distinguishedKind 52 and 49).
+
+The fix, in `compare()`: `listed()` leaves out every smart playlist on both sides. That needs a live `smart` read per tree read, of every *user* playlist, since `smart of every playlist` answers -1728. An expected child Music has nowhere is skipped too. A child that came, went (but is still in Music) or moved still refuses, so a Create sent twice is still caught. With the rule, the real top level and all folders match.
+
+Left as is: `read_facts`' folder child **count**, which counts every live child. It guards a folder's emptiness for DeleteFolder; on the real library every count matches.
+
+**Track titles.** The journal's event lines and the shadow note carry the titles Music gave for the tracks and entries each event names, so a wrong row can be seen. The note lists up to 5.
+
+**Deferred NITs** from the Opus review (GREEN, round 1):
+- `read_smart` pairs two reads by length only; check its pid set against the tree's user playlists.
+- A failed title read drops out silently; show a placeholder.
+- Tests: a user's own smart playlist inside a folder, `read_smart` length mismatch, and the empty-library path. The shadow Fake answers "every user playlist" with HOUSE only.

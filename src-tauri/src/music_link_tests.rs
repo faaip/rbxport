@@ -205,6 +205,15 @@ impl Fake {
                     other => panic!("every playlist {other:?}"),
                 })
             }
+            (USER_PLAYLIST, FORM_INDEX) => {
+                let all = self.playlists.borrow();
+                let users = all.iter().filter(|p| p.class == USER_PLAYLIST);
+                list(match property {
+                    PERSISTENT_ID => users.map(|p| hexed(p.pid)).collect(),
+                    SMART => users.map(|p| Desc::Bool(p.smart)).collect(),
+                    other => panic!("every user playlist {other:?}"),
+                })
+            }
             (TRACK, FORM_TEST) => {
                 let wanted = whose_text(of);
                 list(self.tracks.iter().filter(|t| hex(t.pid) == wanted).map(|t| Desc::Int(t.id)).collect())
@@ -658,6 +667,52 @@ fn creating_at_the_top_checks_the_top_level_and_a_folder_create_checks_the_folde
     let ask = request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() });
     env.music.playlists.borrow_mut().push(P { id: 200, pid: 0xEE, name: "Phone".into(), parent: None, class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
     assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("top level"));
+}
+
+#[test]
+fn the_top_level_check_skips_smart_playlists_and_ones_music_does_not_have() {
+    // As on the real library: iTunesLibrary lists a playlist Music no longer
+    // has, and hides a built-in smart playlist Music lists.
+    let mut env = env();
+    let mut snapshot = env.music.snapshot();
+    snapshot.playlists.push(MusicPlaylist { id: 0xEF, parent: None, name: "Spoken Text".into(), kind: MusicPlaylistKind::Playlist, items: vec![] });
+    env.snapshot = Arc::new(snapshot);
+    let smart = P { id: 201, pid: 0xF0, name: "Favourite Songs".into(), parent: None, class: USER_PLAYLIST, special: SPECIAL_NONE, smart: true, entries: vec![] };
+    env.music.playlists.borrow_mut().push(smart);
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() }));
+    assert!(sound(&report), "{report:?}");
+    // A top-level playlist moved into a folder since: Music still has it.
+    let ask = request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() });
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == LOOSE).unwrap().parent = Some(DJ);
+    assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("top level"));
+}
+
+#[test]
+fn a_folder_check_still_sees_a_plain_playlist_made_in_it_since() {
+    let env = env();
+    let (_dir, journal) = journal();
+    let ask = request(&env, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    env.music.playlists.borrow_mut().push(P { id: 202, pid: 0xF1, name: "New".into(), parent: Some(DJ), class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
+    assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("holds"));
+}
+
+#[test]
+fn each_event_names_the_tracks_it_acts_on() {
+    let env = env();
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 1, track: track_pid(2) }] }));
+    assert!(sound(&report), "{report:?}");
+    let title = format!("track {:X}", track_pid(2));
+    assert_eq!(report.events[0].tracks, vec![title.clone()]);
+    let journalled = lines(&journal).into_iter().find_map(|l| match l {
+        JournalLine::Event { tracks, .. } => Some(tracks),
+        _ => None,
+    });
+    assert_eq!(journalled, Some(vec![title]));
+    // A line journalled before titles were is still read.
+    let old = r#"{"line":"event","request":"r","n":1,"what":"x","aeprint":"","check":{"Ok":null},"outcome":"matched"}"#;
+    assert!(matches!(serde_json::from_str::<JournalLine>(old), Ok(JournalLine::Event { tracks, .. }) if tracks.is_empty()));
 }
 
 #[test]

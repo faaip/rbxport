@@ -39,11 +39,21 @@ export function shadowNote(report: MusicEditReport): { text: string; failed: boo
           ? `An event did not check out: ${"Err" in failedEvent.check ? failedEvent.check.Err : failedEvent.what}`
           : "All checks matched.";
       return {
-        text: `Shadow mode: checked, not sent. Music would ${report.what}. ${why}`,
+        text: `Shadow mode: checked, not sent. Music would ${report.what}${trackList(report)}. ${why}`,
         failed: !verdict.sound,
       };
     }
   }
+}
+
+/** The titles Music gave for the tracks an edit acts on, so the person can
+ * see it would act on the songs they meant: `: "A", "B" and 3 more`. */
+function trackList(report: MusicEditReport, shown = 5): string {
+  const titles = report.events.flatMap((e) => e.tracks);
+  if (titles.length === 0) return "";
+  const named = titles.slice(0, shown).map((t) => `“${t}”`).join(", ");
+  const more = titles.length - shown;
+  return more > 0 ? `: ${named} and ${more} more` : `: ${named}`;
 }
 
 /** What a drop of tracks onto an iTunes playlist comes to. */

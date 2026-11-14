@@ -77,6 +77,24 @@ fn one(what: &str, got: Desc) -> AppResult<i64> {
     }
 }
 
+/// A persistent ID Music answered as hex text.
+fn pid_of(what: &str, got: &Desc) -> AppResult<u64> {
+    match got {
+        Desc::Text(text) => parse_hex(text),
+        _ => None,
+    }
+    .ok_or_else(|| unexpected(what, got))
+}
+
+/// Music's "no such object" (-1728) for the read that failed.
+fn no_such_object(e: &AppError) -> bool {
+    e.kind == ErrorKind::NotFound && e.detail.as_deref().is_some_and(|d| d.starts_with("error -1728"))
+}
+
+fn changed_while_read() -> AppError {
+    AppError::new(ErrorKind::Conflict, "Music's playlists changed while they were read.")
+}
+
 fn code_of(what: &str, got: Desc) -> AppResult<Code> {
     match got {
         Desc::Type(c) | Desc::Enum(c) => Ok(c),
@@ -269,11 +287,7 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             }
             let mut entries = Vec::with_capacity(entry_ids.len());
             for (entry, track) in entry_ids.iter().zip(entry_tracks) {
-                let pid = match &track {
-                    Desc::Text(text) => parse_hex(text),
-                    _ => None,
-                };
-                entries.push((*entry, pid.ok_or_else(|| unexpected("a persistent ID", &track))?));
+                entries.push((*entry, pid_of("a persistent ID", &track)?));
             }
             playlist.entries = entry_ids.into_iter().collect();
             ids.entries.insert(*pid, entries);
@@ -306,13 +320,16 @@ pub struct LiveNode {
     pub parent: Option<u64>,
     pub class: Code,
     pub special_kind: Code,
+    /// A smart playlist: Music fills it by its rules.
+    pub smart: bool,
 }
 
 /// Every playlist in the library, with its parent. Three reads list the
-/// playlists' persistent IDs, classes and special kinds, then one read per
-/// playlist asks for its parent's persistent ID: Music has no working
-/// `whose parent`, and answers "no such object" for a playlist at the top.
-/// The list is counted before and after, so the reads describe one state.
+/// playlists' persistent IDs, classes and special kinds, and two more which
+/// user playlists are smart. Then one read per playlist asks for its
+/// parent's persistent ID: Music has no working `whose parent`, and answers
+/// "no such object" for a playlist at the top. The list is counted before
+/// and after, so the reads describe one state.
 fn read_tree_with(r: &Reader<'_>, source: i64) -> AppResult<Vec<LiveNode>> {
     let source_ref = || build::by_id(SOURCE, source, Desc::Null);
     let every = || build::every(PLAYLIST, source_ref());
@@ -322,22 +339,47 @@ fn read_tree_with(r: &Reader<'_>, source: i64) -> AppResult<Vec<LiveNode>> {
     let classes = list(r.get(CLASS, every())?);
     let kinds = list(r.get(SPECIAL_KIND, every())?);
     if [pids.len(), classes.len(), kinds.len()].iter().any(|n| *n != ids.len()) || i64::try_from(ids.len()).ok() != Some(before) {
-        return Err(AppError::new(ErrorKind::Conflict, "Music's playlists changed while they were read."));
+        return Err(changed_while_read());
     }
+    let smart = read_smart(r, source)?;
     let mut nodes = Vec::with_capacity(ids.len());
     for (((id, pid), class), kind) in ids.into_iter().zip(pids).zip(classes).zip(kinds) {
-        let pid = match &pid {
-            Desc::Text(text) => parse_hex(text),
-            _ => None,
-        }
-        .ok_or_else(|| unexpected("a persistent ID", &pid))?;
+        let pid = pid_of("a persistent ID", &pid)?;
         let parent = read_parent(r, build::by_id(PLAYLIST, id, source_ref()))?;
-        nodes.push(LiveNode { pid, parent, class: code_of("a playlist's class", class)?, special_kind: code_of("a special kind", kind)? });
+        nodes.push(LiveNode {
+            pid,
+            parent,
+            class: code_of("a playlist's class", class)?,
+            special_kind: code_of("a special kind", kind)?,
+            smart: smart.contains(&pid),
+        });
     }
     if r.count(PLAYLIST, source_ref())? != before {
-        return Err(AppError::new(ErrorKind::Conflict, "Music's playlists changed while they were read."));
+        return Err(changed_while_read());
     }
     Ok(nodes)
+}
+
+/// The persistent IDs of the smart user playlists. Music answers `smart`
+/// only for user playlists, not for every playlist.
+fn read_smart(r: &Reader<'_>, source: i64) -> AppResult<HashSet<u64>> {
+    let every = || build::every(USER_PLAYLIST, build::by_id(SOURCE, source, Desc::Null));
+    let pids = match r.get(PERSISTENT_ID, every()) {
+        // Music's answer when the library has no user playlist at all.
+        Err(e) if no_such_object(&e) => return Ok(HashSet::new()),
+        read => list(read?),
+    };
+    let smart = list(r.get(SMART, every())?);
+    if pids.len() != smart.len() {
+        return Err(changed_while_read());
+    }
+    let mut out = HashSet::new();
+    for (pid, smart) in pids.iter().zip(smart) {
+        if boolean("smart", smart)? {
+            out.insert(pid_of("a persistent ID", pid)?);
+        }
+    }
+    Ok(out)
 }
 
 /// Every playlist in the library, with its parent, from `facts`' Music.
@@ -360,9 +402,8 @@ pub fn read_name_and_parent(music: &dyn Music, facts: &Facts, id: i64) -> AppRes
 /// only Music's "no such object" for this very read means "no parent".
 fn read_parent(r: &Reader<'_>, playlist: Desc) -> AppResult<Option<u64>> {
     match r.get(PERSISTENT_ID, build::property(PARENT, playlist)) {
-        Ok(Desc::Text(text)) => Ok(Some(parse_hex(&text).ok_or_else(|| unexpected("a parent's persistent ID", &Desc::Text(text)))?)),
-        Ok(other) => Err(unexpected("a parent's persistent ID", &other)),
-        Err(e) if e.kind == ErrorKind::NotFound && e.detail.as_deref().is_some_and(|d| d.starts_with("error -1728")) => Ok(None),
+        Ok(got) => pid_of("a parent's persistent ID", &got).map(Some),
+        Err(e) if no_such_object(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -388,6 +429,8 @@ pub fn read_library_identity(music: &dyn Music) -> AppResult<u64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     pub reference: String,
+    /// It names a track or a playlist's entry, so `name` is a song's title.
+    pub track: bool,
     pub expected: Option<u64>,
     pub persistent_id: Result<String, String>,
     pub class: Result<String, String>,
@@ -406,6 +449,13 @@ pub enum Outcome {
 }
 
 impl Probe {
+    /// The song's title, when this reference is a track or a playlist's
+    /// entry and Music named it.
+    #[must_use]
+    pub fn title(&self) -> Option<&str> {
+        if self.track { self.name.as_deref().ok() } else { None }
+    }
+
     pub fn outcome(&self) -> Outcome {
         match (&self.expected, &self.persistent_id) {
             (Some(expected), Ok(found)) if parse_hex(found) == Some(*expected) => Outcome::Matched,
@@ -453,6 +503,7 @@ fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids
         .filter(|desc| !matches!(desc, Desc::Object(spec) if spec.class == SOURCE))
         .map(|desc| Probe {
             reference: describe_ref(desc),
+            track: matches!(desc, Desc::Object(spec) if spec.class == TRACK),
             expected: ids.expected(desc),
             persistent_id: shown(r.get(PERSISTENT_ID, desc.clone())),
             class: shown(r.get(CLASS, desc.clone())),
@@ -607,6 +658,8 @@ mod tests {
                 (CLASS, PLAYLIST, _, Some(DJ)) => Desc::Type(FOLDER_PLAYLIST),
                 (SPECIAL_KIND, _, _, Some(HOUSE | EMPTY)) => Desc::Enum(SPECIAL_NONE),
                 (SPECIAL_KIND, _, _, Some(DJ)) => Desc::Enum(SPECIAL_FOLDER),
+                (PERSISTENT_ID, USER_PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Text(hex(HOUSE_PID))]),
+                (SMART, USER_PLAYLIST, FORM_INDEX, _) => Desc::List(vec![Desc::Bool(false)]),
                 (SMART | GENIUS, _, _, _) => Desc::Bool(false),
                 // Music's answer for every track of an empty playlist.
                 (ID | PERSISTENT_ID, TRACK, FORM_INDEX, _) if matches!(&of.container, Desc::Object(c) if c.key == Desc::Int(EMPTY)) => {
@@ -679,6 +732,7 @@ mod tests {
     fn a_reference_that_resolves_to_something_else_is_flagged() {
         let probe = Probe {
             reference: "track id 70 of user playlist id 900".into(),
+            track: true,
             expected: Some(SONG_PID),
             persistent_id: Ok("0000000000002222".into()),
             class: Ok("cFlT".into()),

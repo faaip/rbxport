@@ -408,6 +408,10 @@ pub enum JournalLine {
         aeprint: String,
         check: Result<(), String>,
         outcome: EventOutcome,
+        /// The titles Music gave for the tracks and entries it names, so the
+        /// log shows what the event acts on, not only ids.
+        #[serde(default)]
+        tracks: Vec<String>,
     },
     End {
         request: String,
@@ -575,6 +579,8 @@ pub struct EventReport {
     pub aeprint: String,
     pub check: Result<(), String>,
     pub outcome: EventOutcome,
+    /// As in the journal's event line.
+    pub tracks: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -915,20 +921,35 @@ fn confirmation_text(edit: &MusicEdit, n: u64, name: &dyn Fn(u64) -> String) -> 
     }
 }
 
-/// The playlist kinds a folder's child list holds: what iTunesLibrary
-/// lists too.
+/// The playlists a child-list comparison counts: plain playlists, folders
+/// and subscriptions, but no smart playlist. Music lists built-in smart
+/// playlists (Favourite Songs, Music Videos) that iTunesLibrary hides, so
+/// every smart playlist, the person's own too, is left out on both sides.
 fn listed(node: &LiveNode) -> bool {
-    [USER_PLAYLIST, FOLDER_PLAYLIST, SUBSCRIPTION_PLAYLIST].contains(&node.class) && [SPECIAL_NONE, SPECIAL_FOLDER].contains(&node.special_kind)
+    [USER_PLAYLIST, FOLDER_PLAYLIST, SUBSCRIPTION_PLAYLIST].contains(&node.class)
+        && [SPECIAL_NONE, SPECIAL_FOLDER].contains(&node.special_kind)
+        && !node.smart
+}
+
+/// Whether a folder's (or the top level's) live children are the ones the
+/// window showed, as [`listed`] counts them. An expected child Music has
+/// nowhere is also left out: iTunesLibrary can keep listing a playlist
+/// Music no longer has, and one deleted since does no harm.
+///
+/// Any other child that came, went or moved away still fails, so a Create
+/// sent twice is still caught.
+fn same_children(tree: &[LiveNode], parent: Option<u64>, expected: &[u64]) -> bool {
+    let counted: HashSet<u64> = tree.iter().filter(|n| listed(n)).map(|n| n.pid).collect();
+    let mut want: Vec<u64> = expected.iter().copied().filter(|pid| counted.contains(pid)).collect();
+    let mut have: Vec<u64> = tree.iter().filter(|n| n.parent == parent && listed(n)).map(|n| n.pid).collect();
+    want.sort_unstable();
+    have.sort_unstable();
+    want == have
 }
 
 /// Music's live state against what the window showed (S5).
 fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -> Result<(), String> {
     let mut tree: Option<Vec<LiveNode>> = ids.tree.clone();
-    let children_of = |tree: &[LiveNode], parent: Option<u64>| {
-        let mut out: Vec<u64> = tree.iter().filter(|n| n.parent == parent && listed(n)).map(|n| n.pid).collect();
-        out.sort_unstable();
-        out
-    };
     let named = |pid: u64| -> Result<(String, Option<u64>), String> {
         let id = ids.playlists.get(&pid).ok_or("Music no longer has it")?;
         music_shadow::read_name_and_parent(music, facts, *id).map_err(|e| e.full_message())
@@ -952,7 +973,7 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -
                     return Err("It was renamed or moved in Music since you started".into());
                 }
                 let nodes = tree.as_deref().ok_or("Music's folders were not read")?;
-                if children_of(nodes, Some(*id)) != *children {
+                if !same_children(nodes, Some(*id), children) {
                     return Err("What it holds changed in Music since you started".into());
                 }
             }
@@ -961,7 +982,7 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -
                     tree = Some(music_shadow::read_tree(music, facts).map_err(|e| e.full_message())?);
                 }
                 let nodes = tree.as_deref().unwrap_or(&[]);
-                if children_of(nodes, None) != *children {
+                if !same_children(nodes, None, children) {
                     return Err("Music's top level changed since you started".into());
                 }
             }
@@ -1127,6 +1148,7 @@ fn events(
             } else {
                 EventOutcome::Unverified
             };
+            let tracks: Vec<String> = planned.probes.iter().filter_map(|p| p.title().map(str::to_owned)).collect();
             let line = JournalLine::Event {
                 request: request.request.clone(),
                 n: next + 1,
@@ -1134,11 +1156,12 @@ fn events(
                 aeprint: planned.aeprint.clone(),
                 check: planned.check.clone(),
                 outcome,
+                tracks: tracks.clone(),
             };
             if let Err(e) = run.journal.write(&line) {
                 return refused(next, e.full_message());
             }
-            run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check.clone(), outcome });
+            run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check.clone(), outcome, tracks });
             if let Err(refusal) = planned.check {
                 return refused(next, format!("The firewall refused an event: {refusal}"));
             }
