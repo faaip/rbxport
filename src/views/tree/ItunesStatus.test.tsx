@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 const link = (over: Partial<MusicLinkState>): MusicLinkState => ({
-  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", ...over,
+  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [], ...over,
 });
 const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label) ?? null;
 const noop = () => {};
@@ -37,6 +37,16 @@ describe("the iTunes status bar", () => {
   it("shows nothing while there is nothing to say", () => {
     act(() => root.render(<ItunesStatus link={link({})} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} />));
     expect(host.textContent).toBe("");
+  });
+
+  it("says what is waiting for Music's library, and what an Undo is doing", () => {
+    const one = { id: "music:1", label: "New Playlist stage1 A (iTunes)", gone: false };
+    act(() => root.render(<ItunesStatus link={link({ pending: [one] })} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} />));
+    expect(host.textContent).toBe("Waiting for Music's library to show: New Playlist stage1 A");
+    act(() => root.render(<ItunesStatus link={link({ pending: [one, { ...one, id: "music:2" }] })} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} />));
+    expect(host.textContent).toBe("Waiting for Music's library to show 2 edits…");
+    act(() => root.render(<ItunesStatus link={link({ pending: [one] })} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} working="Undoing in Music: Rename A…" />));
+    expect(host.textContent).toBe("Undoing in Music: Rename A…");
   });
 
   it("shows a long edit's progress with Stop, and a short one's not", async () => {

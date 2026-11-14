@@ -18,7 +18,7 @@ const held = vi.hoisted(() => {
 });
 
 const LINK: MusicLinkState = {
-  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j",
+  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [],
 };
 
 vi.mock("@/ipc/client", () => ({

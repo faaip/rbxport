@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { getBackend } from "@/ipc/client";
 import type { MusicLinkState, MusicSendProgress } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
+import { itunesLabel } from "@/lib/itunes";
 import styles from "./ItunesStatus.module.css";
 
 /** Long edits show their progress, with Stop (§9.13 item 6). */
@@ -25,9 +26,11 @@ export interface ItunesStatusProps {
   onChecked: () => void;
   /** That Was Me, for one playlist's shrink hold (by node id). */
   onThatWasMe: (id: string) => void;
+  /** An Undo or Redo of a Music edit is running: what it is, for the bar. */
+  working?: string | null;
 }
 
-export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatWasMe }: ItunesStatusProps) {
+export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatWasMe, working = null }: ItunesStatusProps) {
   const t = useTranslation();
   const [progress, setProgress] = useState<MusicSendProgress | null>(null);
   useEffect(() => {
@@ -52,13 +55,27 @@ export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatW
   const shrank = all.filter((h) => h.shrink);
   const suspended = link?.suspended ?? null;
   const stuck = holds.length > 0 || suspended !== null;
-  if (!progress && !stuck && shrank.length === 0) return null;
+  // Music has the edit; its library, which the tree is drawn from, shows it
+  // some seconds later (docs/plans/responsive-itunes-tree.md).
+  const pending = link?.pending ?? [];
+  const waiting = working !== null
+    ? working
+    : pending.length === 1
+      ? t("Waiting for Music's library to show: {what}", { what: itunesLabel(pending[0]?.label ?? "") ?? pending[0]?.label ?? "" })
+      : pending.length > 1
+        ? t("Waiting for Music's library to show {count} edits…", { count: pending.length })
+        : null;
+  if (!progress && !stuck && shrank.length === 0 && waiting === null) return null;
   return (
     <div className={styles.bar}>
       {progress ? (
         <div className={styles.line} role="status">
           <span>{t("Sending to Music: {done} of {total}", { done: progress.done, total: progress.total })}</span>
           <button type="button" className={styles.button} onClick={onStop}>{t("Stop")}</button>
+        </div>
+      ) : waiting !== null ? (
+        <div className={`${styles.line} ${styles.waiting}`} role="status">
+          <span>{waiting}</span>
         </div>
       ) : null}
       {stuck ? (

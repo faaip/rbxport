@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getBackend } from "@/ipc/client";
 import type { MusicLibrary, MusicLinkState, TreeNode } from "@/ipc/types";
 import { errorMessage } from "@/lib/errorMessage";
-import { ITUNES_AVAILABLE, itunesNodes } from "@/lib/itunes";
+import { ITUNES_AVAILABLE, itunesNodes, withPending } from "@/lib/itunes";
 
 /**
  * Starting and stopping the listener each cross to the main thread on their
@@ -28,6 +28,9 @@ function setWatch(on: boolean): Promise<boolean> {
 }
 
 /** Whether two answers say the same: a new object for the same state redraws nothing. */
+/** Just past the backend's 2-minute wait for Music's library. */
+const PENDING_RECHECK_MS = 125_000;
+
 function sameLink(a: MusicLinkState, b: MusicLinkState): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -122,11 +125,24 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
   const editing = link?.mode === "shadow";
   const send = link?.send;
   const holds = link?.holds;
+  const pending = link?.pending;
+  // Edits Music confirmed that its library hasn't shown yet, drawn as
+  // waiting. Only the tree draws from this; `library` stays Music's own read,
+  // which is all an edit is ever sent from.
+  const drawn = useMemo(() => withPending(library, pending), [library, pending]);
+  // The backend lets an edit go after 2 minutes, but only says so when asked:
+  // ask once then, so a wait the library never ends doesn't stay drawn.
+  const waitingNow = (pending?.length ?? 0) > 0;
+  useEffect(() => {
+    if (!waitingNow) return;
+    const timer = window.setTimeout(() => void read(false), PENDING_RECHECK_MS);
+    return () => window.clearTimeout(timer);
+  }, [waitingNow, pending, read]);
   const marks = useMemo(
-    () => ({ send: new Set(editing ? send ?? [] : []), held: new Set((holds ?? []).map((h) => h.id)) }),
-    [editing, send, holds],
+    () => ({ send: new Set(editing ? send ?? [] : []), held: new Set((holds ?? []).map((h) => h.id)), waiting: drawn.waiting }),
+    [editing, send, holds, drawn],
   );
-  const nodes = useMemo(() => (enabled ? itunesNodes(library, tickedSet, marks) : []), [enabled, library, tickedSet, marks]);
+  const nodes = useMemo(() => (enabled ? itunesNodes(drawn.library, tickedSet, marks) : []), [enabled, drawn, tickedSet, marks]);
   const reload = useCallback(() => void read(true), [read]);
   const revision = library?.generation ?? 0;
 

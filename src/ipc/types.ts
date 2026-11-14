@@ -185,6 +185,11 @@ export interface TreeNode {
   /** One of Music's playlists or folders on hold: read-only until checked in Music. */
   held?: true;
   /**
+   * One of Music's playlists or folders with an edit Music confirmed that
+   * its library hasn't shown yet: drawn as waiting, and read-only until it is.
+   */
+  waiting?: { badge: "new" | "renamed" | "moved" | "deleted" | "changed"; tip: string };
+  /**
    * Its children are read when it is opened, not before, so it is a branch
    * whether or not anything sits under it yet. The Explorer's folders.
    */
@@ -2389,6 +2394,27 @@ export interface MusicLinkState {
   suspended: { reason: string; at: string } | null;
   paused: boolean;
   journal: string;
+  /**
+   * Edits Music confirmed that its library hasn't shown yet: drawn as
+   * waiting, never edited from (docs/plans/responsive-itunes-tree.md).
+   */
+  pending: MusicPending[];
+}
+
+/** One edit waiting for Music's library, by node id; each part as it was and is. */
+export interface MusicPending {
+  id: string;
+  /** What Edit › Undo calls it. */
+  label: string;
+  /** Made: the folder's node id, or empty for the top level. */
+  listed?: { parent: string; name: string; folder: boolean };
+  named?: { from: string; to: string };
+  /** Moved: folder node ids. */
+  parent?: { from: string; to: string };
+  /** Entries in Music, before and after. */
+  count?: { before: number; after: number };
+  /** Deleted (the undo of rbxport's own Create). */
+  gone: boolean;
 }
 
 /** The sandbox the version check runs in, for the person to confirm. */

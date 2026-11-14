@@ -7,7 +7,7 @@
  * is put in it later (on the phone, say): ticks name ids, and a folder's
  * children are found from the library each time, never stored.
  */
-import type { MusicLibrary, MusicNode, TreeNode } from "@/ipc/types";
+import type { MusicLibrary, MusicNode, MusicPending, TreeNode } from "@/ipc/types";
 import { detectPlatform } from "./shortcuts";
 
 /**
@@ -48,10 +48,105 @@ export function inSubtrees(nodes: readonly MusicNode[], roots: ReadonlySet<strin
   }).map((n) => n.id));
 }
 
-/** What the tree marks on Music's nodes: sent to Music, or on hold. */
+/** What the tree marks on Music's nodes: sent to Music, on hold, or waiting for Music's library. */
 export interface ItunesMarks {
   send: ReadonlySet<string>;
   held: ReadonlySet<string>;
+  waiting?: ReadonlyMap<string, NonNullable<TreeNode["waiting"]>>;
+}
+
+function waitingOf(marks: ItunesMarks | undefined, id: string): Pick<TreeNode, "waiting"> {
+  const waiting = marks?.waiting?.get(id);
+  return waiting ? { waiting } : {};
+}
+
+/** A Music edit's history label ("Rename A (iTunes)") without its tag, or null when it isn't one. */
+export function itunesLabel(label: string): string | null {
+  return label.endsWith(" (iTunes)") ? label.slice(0, -" (iTunes)".length) : null;
+}
+
+const WAIT_TIP = "Music has it. Waiting for Music's library…";
+
+/**
+ * Where a node's subtree ends in depth-first order: the index after its last
+ * descendant, by `tickedRoots`' rule (a subtree ends at the first node no
+ * deeper than its root).
+ */
+function subtreeEnd(nodes: readonly MusicNode[], at: number): number {
+  const depth = nodes[at]?.depth ?? 0;
+  let end = at + 1;
+  while (end < nodes.length && (nodes[end]?.depth ?? 0) > depth) end++;
+  return end;
+}
+
+/**
+ * The library as the tree draws it, with each edit Music confirmed but its
+ * library hasn't shown yet (docs/plans/responsive-itunes-tree.md). A part
+ * applies only while the library still shows the state before it, so once
+ * the library shows the edit, or anything else, the library wins, whichever
+ * arrives first, and nothing is drawn twice. Display only: every node it
+ * adds or changes has no `expected`, so no edit can be sent from it, and
+ * editing reads the library itself, never this.
+ */
+export function withPending(
+  library: MusicLibrary | null,
+  pending: readonly MusicPending[] | undefined,
+): { library: MusicLibrary | null; waiting: Map<string, NonNullable<TreeNode["waiting"]>> } {
+  const waiting = new Map<string, NonNullable<TreeNode["waiting"]>>();
+  if (!library || !pending || pending.length === 0) return { library, waiting };
+  let nodes = [...library.nodes];
+  const find = (id: string) => nodes.findIndex((n) => n.id === id);
+  const mark = (at: number, badge: NonNullable<TreeNode["waiting"]>["badge"], tip: string, change: Partial<MusicNode> = {}) => {
+    const node = nodes[at];
+    if (!node) return;
+    nodes[at] = { ...node, ...change, expected: null };
+    waiting.set(node.id, { badge, tip });
+  };
+  for (const p of pending) {
+    let at = find(p.id);
+    if (p.listed && at < 0) {
+      const { parent, name, folder } = p.listed;
+      const under = parent === "" ? -1 : find(parent);
+      if (parent !== "" && under < 0) continue;
+      const insert = under < 0 ? nodes.length : subtreeEnd(nodes, under);
+      const depth = under < 0 ? 0 : (nodes[under]?.depth ?? 0) + 1;
+      nodes.splice(insert, 0, { id: p.id, parentId: parent, name, kind: folder ? "folder" : "playlist", depth, count: 0, notDownloaded: 0, expected: null });
+      waiting.set(p.id, { badge: "new", tip: WAIT_TIP });
+      continue;
+    }
+    if (at < 0) continue;
+    if (p.gone) {
+      mark(at, "deleted", "Deleted in Music. Waiting for Music's library…");
+      continue;
+    }
+    if (p.named && nodes[at]?.name.normalize("NFC") === p.named.from.normalize("NFC")) {
+      mark(at, "renamed", `Renamed from “${p.named.from}”. ${WAIT_TIP}`, { name: p.named.to });
+    }
+    if (p.parent && nodes[at]?.parentId === p.parent.from) {
+      const dest = p.parent.to;
+      const end = subtreeEnd(nodes, at);
+      const moving = nodes.slice(at, end);
+      // Taken out first, so it can't land inside itself.
+      const rest = [...nodes.slice(0, at), ...nodes.slice(end)];
+      const under = rest.findIndex((n) => n.id === dest);
+      if (under >= 0) {
+        const shift = (rest[under]?.depth ?? 0) + 1 - (moving[0]?.depth ?? 0);
+        const moved = moving.map((n, i) => ({ ...n, depth: n.depth + shift, ...(i === 0 ? { parentId: dest } : {}) }));
+        const cut = subtreeEnd(rest, under);
+        nodes = [...rest.slice(0, cut), ...moved, ...rest.slice(cut)];
+        at = find(p.id);
+      }
+      // Waiting all the same where its new folder isn't listed yet.
+      mark(at, "moved", WAIT_TIP);
+    }
+    const node = nodes[at];
+    if (p.count && node && node.count + node.notDownloaded === p.count.before) {
+      const count = Math.max(0, node.count + p.count.after - p.count.before);
+      if (!waiting.has(node.id)) mark(at, "changed", `${itunesLabel(p.label) ?? p.label}. ${WAIT_TIP}`, { count });
+      else nodes[at] = { ...node, count };
+    }
+  }
+  return { library: { ...library, nodes }, waiting };
 }
 
 /**
@@ -74,6 +169,7 @@ export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<st
       depth: node.depth - root + 1,
       ...(live.has(node.id) && node.kind !== "smart" ? { live: true as const } : {}),
       ...(marks?.held.has(node.id) ? { held: true as const } : {}),
+      ...(waitingOf(marks, node.id)),
       // A folder opens and closes like the playlists' folders; a list says
       // how many of its entries are on this Mac.
       ...(node.kind === "folder" ? { expanded: false } : { childCount: node.count }),

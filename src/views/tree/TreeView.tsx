@@ -331,7 +331,7 @@ const Row = memo(function Row({
           onCancel={() => onRenameEnd?.()}
         />
       ) : (
-        <span className={styles.label}
+        <span className={[styles.label, node.waiting && styles.labelWaiting, node.waiting?.badge === "deleted" && styles.labelGone].filter(Boolean).join(" ")}
           onMouseDown={(e) => {
             // Capture selection before the row's mousedown selects it.
             pressedOnSelected.current = selected && e.button === 0 && !e.shiftKey && !e.metaKey && !e.ctrlKey;
@@ -349,6 +349,8 @@ const Row = memo(function Row({
       ) : null}
       {node.held ? (
         <span className={styles.held} title="On hold: check it in Music, then choose I've Checked It">on hold</span>
+      ) : node.waiting ? (
+        <span className={styles.waiting} title={node.waiting.tip}>{node.waiting.badge}</span>
       ) : node.live ? (
         <span className={styles.live} title="Edits to this are sent to Music, your iPhone and other devices">live</span>
       ) : null}
@@ -757,7 +759,7 @@ export const TreeView = memo(function TreeView({
             open={!collapsed.has(node.id)}
             onSelect={onSelect}
             onToggle={onToggle}
-            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist" && !node.held))}
+            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist" && !node.held && !node.waiting))}
             deviceDroppable={Boolean(dragging && canDropToDevicePlaylists && onDropDeviceTracks) && node.kind === "devicePlaylist"}
             onDropTracks={onDropTracks}
             onDropDeviceTracks={onDropDeviceTracks ? () => onDropDeviceTracks(node) : undefined}

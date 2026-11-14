@@ -1604,6 +1604,13 @@ Added to decision (a); the per-playlist switches stay.
   - Such a hold could never clear by itself.
 - **Unchanged.** A playlist that held entries and vanishes is still held. A sent-edit expectation that ends in a gone playlist (deleted by hand within 2 min of an Append or Remove) still raises a sent-edit hold.
 
+#### Deleting a playlist: no undo, like Music (2026-11-14, the user)
+
+- **The decision.** When window deletes are sent (their own phase, not yet), Delete Playlist has **no Undo**. It works like Music.app: one confirmation, then it's gone. This replaces "undo of a delete recreates it as a new playlist" (R15, §8c Q2).
+- **Why.** Rebuilding a big playlist means a Create plus one Append per song, about 1.5 min for 900 songs. It would also come back with a new persistent ID, and cloud-only songs might fail. The user prefers Music's own behaviour.
+- **Recovery.** The verified Music backup S7 takes before the edit holds the playlist (`playlists.json`, `m3u8/`). A restore-as-new from it can come later.
+- **For that phase, open.** Whether to delete a playlist with entries in one event, which needs relaxing the firewall's empty-only rule, or to empty it first. Interview first, then the full review loop.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.

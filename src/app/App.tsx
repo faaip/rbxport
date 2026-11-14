@@ -75,6 +75,7 @@ import { columnContextFor, useColumns, type ColumnContext } from "@/store/useCol
 import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
+import { itunesLabel } from "@/lib/itunes";
 import { stillSending } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
@@ -1216,18 +1217,25 @@ function AppBody() {
     itunes, report, refuse, ask: confirmItunes, askDuplicates, askName,
     untitled: { playlist: t("Untitled Playlist"), folder: t("Untitled Folder") },
   });
-  /** The open list is one of Music's playlists, and edits to it are taken (not on hold). */
-  const itunesPlaylistEditable = itunesEdit.editing && selectedNode?.kind === "itunesPlaylist" && !selectedNode.held;
+  /**
+   * The open list is one of Music's playlists, and edits to it are taken: not
+   * on hold, and not waiting for Music's library. Read from the tree as it is
+   * now, not the node as it was when clicked, so a hold or a wait that comes
+   * later takes effect.
+   */
+  const selectedItunes = selectedNode?.kind === "itunesPlaylist" ? itunes.nodes.find((n) => n.id === selectedNode.id) : undefined;
+  const itunesPlaylistEditable = itunesEdit.editing && selectedItunes !== undefined && !selectedItunes.held && !selectedItunes.waiting;
   const itunesFolders = useMemo(
-    () => itunes.nodes.filter((n) => n.kind === "itunesFolder").map((n) => ({ id: n.id, name: n.name })),
+    () => itunes.nodes.filter((n) => n.kind === "itunesFolder" && !n.waiting).map((n) => ({ id: n.id, name: n.name })),
     [itunes.nodes],
   );
   const itunesMenu = useCallback((node: TreeNode): ItunesMenuOptions => {
     const link = itunes.link;
     const parentOf = itunes.library?.nodes.find((n) => n.id === node.id)?.parentId ?? "";
     return {
-      // A playlist or folder on hold is read-only until checked in Music.
-      editing: itunesEdit.editing && !itunesEdit.busy && !node.held,
+      // A playlist or folder on hold is read-only until checked in Music,
+      // and one waiting for Music's library until the library shows it.
+      editing: itunesEdit.editing && !itunesEdit.busy && !node.held && !node.waiting,
       paused: link?.paused === true,
       folders: itunesFolders.filter((f) => f.id !== parentOf && f.id !== node.id),
       emptyFolder: !(itunes.library?.nodes.some((n) => n.parentId === node.id) ?? true),
@@ -1894,8 +1902,17 @@ function AppBody() {
     [write, selectedNode],
   );
 
+  // An Undo or Redo of a Music edit, while it runs: said at once in the
+  // iTunes bar, so the key isn't pressed again for want of an answer.
+  const [itunesStep, setItunesStep] = useState<string | null>(null);
+  // Which run set it, so a quick second Undo's line isn't cleared by the first's end.
+  const itunesStepRun = useRef(0);
   const runLibraryHistory = useCallback(
     (action: "undo" | "redo") => {
+      const label = action === "undo" ? editHistory.undoLabel : editHistory.redoLabel;
+      const what = label === null ? null : itunesLabel(label);
+      const run = ++itunesStepRun.current;
+      if (what !== null) setItunesStep(`${action === "undo" ? "Undoing" : "Redoing"} in Music: ${what}…`);
       void writeNow(async (backend) => {
         const history = action === "undo"
           ? await backend.edits.undoEdit()
@@ -1905,6 +1922,8 @@ function AppBody() {
         // A Music edit that could not run stays the next step: offer to take
         // it out, so older edits can be undone (or redone).
         if (history.kept !== undefined) {
+          // It didn't run: the bar mustn't say it is running while this asks.
+          if (run === itunesStepRun.current) setItunesStep(null);
           const step = action === "undo" ? "Undo" : "Redo";
           const out = await confirmItunes(
             `${history.note ?? ""} Keep it in ${step}, or take it out so older edits can be ${action === "undo" ? "undone" : "redone"}?`,
@@ -1921,9 +1940,12 @@ function AppBody() {
         // A Music edit's Undo or Redo was sent to Music and says what it did.
         return history.note ?? (action === "undo" ? "Edit undone." : "Edit redone.");
         // Sent or refused, it may have held a playlist in Music.
-      }).finally(() => itunesEdit.refreshLink());
+      }).finally(() => {
+        if (run === itunesStepRun.current) setItunesStep(null);
+        itunesEdit.refreshLink();
+      });
     },
-    [writeNow, itunesEdit, confirmItunes],
+    [writeNow, itunesEdit, confirmItunes, editHistory.undoLabel, editHistory.redoLabel],
   );
 
   const renameNode = useCallback(
@@ -3849,6 +3871,7 @@ function AppBody() {
         onShowLog={itunesEdit.showLog}
         onChecked={itunesEdit.clearHolds}
         onThatWasMe={itunesEdit.clearShrink}
+        working={itunesStep}
       />
       <StatusBar
         jobs={jobList}

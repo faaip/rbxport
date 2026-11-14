@@ -180,3 +180,7 @@ that stops waiting, takes effect.
   - Struck-through rows for Removes in the open list.
   - Forced re-reads at 30 s and 2 min for Create, Rename and Move.
   - Serialising `itunes_watch` toggles, so `NOTIFYING` follows the registered observer exactly (review N4).
+  - **Folders whose child list is waiting are still offered.** As Move To targets and for New Playlist/Folder; the backend refuses them with the accurate message.
+  - **A new playlist still waiting opens an empty list without the planned note.**
+  - **The screen-reader announcement of the waiting line.**
+- **Open, for the user.** A playlist with songs being added stays read-only for the ~8 s lag, so batch drags into the same playlist wait between batches. The S5 count check would refuse a second Append in that window anyway, so this needs relaxing `expected` for appends: a send-path change.

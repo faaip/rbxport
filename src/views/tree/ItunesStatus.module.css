@@ -3,3 +3,6 @@
 .alert { color: var(--c-error); }
 .text { flex: 1 1 auto; min-width: 0; line-height: 1.4; }
 .button { flex: none; }
+
+/* Music has the edit; its library hasn't shown it yet. Quiet, not an alert. */
+.waiting { color: var(--c-text-dim); font-style: italic; }

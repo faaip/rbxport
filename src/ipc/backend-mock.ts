@@ -287,7 +287,7 @@ const MUSIC_LIBRARY: MusicLibrary = {
 
 /** The mock's iTunes link: read-only until shadow mode is chosen. */
 let musicLink: MusicLinkState = {
-  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/tmp/music-journal.jsonl",
+  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/tmp/music-journal.jsonl", pending: [],
 };
 let musicLinkOpen = false;
 const MUSIC_FOLDER = "/Users/me/Music/iTunes/iTunes Media/Music";

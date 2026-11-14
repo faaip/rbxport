@@ -161,4 +161,14 @@ describe("TreeView iTunes marks", () => {
     expect(row(house.id)?.getAttribute("data-droppable")).toBe("true");
     expect(row(held.id)?.getAttribute("data-droppable")).toBeNull();
   });
+
+  it("marks a playlist waiting for Music's library, which takes no drop, and hold beats waiting", () => {
+    const waiting: TreeNode = { ...house, waiting: { badge: "renamed", tip: "Renamed from “A”." } };
+    act(() => root.render(<TreeView nodes={[waiting, { ...held, waiting: { badge: "new", tip: "x" } }]} selectedId={house.id} onSelect={() => {}} dragging itunesDroppable onDropTracks={() => {}} />));
+    expect(row(house.id)?.textContent).toContain("renamed");
+    expect(row(house.id)?.textContent).not.toContain("live");
+    expect(row(house.id)?.getAttribute("data-droppable")).toBeNull();
+    expect(row(held.id)?.textContent).toContain("on hold");
+    expect(row(held.id)?.textContent).not.toContain("new");
+  });
 });

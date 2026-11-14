@@ -140,7 +140,7 @@
 /* The track count after a playlist's name, when Preferences asks for it. */
 .count { flex: none; margin-left: 4px; color: var(--c-text-dim); }
 /* Music's nodes whose edits are sent to Music, and ones on hold. */
-.live, .held { flex: none; margin-left: 6px; padding: 0 4px; border-radius: 3px; font-size: 10px; line-height: 14px; }
+.live, .held, .waiting { flex: none; margin-left: 6px; padding: 0 4px; border-radius: 3px; font-size: 10px; line-height: 14px; }
 .live { color: var(--c-text-dim); border: 1px solid var(--c-text-dim); }
 .held { color: var(--c-error); border: 1px solid currentColor; }
 
@@ -160,3 +160,9 @@
 
 .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .search { margin: 4px; flex-shrink: 0; }
+
+/* An edit Music confirmed that its library hasn't shown yet: the name dimmed
+   and slanted, and a badge like `live`'s saying what changed. */
+.waiting { color: var(--c-text-dim); border: 1px solid currentColor; }
+.labelWaiting { font-style: italic; color: var(--c-text-dim); }
+.labelGone { text-decoration: line-through; }
