@@ -1512,6 +1512,42 @@ An Opus review asked whether the remaining process is over-cautious. Its verdict
   - tests for `merge_kept` and *I've Checked It*'s journal lines;
   - asking again when editing is turned back on.
 
+#### P4b-2 as built (2026-11-14)
+
+/simplify ran, then three Opus review rounds: CHANGES NEEDED, CHANGES NEEDED, GREENLIGHT. Differences from the plan above:
+
+- **Undo.**
+  - **Music entries keep their own Undo and Redo stacks** in `EditHistory`. They are ordered with library entries by one sequence number. Clearing one side's history, or its Redo, leaves the other side's alone.
+  - **An inverse is a request rbxport makes itself** (`Purpose::Undo`, never read from the window), run through `run` with its precondition. An undo is sent or refused; it is never run in shadow.
+  - **The history entry's fate is decided in one tested function, `settle`:**
+    - **Refused because Music no longer holds what the edit left** (`Report.stale`): dropped.
+    - **Refused for any other reason** (sending off, a hold, no backup, Music closed): kept.
+    - **Stopped partway:** what it did goes to the other stack; the rest stays (`left_after`).
+    - **Indeterminate:** dropped.
+    - **An inverse that can't be built from a fresh read:** dropped, unless the read still shows the state before the edit and the edit is less than 2 minutes old (iTunesLibrary lags). Then it is kept, with "try again in a moment".
+  - **A playlist made again by Redo is remapped** in every entry.
+  - **Partial undo uses the per-event read-backs,** the same data the journal's Sent lines hold.
+- **The hard rule.** The removed track being gone from the library is now checked before the count, so it takes the version off even when the count fell too. Fewer tracks alone still keeps the version.
+- **Shrink detection.**
+  - **Alerts are holds.** A plain shrink holds the playlist only; an edit rbxport sent that never showed also suspends sending. *That Was Me* is gone.
+  - **Counts are kept in `link.json` `counts`.** The first read after opening is judged against them, and a sent edit moves its count.
+  - **Reads are judged in order** (`JUDGING`, released before `prebuild`).
+  - **One re-read worker** reads the entry ids added in the last 2 minutes at 30 s and at 2 min. A missing id holds the playlist and suspends sending. *I've Checked It* drops pending re-reads for held playlists.
+- **The canary.**
+  - **The sandbox.** The person confirms the folder "rbxport sandbox" and the first track by the artist "rbxport sandbox" (found by a `whose artist` read; ARTIST is now readable through the firewall).
+  - **"rbxport canary" holds only the recorded dummy,** or the canary refuses to run.
+  - **A step refused before sending holds nothing.** The next check repairs the playlist: it accepts a leftover dummy and renames "(checking)" back.
+  - **A pass adds the version and writes a `canary` journal line.** The window offers the check once per session after an edit not sent for "check first", and the iTunes menu has *Check Sending to Music…*.
+- **Round-2 notes from P4b-1, folded in:**
+  - a version taken off is on the End line, and taken off again at start (`Journal::state`);
+  - Sent lines carry `removed_in_library`;
+  - *I've Checked It*'s journal lines are tested.
+- **Open:**
+  - **Per-playlist clearing of shrink holds** (a UI decision).
+  - **Untested app glue:** `observe` and `reread_pass`.
+  - **Undo of an Append right after a Rename of the same playlist** can be dropped while iTunesLibrary lags.
+  - **Whether entry ids survive an iCloud rewrite** of a playlist: check in rollout stage 1.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.

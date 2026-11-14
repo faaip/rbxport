@@ -1229,17 +1229,16 @@ function AppBody() {
       editing: itunesEdit.editing && !itunesEdit.busy && !node.held,
       paused: link?.paused === true,
       folders: itunesFolders.filter((f) => f.id !== parentOf && f.id !== node.id),
-      alerts: (link?.alerts ?? []).map((a) => ({ id: `music:${a.id}`, name: a.name })),
       emptyFolder: !(itunes.library?.nodes.some((n) => n.parentId === node.id) ?? true),
     };
   }, [itunes.link, itunes.library, itunesEdit.editing, itunesEdit.busy, itunesFolders]);
   const onItunesAction = useCallback((action: ItunesTreeAction, node: TreeNode) => {
     if (action.startsWith("itunesMoveTo:")) itunesEdit.moveTo(node, action.slice("itunesMoveTo:".length));
-    else if (action.startsWith("itunesThatWasMe:")) itunesEdit.clearAlert(action.slice("itunesThatWasMe:".length));
     else if (action === "itunesNewPlaylist") itunesEdit.newPlaylist(node, false);
     else if (action === "itunesNewFolder") itunesEdit.newPlaylist(node, true);
     else if (action === "itunesDelete") itunesEdit.remove(node);
     else if (action === "itunesShowLog") itunesEdit.showLog();
+    else if (action === "itunesCheck") void itunesEdit.runCheck();
     else if (action === "itunesPause") itunesEdit.pause(true);
     else if (action === "itunesResume") itunesEdit.pause(false);
   }, [itunesEdit]);
@@ -1896,16 +1895,18 @@ function AppBody() {
 
   const runLibraryHistory = useCallback(
     (action: "undo" | "redo") => {
-      write(async (backend) => {
+      void writeNow(async (backend) => {
         const history = action === "undo"
           ? await backend.edits.undoEdit()
           : await backend.edits.redoEdit();
         setEditHistory(history);
         setLibraryEditHistory(history.undoLabel, history.redoLabel);
-        return action === "undo" ? "Edit undone." : "Edit redone.";
-      });
+        // A Music edit's Undo or Redo was sent to Music and says what it did.
+        return history.note ?? (action === "undo" ? "Edit undone." : "Edit redone.");
+        // Sent or refused, it may have held a playlist in Music.
+      }).finally(() => itunesEdit.refreshLink());
     },
-    [write],
+    [writeNow, itunesEdit],
   );
 
   const renameNode = useCallback(

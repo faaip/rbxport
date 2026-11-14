@@ -173,26 +173,111 @@ impl LibraryEdit {
 pub(crate) struct HistoryEntry {
     pub(crate) edit: LibraryEdit,
     pub(crate) label: &'static str,
+    /// Its place among library and Music entries (§9.3).
+    pub(crate) seq: u64,
+}
+
+/// A sent edit to Music's playlists, undone by sending its inverse
+/// (docs/plans/music-app-live-link.md §9.3).
+#[derive(Clone, Debug)]
+pub(crate) struct MusicEntry {
+    pub(crate) record: crate::music_link::Recorded,
+    pub(crate) label: String,
+    pub(crate) seq: u64,
+    /// When the edit it records was sent: for a while after, iTunesLibrary
+    /// may not show it yet.
+    pub(crate) at: std::time::Instant,
 }
 
 /// Bounded session history for reversible library edits. The payloads retain
 /// exact database values or row ids, rather than reconstructing state from the
 /// interface when an action is undone.
+///
+/// Music edits (§9.3) keep stacks of their own, ordered with the library's by
+/// one sequence number: Undo takes whichever is newer. Clearing the library's
+/// history, or its Redo, leaves Music's alone, and the reverse holds too.
 #[derive(Default)]
 pub(crate) struct EditHistory {
     pub(crate) undo: Vec<HistoryEntry>,
     pub(crate) redo: Vec<HistoryEntry>,
+    pub(crate) music_undo: Vec<MusicEntry>,
+    pub(crate) music_redo: Vec<MusicEntry>,
+    seq: u64,
 }
 
 impl EditHistory {
     const LIMIT: usize = 50;
 
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
     pub(crate) fn record(&mut self, edit: LibraryEdit, label: &'static str) {
-        self.undo.push(HistoryEntry { edit, label });
+        let seq = self.next_seq();
+        self.undo.push(HistoryEntry { edit, label, seq });
         if self.undo.len() > Self::LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// Puts a library entry Undo or Redo just ran on the other stack, as
+    /// the newest entry there.
+    pub(crate) fn push_library(&mut self, to_undo: bool, mut entry: HistoryEntry) {
+        entry.seq = self.next_seq();
+        if to_undo { self.undo.push(entry) } else { self.redo.push(entry) }
+    }
+
+    /// A Music edit was sent: it goes on Undo, and Music's Redo ends.
+    pub(crate) fn record_music(&mut self, label: String, record: crate::music_link::Recorded) {
+        self.push_music(true, label, record);
+        self.music_redo.clear();
+    }
+
+    /// Puts a Music entry on Undo (`to_undo`) or Redo, as the newest there.
+    pub(crate) fn push_music(&mut self, to_undo: bool, label: String, record: crate::music_link::Recorded) {
+        let seq = self.next_seq();
+        let stack = if to_undo { &mut self.music_undo } else { &mut self.music_redo };
+        stack.push(MusicEntry { record, label, seq, at: std::time::Instant::now() });
+        if stack.len() > Self::LIMIT {
+            stack.remove(0);
+        }
+    }
+
+    /// The next Undo (`undo`) or Redo when it is a Music entry.
+    pub(crate) fn music_next(&self, undo: bool) -> Option<MusicEntry> {
+        let (library, music) = if undo { (&self.undo, &self.music_undo) } else { (&self.redo, &self.music_redo) };
+        let top = music.last()?;
+        library.last().is_none_or(|l| l.seq < top.seq).then(|| top.clone())
+    }
+
+    /// Takes the Music entry `seq` off its stack, wherever it is now.
+    pub(crate) fn take_music(&mut self, undo: bool, seq: u64) -> Option<MusicEntry> {
+        let stack = if undo { &mut self.music_undo } else { &mut self.music_redo };
+        let at = stack.iter().position(|e| e.seq == seq)?;
+        Some(stack.remove(at))
+    }
+
+    /// A playlist made again by Undo or Redo has a new persistent ID: every
+    /// Music entry naming the old one names the new one (§9.3).
+    pub(crate) fn remap_music(&mut self, old: u64, new: u64) {
+        for entry in self.music_undo.iter_mut().chain(self.music_redo.iter_mut()) {
+            entry.record.remap(old, new);
+        }
+    }
+
+    /// What Undo (`undo`) or Redo offers next, by its label.
+    pub(crate) fn next_label(&self, undo: bool) -> Option<String> {
+        let library = if undo { self.undo.last() } else { self.redo.last() };
+        match (self.music_next(undo), library) {
+            (Some(music), _) => Some(music.label),
+            (None, entry) => entry.map(|e| e.label.to_owned()),
+        }
+    }
+
+    pub(crate) fn can(&self, undo: bool) -> bool {
+        if undo { !self.undo.is_empty() || !self.music_undo.is_empty() } else { !self.redo.is_empty() || !self.music_redo.is_empty() }
     }
 
     /// Records one slice of an Add Tracks to Playlist (#499). A slice of the
@@ -208,13 +293,20 @@ impl EditHistory {
         if addition.is_empty() {
             return;
         }
-        if let (Some(id), Some(HistoryEntry { edit: LibraryEdit::AddPlaylistTracks { addition: open, transaction: Some(open_id) }, .. }))
-            = (&transaction, self.undo.last_mut())
-        {
-            if open_id == id && open.absorb(&addition) {
-                self.redo.clear();
-                return;
+        let absorbed = match (&transaction, self.undo.last_mut()) {
+            (Some(id), Some(HistoryEntry { edit: LibraryEdit::AddPlaylistTracks { addition: open, transaction: Some(open_id) }, .. })) => {
+                open_id == id && open.absorb(&addition)
             }
+            _ => false,
+        };
+        if absorbed {
+            self.redo.clear();
+            // The newest entry again, ahead of a Music edit sent meanwhile.
+            let seq = self.next_seq();
+            if let Some(top) = self.undo.last_mut() {
+                top.seq = seq;
+            }
+            return;
         }
         self.record(LibraryEdit::AddPlaylistTracks { addition, transaction }, label);
     }

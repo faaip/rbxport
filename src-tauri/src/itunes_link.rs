@@ -141,7 +141,7 @@ pub(crate) mod hex_list {
     }
 }
 
-mod hex_map {
+pub(crate) mod hex_map {
     use std::collections::BTreeMap;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -211,6 +211,8 @@ pub enum Detail {
 /// The newest read and its generation, which only a read that differs bumps.
 /// Cleared when the section is turned off, so its paths are not kept.
 static SNAPSHOT: Mutex<Option<(u64, Arc<MusicSnapshot>)>> = Mutex::new(None);
+/// Held from keeping a read to judging it, so reads are judged in order.
+static JUDGING: Mutex<()> = Mutex::new(());
 /// Never reset, so turning the section off and on still reads as a change.
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -241,13 +243,37 @@ fn refresh() -> AppResult<Option<u64>> {
         return Ok(None);
     }
     let generation = GENERATIONS.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Some((_, last)) = held.as_ref() {
-        crate::music_link::app::observe(last, &fresh);
-    }
-    *held = Some((generation, Arc::new(fresh)));
+    let last = held.as_ref().map(|(_, last)| Arc::clone(last));
+    let fresh = Arc::new(fresh);
+    *held = Some((generation, Arc::clone(&fresh)));
+    // Judged outside the read's lock, as it may save the link store, but
+    // in the order the reads were kept. Lock order: SNAPSHOT, then JUDGING,
+    // then `music_link`'s LINK; JUDGING is let go before anything takes
+    // SNAPSHOT again (`prebuild` does).
+    let in_order = JUDGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     drop(held);
+    crate::music_link::app::observe(last.as_deref(), &fresh);
+    drop(in_order);
     prebuild();
     Ok(Some(generation))
+}
+
+/// The newest read, if there is one, without reading Music.
+pub(crate) fn latest() -> Option<Arc<MusicSnapshot>> {
+    current().map(|(_, snapshot)| snapshot)
+}
+
+/// Reads Music's library now, as a change heard from it would, and tells
+/// the window if it differs: after a sent edit, so the shrink detector
+/// judges Music's own state rather than waiting for its notice (§9.13 P4b-2).
+pub(crate) fn refresh_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppResult<()> {
+    if !ACTIVE.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if let Some(generation) = refresh()? {
+        let _ = tauri::Emitter::emit(app, "itunes:changed", generation);
+    }
+    Ok(())
 }
 
 fn forget() {
@@ -444,15 +470,8 @@ fn heard<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         }
         // Cleared before the read, so a change made during it starts another.
         SETTLING.store(false, Ordering::SeqCst);
-        if !ACTIVE.load(Ordering::SeqCst) {
-            return;
-        }
-        match refresh() {
-            Ok(Some(generation)) => {
-                let _ = tauri::Emitter::emit(&app, "itunes:changed", generation);
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("The Music library could not be read after a change: {}", e.message),
+        if let Err(e) = refresh_now(&app) {
+            tracing::warn!("The Music library could not be read after a change: {}", e.message);
         }
     });
 }

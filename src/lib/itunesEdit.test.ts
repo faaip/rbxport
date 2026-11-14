@@ -6,7 +6,7 @@ import { itunesTreeMenu, entriesOf } from "./contextMenus";
 
 const report = (over: Partial<MusicEditReport>): MusicEditReport => ({
   what: "remove 2 entries from \"HOUSE\"",
-  verdict: { kind: "checked", sound: true, notSent: "Send edits is off for \"HOUSE\"" },
+  verdict: { kind: "checked", sound: true, notSent: "Send edits is off for \"HOUSE\"", checkFirst: false },
   checks: [{ name: "mode", passed: true, detail: "shadow" }],
   events: [],
   journal: "/j",
@@ -33,11 +33,16 @@ describe("iTunes edits", () => {
       failed: false,
     });
     const failed = editNote(report({
-      verdict: { kind: "checked", sound: false, notSent: "the library check failed" },
+      verdict: { kind: "checked", sound: false, notSent: "the library check failed", checkFirst: false },
       checks: [{ name: "music", passed: false, detail: "Music 1.6 has not been tested" }],
     }));
     expect(failed.failed).toBe(true);
     expect(failed.text).toContain("Music 1.6 has not been tested");
+    // Music changed since the last check: the note says the check comes first.
+    const unchecked = editNote(report({
+      verdict: { kind: "checked", sound: true, notSent: "check first: Music 1.5.7 on macOS 24G517 has not passed the check on the sandbox playlist", checkFirst: true },
+    }));
+    expect(unchecked.text).toMatch(/^Checked, not sent \(check first: Music 1\.5\.7/);
     expect(editNote(report({ verdict: { kind: "refused", reason: "It changed in Music" } }))).toEqual({
       text: "Not changed: It changed in Music",
       failed: true,
@@ -115,7 +120,9 @@ describe("iTunes edits", () => {
     expect(folder.find((r) => r.label === "Delete Folder")?.action).toBeNull();
     const empty = entriesOf(itunesTreeMenu("itunesFolder", { editing: true, emptyFolder: true }));
     expect(empty.find((r) => r.label === "Delete Folder")?.action).toBe("itunesDelete");
-    expect(labels(itunesTreeMenu("itunes", { editing: true, alerts: [{ id: "music:A", name: "HOUSE" }] })))
-      .toContain("That Was Me");
+    // A shrink alert is a hold, shown in the banner: no That Was Me.
+    expect(labels(itunesTreeMenu("itunes", { editing: true })))
+      .toEqual(["Choose Playlists…", "Reload iTunes Library", "Create New Playlist", "Create New Folder",
+        "Show iTunes Edit Log", "Check Sending to Music…", "Pause iTunes Edits"]);
   });
 });

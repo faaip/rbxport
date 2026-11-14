@@ -429,8 +429,7 @@ export type ItunesTreeAction =
   | "itunesChoose" | "itunesReload"
   | "itunesNewPlaylist" | "itunesNewFolder" | "itunesRename" | "itunesDelete"
   | `itunesMoveTo:${string}`
-  | "itunesShowLog" | "itunesPause" | "itunesResume"
-  | `itunesThatWasMe:${string}`;
+  | "itunesShowLog" | "itunesPause" | "itunesResume" | "itunesCheck";
 
 /** What the iTunes menus offer: edits only while the link checks them (shadow mode). */
 export interface ItunesMenuOptions {
@@ -438,8 +437,6 @@ export interface ItunesMenuOptions {
   paused?: boolean;
   /** Ticked folders a playlist can be moved into. */
   folders?: readonly MenuTarget[];
-  /** Playlists under a shrink alert, which That Was Me clears. */
-  alerts?: readonly MenuTarget[];
   /** A folder with nothing in it, as rbxport last read: only that can be deleted. */
   emptyFolder?: boolean;
 }
@@ -455,7 +452,7 @@ export function itunesTreeMenu(
   kind: "itunes" | "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist" = "itunes",
   options: ItunesMenuOptions = {},
 ): readonly MenuRow<ItunesTreeAction>[] {
-  const { editing = false, paused = false, folders = [], alerts = [], emptyFolder = false } = options;
+  const { editing = false, paused = false, folders = [], emptyFolder = false } = options;
   const create: MenuRow<ItunesTreeAction>[] = [
     { label: "Create New Playlist", action: "itunesNewPlaylist" },
     { label: "Create New Folder", action: "itunesNewFolder" },
@@ -466,16 +463,13 @@ export function itunesTreeMenu(
       SEPARATOR,
       { label: "Reload iTunes Library", action: "itunesReload" },
     ];
-    if (alerts.length > 0) {
-      rows.push(SEPARATOR, {
-        label: "That Was Me",
-        action: null,
-        submenu: true,
-        items: alerts.map((a) => ({ label: a.name, action: `itunesThatWasMe:${a.id}` as const })),
-      });
-    }
     if (editing) {
-      rows.push(SEPARATOR, ...create, SEPARATOR, { label: "Show iTunes Edit Log", action: "itunesShowLog" });
+      rows.push(
+        SEPARATOR, ...create, SEPARATOR,
+        { label: "Show iTunes Edit Log", action: "itunesShowLog" },
+        // The version check on the sandbox playlist (§9.13 (b)).
+        { label: "Check Sending to Music…", action: "itunesCheck" },
+      );
     }
     // A paused link can always be resumed, whatever the mode.
     if (editing || paused) {

@@ -45,7 +45,7 @@ export interface Itunes {
   reload: () => void;
   /**
    * The link's own state, held by the backend: the ticks, the edit mode and
-   * any shrink alerts. Null until the section has been turned on.
+   * its holds. Null until the section has been turned on.
    */
   link: MusicLinkState | null;
   /** Replaces the link state with the backend's newer answer. */

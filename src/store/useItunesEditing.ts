@@ -41,10 +41,16 @@ export interface ItunesEditing {
   setTicks: (ticks: readonly string[]) => Promise<boolean>;
   setSend: (send: readonly string[], sendTop: boolean) => Promise<boolean>;
   pause: (on: boolean) => void;
-  clearAlert: (id: string) => void;
   /** I've Checked It in Music: clears the holds and the suspension. */
   clearHolds: () => void;
   showLog: () => void;
+  /**
+   * The version check on the sandbox playlist (§9.13 (b)), asking first
+   * for the sandbox when none is set up.
+   */
+  runCheck: () => Promise<void>;
+  /** Reads the link's state again: after an Undo or Redo of a Music edit. */
+  refreshLink: () => void;
 }
 
 export interface ItunesEditingDeps {
@@ -64,6 +70,47 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const editing = link?.mode === "shadow";
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
+  /** The version check was offered once this session: not after every edit. */
+  const offeredCheck = useRef(false);
+  /** The person chose to run it: it starts once the edit has let go. */
+  const checkAfter = useRef(false);
+
+  /** Runs the version check, confirming the sandbox first if it is not set up. */
+  const runCheck = useCallback(async () => {
+    if (running.current) {
+      refuse("Another iTunes edit is still running.");
+      return;
+    }
+    running.current = true;
+    setBusy(true);
+    try {
+      const backend = await getBackend();
+      let answer = await backend.itunesCanary();
+      if (answer.kind === "needsSetup") {
+        const { folder, track, title } = answer.proposal;
+        const use = await ask(
+          `Use the folder “rbxport sandbox” and the track “${title}” for the check? rbxport makes a playlist “rbxport canary” in that folder, then adds that track to it, removes it, and renames the playlist and back.`,
+          { yes: "Use Them", no: "Cancel" },
+        );
+        if (!use) return;
+        await backend.itunesCanarySetup(folder, track);
+        answer = await backend.itunesCanary();
+      }
+      if (answer.kind === "passed") {
+        report(`Music ${answer.version.music} on macOS ${answer.version.os} passed the check. Edits are sent again where Send edits is on.`);
+      }
+    } catch (e) {
+      refuse(`The check did not pass: ${errorMessage(e)}`);
+    } finally {
+      running.current = false;
+      setBusy(false);
+      try {
+        setLink(await (await getBackend()).itunesLinkState());
+      } catch {
+        // The link is not open: nothing to show.
+      }
+    }
+  }, [ask, refuse, report, setLink]);
 
   /** The node the window drew, by node id: its state and its name. */
   const nodeOf = useCallback((nodeId: string) => library?.nodes.find((n) => n.id === nodeId), [library]);
@@ -97,6 +144,11 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       // A sent edit may have held playlists, suspended sending or made a
       // playlist the link now ticks; Music's read follows its own notice.
       setLink(await backend.itunesLinkState());
+      // Music or macOS changed since the last check: offer it, once (§9.13 (b)).
+      if (answer.verdict.kind === "checked" && answer.verdict.checkFirst && !offeredCheck.current) {
+        offeredCheck.current = true;
+        checkAfter.current = await ask("Music was updated. Run a quick check on the sandbox playlist? (about 30 s)", { yes: "Run Check", no: "Not Now" });
+      }
       return changedMusic(answer);
     } catch (e) {
       refuse(errorMessage(e));
@@ -104,8 +156,12 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     } finally {
       running.current = false;
       setBusy(false);
+      if (checkAfter.current) {
+        checkAfter.current = false;
+        void runCheck();
+      }
     }
-  }, [ask, refuse, report, setLink]);
+  }, [ask, refuse, report, runCheck, setLink]);
 
   const newPlaylist = useCallback((parent: TreeNode, folder: boolean) => {
     const inFolder = parent.kind === "itunesFolder";
@@ -188,7 +244,9 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const setTicks = useCallback((ticks: readonly string[]) => call((b) => b.itunesSetTicks(ticks)), [call]);
   const setSend = useCallback((ids: readonly string[], top: boolean) => call((b) => b.itunesSetSend(ids, top)), [call]);
   const pause = useCallback((on: boolean) => void call((b) => b.itunesPause(on)), [call]);
-  const clearAlert = useCallback((id: string) => void call((b) => b.itunesClearAlert(id)), [call]);
+  const refreshLink = useCallback(() => {
+    if (link) void call((b) => b.itunesLinkState());
+  }, [call, link]);
   const clearHolds = useCallback(() => void call((b) => b.itunesClearHolds()), [call]);
   const stop = useCallback(() => {
     void getBackend().then((b) => b.itunesStop()).catch((e: unknown) => refuse(errorMessage(e)));
@@ -199,7 +257,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   return useMemo(() => ({
     editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearAlert, clearHolds, showLog,
+    setMode, setTicks, setSend, pause, clearHolds, showLog, runCheck, refreshLink,
   }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearAlert, clearHolds, showLog]);
+    setMode, setTicks, setSend, pause, clearHolds, showLog, runCheck, refreshLink]);
 }

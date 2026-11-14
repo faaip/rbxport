@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::itunes_link::{hex, parse_hex};
 use crate::music_firewall::code::{
-    CLASS, CLOUD_STATUS, FOLDER_PLAYLIST, FORM_ID, GENIUS, ID, KIND, LIBRARY_PLAYLIST, LIBRARY_SOURCE, NAME, PARENT, PERSISTENT_ID, PLAYLIST,
+    ARTIST, CLASS, CLOUD_STATUS, FOLDER_PLAYLIST, FORM_ID, GENIUS, ID, KIND, LIBRARY_PLAYLIST, LIBRARY_SOURCE, NAME, PARENT, PERSISTENT_ID, PLAYLIST,
     PROPERTY, SMART, SOURCE, SPECIAL_KIND, TRACK, USER_PLAYLIST,
 };
 use crate::music_firewall::{
@@ -436,6 +436,38 @@ pub fn in_library(music: &dyn Music, facts: &Facts, track: u64) -> AppResult<boo
         // Music may answer "no such object" for a `whose` that matches none.
         Err(e) if no_such_object(&e) => Ok(false),
         found => Ok(!ints("a track's id", found?)?.is_empty()),
+    }
+}
+
+/// The library's tracks by `artist`: each one's persistent ID and title, in
+/// Music's order. Two reads of one `whose`, counted to agree.
+pub fn tracks_by(music: &dyn Music, facts: &Facts, artist: &str) -> AppResult<Vec<(u64, String)>> {
+    let r = Reader { music, process: facts.process };
+    let found = || build::whose(TRACK, library_ref(facts), ARTIST, Desc::Text(artist.to_owned()));
+    let pids = match r.get(PERSISTENT_ID, found()) {
+        // Music may answer "no such object" for a `whose` that matches none.
+        Err(e) if no_such_object(&e) => return Ok(Vec::new()),
+        read => list(read?),
+    };
+    let names = list(r.get(NAME, found())?);
+    if names.len() != pids.len() {
+        return Err(AppError::new(ErrorKind::Conflict, "Music's tracks changed while they were read."));
+    }
+    pids.iter()
+        .zip(names)
+        .map(|(pid, name)| match name {
+            Desc::Text(name) => Ok((pid_of("a persistent ID", pid)?, name)),
+            other => Err(unexpected("a track's name", &other)),
+        })
+        .collect()
+}
+
+/// A library track's artist, by its `id`.
+pub fn read_artist(music: &dyn Music, facts: &Facts, track: i64) -> AppResult<String> {
+    let r = Reader { music, process: facts.process };
+    match r.get(ARTIST, build::library_track(facts.library_playlist, track))? {
+        Desc::Text(artist) => Ok(artist),
+        other => Err(unexpected("a track's artist", &other)),
     }
 }
 

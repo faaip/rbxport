@@ -842,13 +842,14 @@ pub fn current_history(state: &AppState) -> EditHistoryDto {
     history_dto(state.summary().3, &state.edit_history.lock())
 }
 
-fn history_dto(generation: u32, history: &EditHistory) -> EditHistoryDto {
+pub(crate) fn history_dto(generation: u32, history: &EditHistory) -> EditHistoryDto {
     EditHistoryDto {
         generation,
-        can_undo: !history.undo.is_empty(),
-        can_redo: !history.redo.is_empty(),
-        undo_label: history.undo.last().map(|entry| entry.label.to_owned()),
-        redo_label: history.redo.last().map(|entry| entry.label.to_owned()),
+        can_undo: history.can(true),
+        can_redo: history.can(false),
+        undo_label: history.next_label(true),
+        redo_label: history.next_label(false),
+        note: None,
     }
 }
 
@@ -4067,6 +4068,14 @@ async fn run_history<R: tauri::Runtime>(
 ) -> AppResult<EditHistoryDto> {
     let worker = Arc::clone(&state);
     let name = if undo { "undo_edit" } else { "redo_edit" };
+    // A Music entry is sent to Music, never under `edit_gate` (§9.3).
+    let music = state.edit_history.lock().music_next(undo);
+    if let Some(entry) = music {
+        let handle = app.clone();
+        let result = blocking(name, move || crate::music_link::app::step_music(&handle, &worker, undo, &entry)).await;
+        announce_history(&app, &state);
+        return result.map(|note| EditHistoryDto { note: Some(note), ..current_history(&state) });
+    }
     let result = blocking(name, move || step_history(&worker, undo)).await;
     match &result {
         Ok((dto, stepped)) => {
@@ -4112,6 +4121,10 @@ pub(crate) fn step_history(state: &AppState, undo: bool) -> AppResult<(EditHisto
     let _gate = state.edit_gate.lock();
     let entry = {
         let history = state.edit_history.lock();
+        // A Music edit sent since the window asked is newer: it goes first.
+        if history.music_next(undo).is_some() {
+            return Err(AppError::new(ErrorKind::Conflict, "An iTunes edit came in meanwhile. Choose Undo or Redo again."));
+        }
         if undo { history.undo.last().cloned() } else { history.redo.last().cloned() }
     }
     .ok_or_else(|| AppError::new(ErrorKind::NotFound, if undo {
@@ -4136,7 +4149,7 @@ pub(crate) fn step_history(state: &AppState, undo: bool) -> AppResult<(EditHisto
                 LibraryEdit::ListRemoval(removal) if matches!(removal.list(), rbl_db::write::RemovalList::TagList) => Stepped::TagList,
                 _ => Stepped::Library,
             };
-            if undo { history.redo.push(entry); } else { history.undo.push(entry); }
+            history.push_library(!undo, entry);
             Ok((history_dto(generation, &history), stepped))
         }
         Err(rbl_db::DbError::Conflict(reason)) => {

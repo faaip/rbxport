@@ -382,8 +382,10 @@ fn params<'e>(event: &'e AppleEvent, allowed: &[Code]) -> Result<HashMap<Code, &
 }
 
 /// The properties rbxport reads: ids, names and kinds, nothing that makes
-/// Music fetch anything (artwork data, lyrics) or work hard.
-const READABLE: [Code; 10] = [
+/// Music fetch anything (artwork data, lyrics) or work hard. The artist is
+/// read only to find and check the canary's sandbox track (§9.13 P4b-2).
+const READABLE: [Code; 11] = [
+    code::ARTIST,
     code::CLOUD_STATUS,
     code::ID,
     code::PERSISTENT_ID,

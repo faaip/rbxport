@@ -16,7 +16,7 @@ import { shiftByGridBeats } from "@/lib/player";
 
 import type {
   AppErrorDto, Backend, Backup, BackupProgress, BackupSizes, Cue, DeckEvent, Device, DeviceSettings, Edits, ExplorerRoot, ExportReport,
-  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, MusicEditReport, MusicLibrary, MusicLinkState, RelatedCriterion, RowDto, SortKey,
+  DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, MusicCanary, MusicEditReport, MusicLibrary, MusicLinkState, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
@@ -287,7 +287,7 @@ const MUSIC_LIBRARY: MusicLibrary = {
 
 /** The mock's iTunes link: read-only until shadow mode is chosen. */
 let musicLink: MusicLinkState = {
-  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, alerts: [], journal: "/tmp/music-journal.jsonl",
+  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/tmp/music-journal.jsonl",
 };
 let musicLinkOpen = false;
 const MUSIC_FOLDER = "/Users/me/Music/iTunes/iTunes Media/Music";
@@ -3791,7 +3791,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesSetTicks: (ticks) => wait((musicLink = { ...musicLink, ticks: [...ticks] })),
     itunesSetMode: (mode) => wait((musicLink = { ...musicLink, mode })),
     itunesPause: (paused) => wait((musicLink = { ...musicLink, paused })),
-    itunesClearAlert: (id) => wait((musicLink = { ...musicLink, alerts: musicLink.alerts.filter((a) => a.id !== id) })),
+    itunesCanary: () => wait<MusicCanary>({ kind: "passed", version: { music: "1.5.6", os: "24G517" } }),
+    itunesCanarySetup: () => wait({ ...musicLink }),
     itunesSetSend: (send, sendTop) => wait((musicLink = { ...musicLink, send: [...send], sendTop })),
     itunesStop: () => wait(undefined),
     itunesClearHolds: () => wait((musicLink = { ...musicLink, holds: [], suspended: null })),
@@ -3799,7 +3800,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesEdit: (request) => wait<MusicEditReport>(
       (request.edit.kind === "deletePlaylist" || request.edit.kind === "deleteFolder") && !request.confirmed
         ? { what: request.edit.kind, verdict: { kind: "needsConfirmation", count: 1, text: "Delete the playlist? The song stays in your library. The playlist is also removed from your iPhone and other devices." }, checks: [], events: [], journal: musicLink.journal }
-        : { what: request.edit.kind, verdict: { kind: "checked", sound: true, notSent: "Send edits is off" }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
+        : { what: request.edit.kind, verdict: { kind: "checked", sound: true, notSent: "Send edits is off", checkFirst: false }, checks: [{ name: "mode", passed: true, detail: "shadow" }], events: [], journal: musicLink.journal },
     ),
     itunesShowLog: () => wait(undefined),
     itunesViewEntries: (_viewId, entries) => wait({

@@ -617,13 +617,7 @@ pub async fn set_track_field<R: tauri::Runtime>(
         let dto = {
             let mut history = state.edit_history.lock();
             history.clear_redo();
-            crate::dto::EditHistoryDto {
-                generation,
-                can_undo: !history.undo.is_empty(),
-                can_redo: !history.redo.is_empty(),
-                undo_label: history.undo.last().map(|entry| entry.label.to_owned()),
-                redo_label: history.redo.last().map(|entry| entry.label.to_owned()),
-            }
+            crate::commands::history_dto(generation, &history)
         };
         let _ = tauri::Emitter::emit(&app, "edit-history:changed", dto.clone());
         return Ok(dto);

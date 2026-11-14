@@ -1122,7 +1122,7 @@ export interface Backend {
    * after that the backend's ticks are the only ones.
    */
   itunesLinkOpen(legacyTicks: readonly string[]): Promise<MusicLinkState>;
-  /** The link's state now, as a read of Music may have changed its alerts. */
+  /** The link's state now, as a read of Music may have held a playlist that shrank. */
   itunesLinkState(): Promise<MusicLinkState>;
   itunesSetTicks(ticks: readonly string[]): Promise<MusicLinkState>;
   /** Shadow mode asks Music which library is open and records it. */
@@ -1137,8 +1137,10 @@ export interface Backend {
   itunesClearHolds(): Promise<MusicLinkState>;
   /** How far a sending iTunes edit has got. */
   onItunesProgress(listener: (progress: MusicSendProgress) => void): () => void;
-  /** That Was Me: clears a shrink alert. */
-  itunesClearAlert(id: string): Promise<MusicLinkState>;
+  /** The version check on the sandbox playlist; asks for the sandbox first if none is set up. */
+  itunesCanary(): Promise<MusicCanary>;
+  /** Records the sandbox the person confirmed for the version check. */
+  itunesCanarySetup(folder: string, track: string): Promise<MusicLinkState>;
   /** One edit: checked and logged, and sent to Music where Send edits is on. */
   itunesEdit(request: MusicEditRequest): Promise<MusicEditReport>;
   /** Reveals the iTunes edit log in Finder. */
@@ -2032,6 +2034,8 @@ export interface EditHistoryState {
   canRedo: boolean;
   undoLabel: string | null;
   redoLabel: string | null;
+  /** What an Undo or Redo of a Music edit did. */
+  note?: string;
 }
 
 export interface Edits {
@@ -2327,7 +2331,7 @@ export interface MusicEditRequest {
 
 export type MusicEditVerdict =
   /** Every check ran; nothing was sent, for `notSent`. */
-  | { kind: "checked"; sound: boolean; notSent: string }
+  | { kind: "checked"; sound: boolean; notSent: string; checkFirst: boolean }
   /** Every event was sent, and each read back as meant. */
   | { kind: "sent"; events: number }
   /** A clean stop after `done` of `total`, each read back as meant; `byYou` when Stop was pressed. */
@@ -2353,16 +2357,6 @@ export interface MusicEditReport {
   journal: string;
 }
 
-/** A ticked playlist that lost many entries, or vanished, in Music. */
-export interface MusicShrinkAlert {
-  id: string;
-  name: string;
-  before: number;
-  after: number | null;
-  /** An edit rbxport sent never showed in Music: `before` is the count it should have reached. */
-  neverShown?: boolean;
-}
-
 /** A playlist or folder rbxport will not edit until it has been checked in Music. */
 export interface MusicHold {
   /** A node id (`music:…`). */
@@ -2386,9 +2380,22 @@ export interface MusicLinkState {
   /** Why nothing is sent until the person has checked Music, or null. */
   suspended: { reason: string; at: string } | null;
   paused: boolean;
-  alerts: MusicShrinkAlert[];
   journal: string;
 }
+
+/** The sandbox the version check runs in, for the person to confirm. */
+export interface MusicSandboxProposal {
+  /** Persistent IDs, as hex. */
+  folder: string;
+  track: string;
+  /** The dummy track's title. */
+  title: string;
+}
+
+/** What the version check came to (docs/plans/music-app-live-link.md §9.13 (b)). */
+export type MusicCanary =
+  | { kind: "needsSetup"; proposal: MusicSandboxProposal }
+  | { kind: "passed"; version: { music: string; os: string } };
 
 /** How far a sending iTunes edit has got. */
 export interface MusicSendProgress {

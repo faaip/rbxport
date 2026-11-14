@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::music_firewall::code::{
-    CLASS, CLOUD_STATUS, COUNT, DATA, DELETE, DUPLICATE, FORM_ID, FORM_INDEX, FORM_TEST, GENIUS, GET, ID, LIBRARY_PLAYLIST, MAKE,
+    ARTIST, CLASS, CLOUD_STATUS, COUNT, DATA, DELETE, DUPLICATE, FORM_ID, FORM_INDEX, FORM_TEST, GENIUS, GET, ID, LIBRARY_PLAYLIST, MAKE,
     MOVE, NAME, NEW, PERSISTENT_ID, PLAYLIST, PROPERTIES, PROPERTY, SET, SMART, SOURCE, SPECIAL_KIND, TO, TRACK,
 };
 use crate::music_firewall::{CheckedRead, Desc, MusicProcess, ObjectSpecifier};
@@ -30,6 +30,7 @@ struct T {
     id: i64,
     pid: u64,
     cloud: Code,
+    artist: &'static str,
 }
 
 /// What the Fake does wrong when sent an event, to test the read-backs.
@@ -60,6 +61,9 @@ enum Fault {
     SwapsLibraryTrack,
     /// iCloud adds a track to the library as the event is sent.
     ICloudAdd,
+    /// Another device deletes an unrelated track from the library as the
+    /// event is sent.
+    OtherDeviceDelete,
     /// Music quits and opens again right after the change: the read-back
     /// goes to a process that is gone.
     Relaunch,
@@ -134,7 +138,7 @@ fn library() -> Fake {
         p(106, BIG, "Big", Some(DJ), USER_PLAYLIST, SPECIAL_NONE, entries(4000, &(1..=60).map(|n| n % 5 + 1).collect::<Vec<_>>())),
     ];
     playlists[3].smart = true;
-    let tracks = (1..=9).map(|n| T { id: 5000 + n as i64, pid: track_pid(n), cloud: *b"kUpl" }).collect();
+    let tracks = (1..=9).map(|n| T { id: 5000 + n as i64, pid: track_pid(n), cloud: *b"kUpl", artist: "A" }).collect();
     Fake {
         playlists: RefCell::new(playlists),
         tracks: RefCell::new(tracks),
@@ -268,7 +272,18 @@ impl Fake {
             }
             (TRACK, FORM_TEST) => {
                 let wanted = whose_text(of);
-                let found: Vec<Desc> = self.tracks.borrow().iter().filter(|t| hex(t.pid) == wanted).map(|t| Desc::Int(t.id)).collect();
+                let Desc::Typed { fields, .. } = &of.key else { panic!() };
+                let by_artist = matches!(&fields[1].1, Desc::Object(p) if p.key == Desc::Type(ARTIST));
+                let tracks = self.tracks.borrow();
+                let matching: Vec<&T> = tracks.iter().filter(|t| if by_artist { t.artist == wanted } else { hex(t.pid) == wanted }).collect();
+                let found: Vec<Desc> = matching
+                    .iter()
+                    .map(|t| match property {
+                        PERSISTENT_ID => hexed(t.pid),
+                        NAME => Desc::Text(format!("track {:X}", t.pid)),
+                        _ => Desc::Int(t.id),
+                    })
+                    .collect();
                 // As Music may: "no such object" for a `whose` that matches none.
                 if found.is_empty() {
                     return Err(not_found());
@@ -313,6 +328,9 @@ impl Fake {
                             let t = self.tracks.borrow().iter().find(|t| t.id == id).cloned().ok_or_else(not_found)?;
                             if property == CLOUD_STATUS {
                                 return Ok(Desc::Enum(t.cloud));
+                            }
+                            if property == ARTIST {
+                                return Ok(Desc::Text(t.artist.into()));
                             }
                             t.pid
                         } else {
@@ -394,7 +412,10 @@ impl Fake {
             self.process.set(MusicProcess { pid: 8, launched_ms: 8 });
         }
         if fault == Some(Fault::ICloudAdd) {
-            self.tracks.borrow_mut().push(T { id: 5999, pid: track_pid(99), cloud: *b"kMat" });
+            self.tracks.borrow_mut().push(T { id: 5999, pid: track_pid(99), cloud: *b"kMat", artist: "A" });
+        }
+        if fault == Some(Fault::OtherDeviceDelete) {
+            self.tracks.borrow_mut().retain(|t| t.pid != track_pid(97));
         }
         match fault {
             Some(Fault::ErrorAfter) => Err(AppError::new(ErrorKind::Conflict, "Music refused a change.").with_detail("error -10000")),
@@ -430,7 +451,7 @@ impl Fake {
                     self.tracks.borrow_mut().retain(|t| t.pid != track);
                 }
                 if fault == Some(Fault::SwapsLibraryTrack) {
-                    self.tracks.borrow_mut().push(T { id: 5998, pid: track_pid(98), cloud: *b"kMat" });
+                    self.tracks.borrow_mut().push(T { id: 5998, pid: track_pid(98), cloud: *b"kMat", artist: "A" });
                 }
                 Ok(Desc::Null)
             }
@@ -495,12 +516,13 @@ type Between = Box<dyn Fn(&Fake)>;
 struct TestEnv {
     music: Fake,
     snapshot: Arc<MusicSnapshot>,
+    /// The Fake read again by [`Env::refresh`], once it was asked to be.
+    fresh: RefCell<Option<Arc<MusicSnapshot>>>,
     start: Instant,
     gate: Result<(), String>,
     backup: Result<Duration, String>,
     backups_asked: RefCell<Vec<Duration>>,
     paused: bool,
-    locked: HashSet<u64>,
     ages: RefCell<Vec<Duration>>,
     version: Option<MusicVersion>,
     /// Stop is pressed once this many events have been sent.
@@ -519,7 +541,14 @@ impl Env for TestEnv {
         &self.music
     }
     fn snapshot(&self) -> Arc<MusicSnapshot> {
-        Arc::clone(&self.snapshot)
+        self.fresh.borrow().clone().unwrap_or_else(|| Arc::clone(&self.snapshot))
+    }
+    fn refresh(&self) -> Result<(), String> {
+        *self.fresh.borrow_mut() = Some(Arc::new(self.music.snapshot()));
+        Ok(())
+    }
+    fn wait(&self, how_long: Duration) {
+        self.music.clock.set(self.music.clock.get() + how_long);
     }
     fn gate(&self, _identity: Option<&Identity>) -> Result<(), String> {
         self.gate.clone()
@@ -530,9 +559,6 @@ impl Env for TestEnv {
     }
     fn paused(&self) -> bool {
         self.paused || self.music.pause_after.get().is_some_and(|n| self.music.reads.get() >= n)
-    }
-    fn shrink_locked(&self, playlist: u64) -> bool {
-        self.locked.contains(&playlist)
     }
     fn now(&self) -> Instant {
         self.start + self.music.clock.get()
@@ -575,12 +601,12 @@ fn env_with(music: Fake) -> TestEnv {
     TestEnv {
         music,
         snapshot,
+        fresh: RefCell::new(None),
         start: Instant::now(),
         gate: Ok(()),
         backup: Ok(Duration::ZERO),
         backups_asked: RefCell::new(Vec::new()),
         paused: false,
-        locked: HashSet::new(),
         ages: RefCell::new(Vec::new()),
         version: Passed::default().0.into_iter().next(),
         stop_after: None,
@@ -619,7 +645,7 @@ fn request(env: &TestEnv, edit: MusicEdit) -> EditRequest {
         MusicEdit::CreatePlaylist { parent, .. } | MusicEdit::CreateFolder { parent, .. } => vec![Expected::of(&env.snapshot, *parent).unwrap()],
         other => other.touched().into_iter().map(|id| Expected::of(&env.snapshot, Some(id)).unwrap()).collect(),
     };
-    EditRequest { request: uuid::Uuid::new_v4().to_string(), edit, expected, confirmed: None }
+    EditRequest { request: uuid::Uuid::new_v4().to_string(), edit, expected, confirmed: None, purpose: Purpose::Window }
 }
 
 fn confirmed(mut request: EditRequest, count: u64) -> EditRequest {
@@ -881,12 +907,15 @@ fn a_track_icloud_does_not_know_yet_is_not_added() {
 }
 
 #[test]
-fn a_playlist_under_a_shrink_alert_is_read_only() {
-    let mut env = env();
-    env.locked.insert(HOUSE);
+fn a_playlist_held_by_a_shrink_alert_is_read_only() {
+    let env = env();
+    let mut store = link();
+    let alert = ShrinkAlert { id: HOUSE, name: "HOUSE".into(), before: 40, after: Some(3), never_shown: false };
+    store.hold_only([HOUSE], |_| "HOUSE".into(), &alert_reason(&alert));
+    assert!(store.suspended.is_none(), "a shrink by no edit rbxport sent holds the playlist only");
     let (_dir, journal) = journal();
-    let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::Rename { id: HOUSE, name: "x".into() }));
-    assert!(refused(&report).contains("lost many"));
+    let report = run(&env, &mut store, &journal, &request(&env, MusicEdit::Rename { id: HOUSE, name: "x".into() }));
+    assert!(refused(&report).contains("lost 37 entries"), "{report:?}");
 }
 
 #[test]
@@ -994,7 +1023,7 @@ fn a_shadow_begin_with_no_end_leaves_nothing_indeterminate() {
 }
 
 fn end(request: &str) -> JournalLine {
-    JournalLine::End { request: request.into(), outcome: EndOutcome::Completed, ended_at: String::new(), ms: 0, reads: 0 }
+    JournalLine::End { request: request.into(), outcome: EndOutcome::Completed, ended_at: String::new(), ms: 0, reads: 0, version_off: None }
 }
 
 fn begin(env: &TestEnv, request: &str, sends: bool) -> JournalLine {
@@ -1210,7 +1239,7 @@ fn through_source(desc: &Desc) -> bool {
 }
 
 #[test]
-fn a_ticked_playlist_that_shrinks_or_vanishes_raises_an_alert_until_it_recovers() {
+fn a_ticked_playlist_that_shrinks_or_vanishes_raises_an_alert_held_until_checked() {
     let before = library().snapshot();
     let mut after = before.clone_for_test();
     // Big loses 30 of 60; HOUSE (4) loses 1; Disco vanishes; Loose is not ticked here.
@@ -1222,14 +1251,8 @@ fn a_ticked_playlist_that_shrinks_or_vanishes_raises_an_alert_until_it_recovers(
     let ids: Vec<u64> = raised.iter().map(|a| a.id).collect();
     assert_eq!(ids, [DISCO, BIG]);
     assert_eq!(raised[0].after, None);
-    let mut open = Vec::new();
-    update_alerts(&mut open, raised, &after);
-    assert_eq!(open.len(), 2);
-    // Big comes back; Disco stays gone.
-    let mut recovered = after.clone_for_test();
-    recovered.playlists[5].items = before.playlists[6].items.clone();
-    update_alerts(&mut open, Vec::new(), &recovered);
-    assert_eq!(open.iter().map(|a| a.id).collect::<Vec<_>>(), [DISCO]);
+    assert_eq!(alert_reason(&raised[0]), "it is gone from Music.");
+    assert_eq!(alert_reason(&raised[1]), "it lost 30 entries in Music (60 before).");
     // A small playlist losing more than half alerts too.
     assert!(shrank(4, 1) && !shrank(4, 2) && !shrank(100, 80) && shrank(100, 79) && shrank(1000, 899));
 }
@@ -1428,7 +1451,7 @@ fn entries_of(env: &TestEnv, id: i64) -> Vec<u64> {
 fn not_sent_for(store: &LinkStore, edit: &MusicEdit) -> Option<String> {
     let env = self::env();
     let version = env.version.clone();
-    not_sent(edit, store, &env.snapshot, version.as_ref(), true, &|id| hex(id))
+    not_sent(edit, store, &env.snapshot, version.as_ref(), true, &Purpose::Window, &|id| hex(id)).map(|n| n.reason)
 }
 
 #[test]
@@ -1470,7 +1493,7 @@ fn the_send_decision_table() {
     // (iv) The version, (v) the library, (vi) the suspension.
     let env = self::env();
     let edit = append(HOUSE);
-    let decide = |store: &LinkStore, version: Option<MusicVersion>, gate: bool| not_sent(&edit, store, &env.snapshot, version.as_ref(), gate, &|id| hex(id));
+    let decide = |store: &LinkStore, version: Option<MusicVersion>, gate: bool| not_sent(&edit, store, &env.snapshot, version.as_ref(), gate, &Purpose::Window, &|id| hex(id)).map(|n| n.reason);
     let passed = env.version.clone();
     assert_eq!(decide(&all, passed.clone(), true), None);
     let newer = Some(MusicVersion { music: "1.6".into(), os: "25A1".into() });
@@ -1488,7 +1511,7 @@ fn an_edit_sends_only_when_decided_and_says_why_not_otherwise() {
     let env = self::env();
     let (report, _dir, journal) = send(&env, &mut link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
     match &report.verdict {
-        Verdict::Checked { sound: true, not_sent } => assert!(not_sent.contains("Send edits is off for \"HOUSE\""), "{not_sent}"),
+        Verdict::Checked { sound: true, not_sent, check_first: false } => assert!(not_sent.contains("Send edits is off for \"HOUSE\""), "{not_sent}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(env.music.sends.get(), 0);
@@ -1619,7 +1642,7 @@ fn a_move_into_a_folder_a_rename_and_an_append_pass() {
     let progress = env.progress.borrow();
     assert_eq!(progress.iter().map(|(d, t, _)| (*d, *t)).collect::<Vec<_>>(), [(1, 2), (2, 2)]);
     let expect = progress[1].2.clone().unwrap();
-    assert_eq!((expect.playlist, expect.before, expect.after, expect.added.len()), (DISCO, 1, 3, 2));
+    assert_eq!((expect.playlist, expect.before, expect.after), (DISCO, 1, 3));
 }
 
 // -------- injected faults: each is indeterminate (§9.13 item 4c)
@@ -1728,16 +1751,22 @@ fn a_remove_that_deletes_the_library_track_is_caught_after_the_first_event() {
         let (report, _dir, _j) = send(&env, &mut store, edit);
         let reason = assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
         assert!(reason.contains("202611141200"), "{reason}");
-        if fault == Fault::DeletesLibraryTrack {
-            // Fewer tracks alone could be another device's delete: held, and
-            // suspended, but the version stays.
-            assert!(reason.contains("1 track fewer"), "{reason}");
-            assert_eq!(store.passed, Passed::default());
-        } else {
-            assert!(reason.contains("no longer in your library"), "{reason}");
-            assert_eq!(store.passed.0, [], "this Music version must pass the canary again");
-        }
+        // The removed track is gone, whether or not the count shows it:
+        // this Music version must pass the canary again.
+        assert!(reason.contains("no longer in your library"), "{reason}");
+        assert_eq!(store.passed.0, []);
     }
+    // Fewer tracks alone could be another device's delete: held, and
+    // suspended, but the version stays.
+    let env = self::env();
+    let mut store = sending_link();
+    env.music.tracks.borrow_mut().push(T { id: 5997, pid: track_pid(97), cloud: *b"kMat", artist: "A" });
+    let edit = MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 1, track: track_pid(2) }] };
+    env.music.fault.set(Some((1, Fault::OtherDeviceDelete)));
+    let (report, _dir, _j) = send(&env, &mut store, edit);
+    let reason = assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+    assert!(reason.contains("1 track fewer"), "{reason}");
+    assert_eq!(store.passed, Passed::default());
 }
 
 #[test]
@@ -1873,7 +1902,7 @@ fn an_unfinished_or_unreadable_journal_suspends_sending_at_start() {
     // A cut-off edit closed when the person checked Music holds no more.
     let (_dir, journal) = self::journal();
     journal.write(&begin(&env, "cut", true)).unwrap();
-    journal.write(&JournalLine::End { request: "cut".into(), outcome: EndOutcome::CutOff, ended_at: String::new(), ms: 0, reads: 0 }).unwrap();
+    journal.write(&JournalLine::End { request: "cut".into(), outcome: EndOutcome::CutOff, ended_at: String::new(), ms: 0, reads: 0, version_off: None }).unwrap();
     assert!(!app::suspend_at_start(&mut sending_link(), &journal));
 }
 
@@ -1965,7 +1994,7 @@ fn counts(sizes: &[(u64, usize)]) -> MusicSnapshot {
 }
 
 fn expecting(before: u64, after: u64, at: Instant) -> Vec<Expectation> {
-    vec![Expectation { playlist: HOUSE, before, after, added: vec![], at }]
+    vec![Expectation { playlist: HOUSE, before, after, at }]
 }
 
 #[test]
@@ -2088,4 +2117,606 @@ fn an_indeterminate_edit_holds_again_at_start_until_checked() {
     journal.write(&JournalLine::Checked { at: String::new() }).unwrap();
     let mut store = sending_link();
     assert!(!app::suspend_at_start(&mut store, &journal));
+}
+
+// ---------------------------------------------------------------- undo (§9.3, P4b-2)
+
+/// Sends `edit` and answers what it did, for Undo.
+fn sent(env: &TestEnv, store: &mut LinkStore, edit: MusicEdit) -> Recorded {
+    let (report, _dir, _j) = send(env, store, edit);
+    assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    report.applied.expect("a sent edit records what it did")
+}
+
+/// Runs the inverse of `done` against Music as it is now.
+fn undo(env: &TestEnv, store: &mut LinkStore, done: &Recorded) -> (Report, tempfile::TempDir) {
+    env.refresh().unwrap();
+    let request = done.inverse(&env.snapshot()).expect("an inverse");
+    let (dir, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    let report = run(env, store, &journal, &request);
+    assert!(!env.music.sent_unjournalled.get(), "an event reached Music before its journal line");
+    (report, dir)
+}
+
+fn refused_check(report: &Report) -> &str {
+    report.checks.last().map_or("", |c| c.name.as_ref())
+}
+
+#[test]
+fn undo_of_an_append_removes_exactly_the_entries_it_added_and_redo_adds_them_again() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(2)] });
+    let Recorded::Added { added, entries, .. } = &done else { panic!("{done:?}") };
+    assert_eq!((added.len(), entries.len()), (2, 6));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
+    // The undo's own record is what Redo undoes: it appends them again.
+    let undone = report.applied.unwrap();
+    assert!(matches!(&undone, Recorded::Removed { removed, .. } if removed.iter().map(|(_, t)| *t).eq([track_pid(7), track_pid(2)])));
+    let (report, _d) = undo(&env, &mut store, &undone);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2, 7, 2].map(track_pid));
+}
+
+#[test]
+fn undo_of_an_append_is_refused_and_dropped_once_the_playlist_changed() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    // An iPhone add since, even one that keeps the added entry last but one.
+    env.music.playlists.borrow_mut()[1].entries.push((9999, track_pid(9)));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(refused(&report).contains("changed"), "{report:?}");
+    assert!(report.stale, "Music no longer holds what it undoes");
+    assert_eq!(env.music.sends.get(), 1, "nothing more was sent");
+    // The same entries with other ids (iCloud rewrote the playlist) are not
+    // the entries rbxport added either.
+    let env = self::env();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    env.music.playlists.borrow_mut()[1].entries.last_mut().unwrap().0 = 4242;
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!((refused_check(&report), report.stale), ("precondition", true), "{report:?}");
+}
+
+#[test]
+fn undo_of_a_remove_appends_the_tracks_at_the_end_in_order() {
+    let env = self::env();
+    let mut store = sending_link();
+    let entries = vec![Entry { position: 0, track: track_pid(1) }, Entry { position: 2, track: track_pid(3) }];
+    let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
+    assert_eq!(entries_of(&env, 101), [2, 2].map(track_pid));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [2, 2, 1, 3].map(track_pid), "re-added at the end (Q2), in the playlist's old order");
+    // Refused once the playlist changed meanwhile.
+    let env = self::env();
+    let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 0, track: track_pid(1) }] });
+    env.music.playlists.borrow_mut()[1].entries.remove(0);
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(report.stale && env.music.sends.get() == 1, "{report:?}");
+}
+
+#[test]
+fn undo_of_a_rename_and_a_move_puts_them_back_and_is_refused_when_changed_since() {
+    let env = self::env();
+    let mut store = sending_link();
+    let renamed = sent(&env, &mut store, MusicEdit::Rename { id: DISCO, name: "Funk".into() });
+    let moved = sent(&env, &mut store, MusicEdit::Move { id: HOUSE, into: EMPTYDIR });
+    let (report, _d) = undo(&env, &mut store, &moved);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert_eq!(env.music.playlist(101).unwrap().parent, Some(DJ));
+    let (report, _d) = undo(&env, &mut store, &renamed);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert_eq!(env.music.playlist(102).unwrap().name, "Disco");
+    // Renamed again in Music since: the undo waits for nothing and is dropped.
+    let env = self::env();
+    let renamed = sent(&env, &mut store, MusicEdit::Rename { id: DISCO, name: "Funk".into() });
+    env.refresh().unwrap();
+    let request = renamed.inverse(&env.snapshot()).unwrap();
+    env.music.playlists.borrow_mut()[2].name = "Soul".into();
+    let (_d, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(report.stale, "{report:?}");
+    // A read that does not show the edit cannot build its inverse (the app
+    // reads again first, so it is no longer there).
+    let env = self::env();
+    let renamed = sent(&env, &mut store, MusicEdit::Rename { id: DISCO, name: "Funk".into() });
+    assert!(renamed.inverse(&env.snapshot).unwrap_err().contains("no longer shows"));
+    // A move from the top level is not undoable yet: not recorded.
+    let env = self::env();
+    let (report, _d, _j) = send(&env, &mut store, MusicEdit::Move { id: LOOSE, into: EMPTYDIR });
+    assert!(matches!(report.verdict, Verdict::Sent { .. }) && report.applied.is_none());
+}
+
+#[test]
+fn undo_of_a_create_deletes_only_that_empty_playlist_and_redo_makes_it_again() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    let Recorded::Created { id: made, .. } = done else { panic!() };
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert!(env.music.playlists.borrow().iter().all(|p| p.pid != made), "deleted");
+    assert_eq!(env.music.playlists.borrow().len(), 7, "nothing else went");
+    // Redo makes it again, under a new persistent ID the history remaps to.
+    let undone = report.applied.unwrap();
+    let (report, _d) = undo(&env, &mut store, &undone);
+    let again = report.applied.unwrap();
+    let (old, new) = again.remade(&undone).unwrap();
+    assert_eq!(old, made);
+    assert!(store.created.contains(&new));
+    let mut appended = Recorded::Added { playlist: made, added: vec![1], entries: vec![(1, track_pid(1))] };
+    appended.remap(old, new);
+    assert!(matches!(appended, Recorded::Added { playlist, .. } if playlist == new));
+}
+
+#[test]
+fn undo_of_a_create_is_refused_once_it_holds_anything_or_was_not_rbxports() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    let Recorded::Created { id: made, .. } = done.clone() else { panic!() };
+    env.refresh().unwrap();
+    let request = done.inverse(&env.snapshot()).unwrap();
+    // A song added to it in Music since.
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == made).unwrap().entries.push((7777, track_pid(1)));
+    let (_d, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(report.stale, "{report:?}");
+    assert!(env.music.playlists.borrow().iter().any(|p| p.pid == made), "never deleted");
+    assert_eq!(env.music.sends.get(), 1);
+    // A history entry naming a playlist rbxport did not make (stale or
+    // forged): Empty is empty, but never deleted.
+    let forged = Recorded::Created { id: EMPTYDIR, parent: Some(DJ), name: "Empty".into(), folder: true };
+    let request = forged.inverse(&env.snapshot()).unwrap();
+    let report = run(&env, &mut store, &journal, &request);
+    assert_eq!(refused_check(&report), "precondition", "{report:?}");
+    assert!(env.music.playlist(105).is_some());
+    // A window request can never claim to be an undo: the purpose is not read.
+    let json = serde_json::json!({"request": "r", "edit": {"kind": "deleteFolder", "id": "00000000000000D2"}, "expected": [], "purpose": "undo"});
+    assert_eq!(serde_json::from_value::<EditRequest>(json).unwrap().purpose, Purpose::Window);
+    // Deleting from the window still runs in shadow, the switch on or not.
+    let mut request = request;
+    request.purpose = Purpose::Window;
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("deleting")), "{report:?}");
+}
+
+#[test]
+fn an_undo_is_sent_or_refused_never_run_in_shadow_and_its_entry_is_kept() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    // Send edits turned off for it since.
+    let mut off = LinkStore { send: [LOOSE].into_iter().collect(), ..store.clone() };
+    let (report, _d) = undo(&env, &mut off, &done);
+    assert!(refused(&report).contains("Send edits is off"), "{report:?}");
+    assert!(!report.stale);
+    // On hold.
+    let mut held = store.clone();
+    held.hold([HOUSE], |_| "HOUSE".into(), "r");
+    let (report, _d) = undo(&env, &mut held, &done);
+    assert!(refused(&report).contains("on hold") && !report.stale, "{report:?}");
+    assert_eq!(env.music.sends.get(), 1, "nothing sent");
+}
+
+#[test]
+fn undo_of_a_partial_edit_takes_back_what_was_applied() {
+    let mut env = self::env();
+    env.stop_after = Some(2);
+    let mut store = sending_link();
+    let tracks = [6, 7, 8, 9].map(track_pid).to_vec();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks });
+    assert!(matches!(report.verdict, Verdict::Stopped { done: 2, .. }), "{report:?}");
+    let done = report.applied.unwrap();
+    assert!(matches!(&done, Recorded::Added { added, .. } if added.len() == 2));
+    env.stop_after = None;
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 102), [track_pid(4)]);
+    // An undo that itself stops partway leaves the rest to undo.
+    let left = done.left_after(&Recorded::Removed { playlist: DISCO, removed: vec![(8001, track_pid(7))], entries: vec![(2000, track_pid(4)), (8000, track_pid(6))] });
+    assert_eq!(left, Some(Recorded::Added { playlist: DISCO, added: vec![8000], entries: vec![(2000, track_pid(4)), (8000, track_pid(6))] }));
+    let removed = Recorded::Removed { playlist: DISCO, removed: vec![(1, track_pid(1)), (2, track_pid(2))], entries: vec![] };
+    let back_one = Recorded::Added { playlist: DISCO, added: vec![9], entries: vec![(9, track_pid(1))] };
+    assert_eq!(removed.left_after(&back_one), Some(Recorded::Removed { playlist: DISCO, removed: vec![(2, track_pid(2))], entries: vec![(9, track_pid(1))] }));
+}
+
+#[test]
+fn music_undo_and_redo_order_with_rekordbox_entries_and_neither_clears_the_other() {
+    use crate::state::{EditHistory, LibraryEdit};
+    let music = |n: u64| Recorded::Renamed { id: n, from: "a".into(), to: "b".into() };
+    let mut history = EditHistory::default();
+    history.record(LibraryEdit::Track(Vec::new()), "Track Edit");
+    history.record_music("Rename (iTunes)".into(), music(1));
+    // The Music edit is newer: Undo offers it first.
+    assert_eq!(history.next_label(true).as_deref(), Some("Rename (iTunes)"));
+    let entry = history.music_next(true).unwrap();
+    history.take_music(true, entry.seq);
+    history.push_music(false, entry.label.clone(), music(2));
+    // Then the library's: the step_history path, re-stamped onto Redo.
+    assert!(history.music_next(true).is_none());
+    assert_eq!(history.next_label(true).as_deref(), Some("Track Edit"));
+    let library = history.drop_next(true).unwrap();
+    history.push_library(false, library);
+    // Redo takes the last undone first: the library entry.
+    assert!(history.music_next(false).is_none());
+    assert_eq!(history.next_label(false).as_deref(), Some("Track Edit"));
+    // A library edit ends the library's Redo only; a Music edit Music's only.
+    history.record(LibraryEdit::Track(Vec::new()), "Track Edit");
+    assert_eq!(history.redo.len(), 0);
+    assert_eq!(history.music_redo.len(), 1);
+    history.push_library(false, history.undo.last().cloned().unwrap());
+    history.record_music("Rename (iTunes)".into(), music(3));
+    assert_eq!((history.redo.len(), history.music_redo.len()), (1, 0));
+    // Clearing the library's history (a reload, a permanent edit) keeps Music's.
+    history.clear();
+    assert!(history.can(true) && history.music_next(true).is_some());
+    // A playlist made again is remapped in every Music entry.
+    history.push_music(false, "x".into(), Recorded::Added { playlist: 7, added: vec![], entries: vec![] });
+    history.remap_music(7, 8);
+    assert!(matches!(history.music_redo[0].record, Recorded::Added { playlist: 8, .. }));
+}
+
+// ---------------------------------------------------------------- shrink detection (P4b-2 item 2)
+
+#[test]
+fn a_loss_while_rbxport_was_closed_alerts_at_the_first_read() {
+    let ticked: HashSet<u64> = [HOUSE, BIG].into_iter().collect();
+    let saved = counts_of(&counts(&[(HOUSE, 40), (BIG, 60), (LOOSE, 9)]), &ticked);
+    assert_eq!(saved.len(), 2, "ticked plain playlists only");
+    // Saved and loaded with the store, then judged at the next start.
+    let dir = tempfile::tempdir().unwrap();
+    LinkStore { counts: saved, ..link() }.save(dir.path()).unwrap();
+    let loaded = LinkStore::load(dir.path()).unwrap().unwrap();
+    let raised = baseline_alerts(&loaded.counts, &counts(&[(HOUSE, 3), (LOOSE, 9)]));
+    assert_eq!(raised.iter().map(|a| (a.id, a.after)).collect::<Vec<_>>(), [(HOUSE, Some(3)), (BIG, None)]);
+    // Nothing lost: nothing raised.
+    assert_eq!(baseline_alerts(&loaded.counts, &counts(&[(HOUSE, 41), (BIG, 60)])), []);
+    // A sent edit moves the saved count with it, so the next start does
+    // not take an edit rbxport sent for a loss.
+    let env = self::env();
+    let mut store = LinkStore { counts: [(BIG, 60)].into_iter().collect(), ..sending_link() };
+    let entries: Vec<Entry> = (0..40).map(|i| Entry { position: i, track: track_pid(u64::from((i + 1) % 5 + 1)) }).collect();
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    let report = run(&env, &mut store, &journal, &confirmed(request(&env, MusicEdit::Remove { playlist: BIG, entries }), 40));
+    assert_eq!(report.verdict, Verdict::Sent { events: 40 }, "{report:?}");
+    assert_eq!(store.counts.get(&BIG), Some(&20));
+}
+
+#[test]
+fn a_forced_re_read_after_a_truncation_finds_the_entries_icloud_dropped() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks: [6, 7, 8].map(track_pid).to_vec() });
+    let Recorded::Added { added, .. } = &done else { panic!() };
+    let ticked = store.ticked(&env.music.snapshot());
+    assert_eq!(missing_added(&env.music, ticked.clone(), DISCO, added).unwrap(), Vec::<i64>::new());
+    // iCloud cuts the playlist back by one: too small for `shrank`, found by id.
+    env.music.playlists.borrow_mut()[2].entries.pop();
+    assert_eq!(missing_added(&env.music, ticked.clone(), DISCO, added).unwrap(), [added[2]]);
+    // Cut to nothing: read as empty, not as the two reads disagreeing.
+    env.music.playlists.borrow_mut()[2].entries.clear();
+    assert_eq!(missing_added(&env.music, ticked, DISCO, added).unwrap().len(), 3);
+    // An undo that removed them takes them out of the re-reads.
+    let mut open = Vec::new();
+    merge_reread(&mut open, &done, Instant::now());
+    assert_eq!(open.len(), 1);
+    let removed = Recorded::Removed { playlist: DISCO, removed: added.iter().map(|e| (*e, track_pid(6))).collect(), entries: vec![] };
+    merge_reread(&mut open, &removed, Instant::now());
+    assert_eq!(open, []);
+    // Each alert's hold reason says what happened.
+    let never = ShrinkAlert { id: HOUSE, name: "HOUSE".into(), before: 25, after: Some(10), never_shown: true };
+    assert_eq!(alert_reason(&never), "Music shows 10 entries where an edit rbxport sent left 25.");
+}
+
+// ---------------------------------------------------------------- the canary (P4b-2 item 3)
+
+const SANDBOX_DIR: u64 = 0xD5;
+const DUMMY: u64 = 0x7050;
+
+/// The library with the sandbox folder and a dummy track by its artist.
+fn sandboxed() -> Fake {
+    let music = library();
+    music.playlists.borrow_mut().push(P {
+        id: 110,
+        pid: SANDBOX_DIR,
+        name: SANDBOX.into(),
+        parent: None,
+        class: FOLDER_PLAYLIST,
+        special: SPECIAL_FOLDER,
+        smart: false,
+        entries: vec![],
+    });
+    music.tracks.borrow_mut().push(T { id: 5050, pid: DUMMY, cloud: *b"kUpl", artist: SANDBOX });
+    music
+}
+
+fn new_version() -> MusicVersion {
+    MusicVersion { music: "1.5.7".into(), os: "24G517".into() }
+}
+
+/// An env on Music 1.5.7, which has not passed, and a set-up sandbox.
+fn canary_env() -> (TestEnv, LinkStore) {
+    let mut env = env_with(sandboxed());
+    env.version = Some(new_version());
+    let mut store = sending_link();
+    let proposal = propose_sandbox(&env).unwrap();
+    assert_eq!((proposal.folder, proposal.track), (SANDBOX_DIR, DUMMY));
+    set_up_sandbox(&env, &mut store, proposal.folder, proposal.track).unwrap();
+    assert!(store.ticks.contains(&SANDBOX_DIR), "ticked, so the firewall admits it");
+    (env, store)
+}
+
+#[test]
+fn the_canary_makes_its_playlist_then_adds_removes_and_renames_and_passes_the_version() {
+    let (env, mut store) = canary_env();
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    // Before: an edit on the new version is checked, not sent.
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    assert!(matches!(&report.verdict, Verdict::Checked { check_first: true, not_sent, .. } if not_sent.starts_with("check first")), "{report:?}");
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    assert_eq!(canary(&env, &mut store, &journal), Ok(new_version()));
+    assert!(store.passed.0.contains(&new_version()));
+    // Create, Append, Remove, Rename, Rename back: each one event, sent.
+    assert_eq!(env.music.sends.get(), 5);
+    let made = store.canary.as_ref().unwrap().playlist.unwrap();
+    let canary_list = env.music.playlists.borrow().iter().find(|p| p.pid == made).cloned().unwrap();
+    assert_eq!((canary_list.name.as_str(), canary_list.parent, canary_list.entries.len()), (CANARY, Some(SANDBOX_DIR), 0));
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+    assert!(lines(&journal).iter().any(|l| matches!(l, JournalLine::Canary { passed: true, .. })));
+    // A second run reuses the playlist.
+    assert_eq!(canary(&env, &mut store, &journal), Ok(new_version()));
+    assert_eq!(env.music.sends.get(), 9);
+    // Now an edit is sent.
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+}
+
+#[test]
+fn a_canary_that_fails_holds_its_playlist_and_leaves_the_version_unpassed() {
+    let (env, mut store) = canary_env();
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    // Music deletes the dummy from the library on its Remove (send 3).
+    env.music.fault.set(Some((3, Fault::DeletesLibraryTrack)));
+    let why = canary(&env, &mut store, &journal).unwrap_err();
+    assert!(why.contains("no longer in your library"), "{why}");
+    assert!(!store.passed.0.contains(&new_version()));
+    let made = store.canary.as_ref().unwrap().playlist.unwrap();
+    assert_eq!(store.holds.iter().map(|h| h.id).collect::<Vec<_>>(), [made]);
+    assert!(store.suspended.is_some());
+    assert_eq!(env.music.sends.get(), 3, "nothing after the failed event");
+    assert!(lines(&journal).iter().any(|l| matches!(l, JournalLine::Canary { passed: false, .. })));
+    // A failure after the add was sent (the rename goes elsewhere) is kind (c) too.
+    let (env, mut store) = canary_env();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    env.music.fault.set(Some((4, Fault::RenameOther)));
+    assert!(canary(&env, &mut store, &journal).is_err());
+    assert!(store.suspended.is_some() && !store.passed.0.contains(&new_version()));
+}
+
+#[test]
+fn the_canary_refuses_a_missing_or_changed_sandbox_and_asks_for_it_again() {
+    // Missing.
+    let (env, mut store) = canary_env();
+    env.music.playlists.borrow_mut().retain(|p| p.pid != SANDBOX_DIR);
+    env.refresh().unwrap();
+    let (_d, journal) = self::journal();
+    assert!(canary(&env, &mut store, &journal).unwrap_err().contains("Set it up again"));
+    assert!(store.canary.is_none(), "the next check asks for the sandbox again");
+    assert_eq!(env.music.sends.get(), 0);
+    // Another folder of that name, with another persistent ID.
+    let (env, mut store) = canary_env();
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == SANDBOX_DIR).unwrap().pid = 0xD6;
+    env.refresh().unwrap();
+    assert!(canary(&env, &mut store, &journal).unwrap_err().contains("Set it up again"));
+    assert_eq!(env.music.sends.get(), 0);
+    // The dummy track gone, or no longer by the sandbox artist.
+    let (env, mut store) = canary_env();
+    env.music.tracks.borrow_mut().iter_mut().find(|t| t.pid == DUMMY).unwrap().artist = "Someone";
+    assert!(canary(&env, &mut store, &journal).is_err());
+    assert_eq!(env.music.sends.get(), 0);
+    // No sandbox at all: nothing to propose.
+    let env = self::env();
+    assert!(propose_sandbox(&env).unwrap_err().contains(SANDBOX));
+}
+
+#[test]
+fn the_canary_refuses_a_playlist_holding_a_foreign_track() {
+    let (env, mut store) = canary_env();
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    assert!(canary(&env, &mut store, &journal).is_ok());
+    let made = store.canary.as_ref().unwrap().playlist.unwrap();
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == made).unwrap().entries.push((7000, track_pid(1)));
+    let sends = env.music.sends.get();
+    let why = canary(&env, &mut store, &journal).unwrap_err();
+    assert!(why.contains("other than the check's own"), "{why}");
+    assert_eq!(env.music.sends.get(), sends, "nothing sent");
+    assert!(store.holds.is_empty(), "refused before anything was sent: no hold");
+}
+
+#[test]
+fn the_canary_exception_covers_only_its_own_playlist() {
+    let (env, store) = canary_env();
+    let version = Some(new_version());
+    let decide = |edit: &MusicEdit, purpose: &Purpose| not_sent(edit, &store, &env.snapshot(), version.as_ref(), true, purpose, &|id| hex(id)).map(|n| n.reason);
+    // The canary's Create in the sandbox needs no switch and no passed version.
+    let create = MusicEdit::CreatePlaylist { parent: Some(SANDBOX_DIR), name: CANARY.into() };
+    assert_eq!(decide(&create, &Purpose::Canary), None);
+    // From the window, the same edit is not sent.
+    assert!(decide(&create, &Purpose::Window).unwrap().contains("Send edits is off"));
+    // The canary may not touch anything else.
+    let elsewhere = MusicEdit::Append { playlist: HOUSE, tracks: vec![DUMMY] };
+    assert!(decide(&elsewhere, &Purpose::Canary).unwrap().contains("only its own"));
+    // A suspension still stops it.
+    let mut suspended = store.clone();
+    suspended.hold([], hex, "r");
+    assert!(not_sent(&create, &suspended, &env.snapshot(), version.as_ref(), true, &Purpose::Canary, &|id| hex(id)).unwrap().reason.contains("suspended"));
+}
+
+// ---------------------------------------------------------------- the journal and the version (round-2 notes)
+
+#[test]
+fn a_version_taken_off_stays_off_at_start_until_a_canary_passes_it() {
+    let env = faulty(Fault::DeletesLibraryTrack, 1);
+    let mut copy = sending_link();
+    let (report, _dir, journal) = send(&env, &mut copy, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 0, track: track_pid(1) }] });
+    assert!(matches!(report.verdict, Verdict::Indeterminate { .. }));
+    let version = Passed::default().0[0].clone();
+    assert!(matches!(lines(&journal).last(), Some(JournalLine::End { version_off: Some(v), .. }) if *v == version));
+    // The settings were never saved: the next start takes it off again.
+    let mut store = sending_link();
+    app::suspend_at_start(&mut store, &journal);
+    assert!(!store.passed.0.contains(&version));
+    // A canary pass on that version later brings it back.
+    journal.write(&JournalLine::Canary { at: String::new(), version: version.clone(), passed: true, reason: None }).unwrap();
+    assert_eq!(journal.state().unwrap().versions_off, []);
+    // The Sent line says the removed track was checked in the library.
+    assert!(lines(&journal).iter().any(|l| matches!(l, JournalLine::Sent { removed_in_library: Some(true), .. })));
+}
+
+#[test]
+fn ive_checked_it_closes_cut_off_edits_then_clears_holds() {
+    let env = self::env();
+    let (_dir, journal) = self::journal();
+    journal.write(&begin(&env, "cut", true)).unwrap();
+    let mut store = sending_link();
+    assert!(app::suspend_at_start(&mut store, &journal));
+    app::clear_holds(&journal, &mut store).unwrap();
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+    let tail: Vec<&'static str> = lines(&journal).iter().rev().take(2).map(|l| match l {
+        JournalLine::End { outcome: EndOutcome::CutOff, .. } => "cutOff",
+        JournalLine::Checked { .. } => "checked",
+        _ => "other",
+    }).collect();
+    assert_eq!(tail, ["checked", "cutOff"]);
+    assert!(!app::suspend_at_start(&mut sending_link(), &journal));
+    // Refused, changing nothing, while the journal can't be read.
+    std::fs::write(journal.path(), "{\"line\":\"what\"}\n{\"line\":\"checked\",\"at\":\"\"}\n").unwrap();
+    let mut held = sending_link();
+    held.hold([HOUSE], |_| "HOUSE".into(), "r");
+    assert!(app::clear_holds(&journal, &mut held).is_err());
+    assert_eq!(held.holds.len(), 1);
+}
+
+// -------- what becomes of a history entry (review round 1)
+
+fn history_with(record: Recorded) -> (crate::state::EditHistory, crate::state::MusicEntry) {
+    let mut history = crate::state::EditHistory::default();
+    history.record(crate::state::LibraryEdit::Track(Vec::new()), "Track Edit");
+    history.record_music("Rename HOUSE (iTunes)".into(), record);
+    let entry = history.music_next(true).unwrap();
+    (history, entry)
+}
+
+#[test]
+fn an_undo_that_can_no_longer_be_built_leaves_the_history_and_unblocks_older_ones() {
+    // Renamed again on the iPhone since (Funky → Funk → Disco): the inverse
+    // cannot be built.
+    let env = self::env();
+    let renamed = Recorded::Renamed { id: DISCO, from: "Funky".into(), to: "Funk".into() };
+    let why = renamed.inverse(&env.snapshot).unwrap_err();
+    assert!(!renamed.not_shown_yet(&env.snapshot), "named neither as before nor as after");
+    let (mut history, entry) = history_with(renamed);
+    let said = settle(&mut history, true, &entry, Err(Unbuilt { why: &why, may_pass: false })).unwrap_err();
+    assert!(said.contains("taken out of Undo"), "{said}");
+    // The rekordbox edit under it can be undone again.
+    assert!(history.music_next(true).is_none());
+    assert_eq!(history.next_label(true).as_deref(), Some("Track Edit"));
+}
+
+#[test]
+fn a_quick_undo_while_itunes_library_lags_is_kept_to_try_again() {
+    let env = self::env();
+    let mut store = sending_link();
+    // A Create, and a rename, that the read does not show yet.
+    let made = sent(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    let renamed = sent(&env, &mut store, MusicEdit::Rename { id: HOUSE, name: "House 24".into() });
+    for done in [&made, &renamed] {
+        let why = done.inverse(&env.snapshot).unwrap_err();
+        assert!(done.not_shown_yet(&env.snapshot), "{done:?}");
+        let (mut history, entry) = history_with(done.clone());
+        let said = settle(&mut history, true, &entry, Err(Unbuilt { why: &why, may_pass: true })).unwrap_err();
+        assert!(said.contains("Try again in a moment"), "{said}");
+        assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq), "kept");
+    }
+    // Once the read shows it, the undo is built.
+    env.refresh().unwrap();
+    assert!(!made.not_shown_yet(&env.snapshot()) && made.inverse(&env.snapshot()).is_ok());
+    // A Move shows its old folder until read; a Redo of a delete, its old ID.
+    let moved = Recorded::Moved { id: HOUSE, from: DJ, to: EMPTYDIR };
+    assert!(moved.not_shown_yet(&env.music.snapshot()));
+    let deleted = Recorded::Deleted { id: DISCO, parent: Some(DJ), name: "Disco".into(), folder: false };
+    assert!(deleted.not_shown_yet(&env.music.snapshot()));
+}
+
+#[test]
+fn a_refused_undo_is_kept_or_dropped_by_why_and_a_sent_one_moves_to_redo() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    // Kept: sending off for it.
+    let (mut history, entry) = history_with(done.clone());
+    let mut off = LinkStore { send: [LOOSE].into_iter().collect(), ..store.clone() };
+    let (report, _d) = undo(&env, &mut off, &done);
+    assert!(settle(&mut history, true, &entry, Ok(&report)).is_err());
+    assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq));
+    // Sent: on Redo as what the undo did.
+    let (report, _d) = undo(&env, &mut store, &done);
+    let note = settle(&mut history, true, &entry, Ok(&report)).unwrap();
+    assert!(note.starts_with("Undone in Music"), "{note}");
+    assert!(history.music_next(true).is_none());
+    assert!(matches!(history.music_next(false).map(|e| e.record), Some(Recorded::Removed { .. })));
+    // A second run of the same, stale entry finds it gone: nothing moves.
+    let before = (history.music_undo.len(), history.music_redo.len());
+    history.take_music(true, entry.seq);
+    assert_eq!((history.music_undo.len(), history.music_redo.len()), before);
+    // Dropped: the playlist changed since.
+    let env = self::env();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
+    env.music.playlists.borrow_mut()[1].entries.push((9999, track_pid(9)));
+    let (mut history, entry) = history_with(done.clone());
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(settle(&mut history, true, &entry, Ok(&report)).is_err());
+    assert!(history.music_next(true).is_none());
+}
+
+#[test]
+fn an_undo_stopped_partway_leaves_the_rest_on_undo_and_the_part_on_redo() {
+    let mut env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks: [6, 7, 8].map(track_pid).to_vec() });
+    let (mut history, entry) = history_with(done.clone());
+    env.stop_after = Some(4);
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(matches!(report.verdict, Verdict::Stopped { done: 1, .. }), "{report:?}");
+    assert!(settle(&mut history, true, &entry, Ok(&report)).unwrap_err().contains("stopped after 1 of 3"));
+    assert!(matches!(history.music_next(true).map(|e| e.record), Some(Recorded::Added { added, .. }) if added.len() == 2));
+    assert!(matches!(history.music_next(false).map(|e| e.record), Some(Recorded::Removed { removed, .. }) if removed.len() == 1));
+}
+
+#[test]
+fn a_canary_stopped_before_its_rename_back_puts_the_name_back_first() {
+    let (env, mut store) = canary_env();
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    assert!(canary(&env, &mut store, &journal).is_ok());
+    let made = store.canary.as_ref().unwrap().playlist.unwrap();
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == made).unwrap().name = "rbxport canary (checking)".into();
+    assert!(canary(&env, &mut store, &journal).is_ok());
+    assert_eq!(env.music.playlists.borrow().iter().find(|p| p.pid == made).unwrap().name, CANARY);
+    // A refusal before anything was sent holds nothing.
+    let mut paused = env_with(sandboxed());
+    paused.version = Some(new_version());
+    paused.paused = true;
+    let mut store = store.clone();
+    assert!(canary(&paused, &mut store, &journal).is_err());
+    assert!(store.holds.is_empty() && store.suspended.is_none());
 }

@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 const link = (over: Partial<MusicLinkState>): MusicLinkState => ({
-  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, alerts: [], journal: "/j", ...over,
+  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", ...over,
 });
 const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label) ?? null;
 const noop = () => {};
