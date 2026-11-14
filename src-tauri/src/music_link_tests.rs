@@ -48,6 +48,10 @@ enum Fault {
     CreateAtTop,
     /// A Create makes two.
     CreateTwice,
+    /// While the event is sent, another playlist (Loose) goes elsewhere.
+    PlaylistGone,
+    /// While the event is sent, a playlist is made elsewhere.
+    PlaylistAdded,
     /// A Rename renames Disco instead.
     RenameOther,
     /// The change is applied, then answered with an error.
@@ -413,6 +417,12 @@ impl Fake {
         }
         if fault == Some(Fault::ICloudAdd) {
             self.tracks.borrow_mut().push(T { id: 5999, pid: track_pid(99), cloud: *b"kMat", artist: "A" });
+        }
+        if fault == Some(Fault::PlaylistGone) {
+            self.playlists.borrow_mut().retain(|p| p.pid != LOOSE);
+        }
+        if fault == Some(Fault::PlaylistAdded) {
+            self.playlists.borrow_mut().push(P { id: 299, pid: 0x2999, name: "Phone".into(), parent: None, class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
         }
         if fault == Some(Fault::OtherDeviceDelete) {
             self.tracks.borrow_mut().retain(|t| t.pid != track_pid(97));
@@ -888,9 +898,12 @@ fn no_backup_no_edit() {
     assert!(nothing_begun(&journal));
     // The shadow log keeps why: a backup that failed is the reason given.
     match lines(&journal).as_slice() {
-        [JournalLine::Refused { reason, checks, .. }] => {
+        [JournalLine::Refused { reason, checks, edit, expected, .. }] => {
             assert!(reason.contains("disk is full"));
             assert!(checks.iter().any(|c| c.name == "backup" && !c.passed));
+            // What was asked, and against what, so a refusal can be told from the journal.
+            assert!(matches!(edit, Some(MusicEdit::Append { playlist: HOUSE, .. })), "{edit:?}");
+            assert_eq!(expected.len(), 1);
         }
         other => panic!("{other:?}"),
     }
@@ -930,21 +943,30 @@ fn a_failed_version_or_library_check_is_reported_and_the_rest_still_runs_in_shad
 }
 
 #[test]
-fn creating_at_the_top_checks_the_top_level_and_a_folder_create_checks_the_folder() {
+fn a_create_goes_ahead_beside_a_sibling_made_since_but_not_in_a_folder_moved_or_renamed() {
     let env = env();
     let (_dir, journal) = journal();
     let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() }));
     assert!(sound(&report), "{report:?}");
     let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::CreateFolder { parent: Some(DJ), name: "Sub".into() }));
     assert!(sound(&report), "{report:?}");
-    // A playlist appears at the top after the window drew it.
-    let ask = request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() });
+    // A playlist appears at the top, or in the folder, after the window drew
+    // it (a Create just sent, iTunesLibrary not caught up): a Create only
+    // adds, so it goes ahead.
+    let at_top = request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New 2".into() });
+    let in_dj = request(&env, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Sub 2".into() });
     env.music.playlists.borrow_mut().push(P { id: 200, pid: 0xEE, name: "Phone".into(), parent: None, class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
-    assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("top level"));
+    env.music.playlists.borrow_mut().push(P { id: 203, pid: 0xED, name: "Made".into(), parent: Some(DJ), class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
+    assert!(sound(&run(&env, &mut link(), &journal, &at_top)));
+    assert!(sound(&run(&env, &mut link(), &journal, &in_dj)));
+    // The folder renamed since: refused, as its state isn't what was shown.
+    let renamed = request(&env, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Sub 3".into() });
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == DJ).unwrap().name = "DJ 2".into();
+    assert!(refused(&run(&env, &mut link(), &journal, &renamed)).contains("renamed or moved"));
 }
 
 #[test]
-fn the_top_level_check_skips_smart_playlists_and_ones_music_does_not_have() {
+fn a_top_level_create_goes_ahead_whatever_itunes_library_lists_at_the_top() {
     // As on the real library: iTunesLibrary lists a playlist Music no longer
     // has, and hides a built-in smart playlist Music lists.
     let mut env = env();
@@ -956,17 +978,19 @@ fn the_top_level_check_skips_smart_playlists_and_ones_music_does_not_have() {
     let (_dir, journal) = journal();
     let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() }));
     assert!(sound(&report), "{report:?}");
-    // A top-level playlist moved into a folder since: Music still has it.
+    // A top-level playlist moved into a folder since: a Move to the top
+    // level isn't sent, so the top's check is a Create's, which goes ahead.
     let ask = request(&env, MusicEdit::CreatePlaylist { parent: None, name: "New".into() });
     env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == LOOSE).unwrap().parent = Some(DJ);
-    assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("top level"));
+    assert!(sound(&run(&env, &mut link(), &journal, &ask)));
 }
 
 #[test]
 fn a_folder_check_still_sees_a_plain_playlist_made_in_it_since() {
+    // Every edit but a Create still checks what the folder holds.
     let env = env();
     let (_dir, journal) = journal();
-    let ask = request(&env, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    let ask = request(&env, MusicEdit::Move { id: LOOSE, into: DJ });
     env.music.playlists.borrow_mut().push(P { id: 202, pid: 0xF1, name: "New".into(), parent: Some(DJ), class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
     assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("holds"));
 }
@@ -1689,8 +1713,20 @@ fn an_append_elsewhere_or_with_another_answer_is_indeterminate() {
 }
 
 #[test]
-fn a_create_at_the_top_instead_or_two_made_is_indeterminate() {
-    for fault in [Fault::CreateAtTop, Fault::CreateTwice] {
+fn undoing_a_create_while_a_playlist_is_made_elsewhere_is_indeterminate() {
+    let env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
+    env.music.fault.set(Some((env.music.sends.get() + 1, Fault::PlaylistAdded)));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(matches!(report.verdict, Verdict::Indeterminate { .. }), "{report:?}");
+}
+
+#[test]
+fn a_create_at_the_top_instead_or_two_made_or_one_gone_meanwhile_is_indeterminate() {
+    // Read back by every playlist's persistent ID: exactly one more, none
+    // gone, and the new one where it was meant.
+    for fault in [Fault::CreateAtTop, Fault::CreateTwice, Fault::PlaylistGone] {
         let env = faulty(fault, 1);
         let mut store = sending_link();
         let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });

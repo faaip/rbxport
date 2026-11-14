@@ -10,7 +10,7 @@
  * has not confirmed. A playlist on hold takes no edit until checked: the
  * window offers none, and the backend refuses one.
  */
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
@@ -114,8 +114,16 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     }
   }, [ask, refuse, report, setLink]);
 
-  /** The node the window drew, by node id: its state and its name. */
-  const nodeOf = useCallback((nodeId: string) => library?.nodes.find((n) => n.id === nodeId), [library]);
+  // Music's newest read as the window has it, at the moment an edit is
+  // sent: an edit that waited for a name typed meanwhile, or ran while a
+  // newer read arrived, is checked against what is there now, never against
+  // what was drawn when it began (Music's own read, never the waiting overlay).
+  const latest = useRef(library);
+  useLayoutEffect(() => {
+    latest.current = library;
+  }, [library]);
+  /** The node in Music's newest read, by node id: its state and its name. */
+  const nodeOf = useCallback((nodeId: string) => latest.current?.nodes.find((n) => n.id === nodeId), []);
   const expectedOf = useCallback((nodeId: string): MusicExpected | null => nodeOf(nodeId)?.expected ?? null, [nodeOf]);
   const nameOf = useCallback((nodeId: string) => nodeOf(nodeId)?.name ?? "", [nodeOf]);
 
@@ -167,14 +175,15 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   const newPlaylist = useCallback((parent: TreeNode, folder: boolean) => {
     const inFolder = parent.kind === "itunesFolder";
-    const expected = inFolder ? expectedOf(parent.id) : library?.top ?? null;
     const at = inFolder ? musicHex(parent.id) : null;
     void (async () => {
       const name = await askName(folder ? "New Folder" : "New Playlist", folder ? untitled.folder : untitled.playlist);
       if (name === null) return;
+      // Taken after the name is typed, from the newest read.
+      const expected = inFolder ? expectedOf(parent.id) : latest.current?.top ?? null;
       await send(folder ? { kind: "createFolder", parent: at, name } : { kind: "createPlaylist", parent: at, name }, [expected]);
     })();
-  }, [askName, expectedOf, library, send, untitled]);
+  }, [askName, expectedOf, send, untitled]);
 
   const rename = useCallback((node: TreeNode, name: string) => {
     void send({ kind: "rename", id: musicHex(node.id), name }, [expectedOf(node.id)]);

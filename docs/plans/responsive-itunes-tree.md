@@ -184,3 +184,30 @@ that stops waiting, takes effect.
   - **A new playlist still waiting opens an empty list without the planned note.**
   - **The screen-reader announcement of the waiting line.**
 - **Open, for the user.** A playlist with songs being added stays read-only for the ~8 s lag, so batch drags into the same playlist wait between batches. The S5 count check would refuse a second Append in that window anyway, so this needs relaxing `expected` for appends: a send-path change.
+
+## Fixes after the first try (2026-11-14, the user's choices)
+
+- **An edit on something waiting is refused at once.** There's no read
+  first, and nothing freezes. On macOS 11 and 12 one read runs in the
+  background, one at a time, so the window catches up. This replaces "reads
+  once first" above.
+- **A Create is no longer refused for waiting siblings.** Only a folder that
+  is itself waiting stops it. This replaces "a folder whose child list is
+  waiting refuses New Playlist/Folder" above.
+- **A Create's precondition is its folder's identity:** live name and parent,
+  class, smart, genius and ticked. What the folder holds isn't part of it.
+  `Known.contents_unread` sets the folder's child count to unknown.
+- **Create and Delete read back by every playlist's persistent ID and class,**
+  read in bulk (`read_pids`), with `read_made` reading the new playlist's
+  name, folder and class. About 460 per-playlist parent reads are gone from
+  each.
+- **Refused journal lines carry the edit and the `expected` it was asked
+  against.** The window takes `expected` from the newest read when it sends.
+- **Library reads run one at a time.** A caller may take a read that began
+  after it asked; a failed read is never taken.
+- **Safeguards kept on purpose** (review):
+  - the live name/parent check of a Create's folder;
+  - the read-back's "exactly one new, none gone, right class, name and
+    folder";
+  - DeleteFolder's two-read child count, and Delete's exact set;
+  - the library-count hard rule.

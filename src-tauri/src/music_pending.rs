@@ -99,6 +99,11 @@ impl Awaited {
         Self { object, label, at, parts }
     }
 
+    /// Still within [`WAIT_FOR`].
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < WAIT_FOR
+    }
+
     /// Whether the library still shows the state before it, in any part.
     fn waiting_in(&self, read: &MusicSnapshot) -> bool {
         let node = read.playlists.iter().find(|p| p.id == self.object);
@@ -129,7 +134,7 @@ pub fn add(pending: &mut Vec<Awaited>, awaited: Awaited) {
 /// past [`WAIT_FOR`] (logged).
 pub fn settle(pending: &mut Vec<Awaited>, read: Option<&MusicSnapshot>, now: Instant) {
     pending.retain(|a| {
-        if now.saturating_duration_since(a.at) >= WAIT_FOR {
+        if !a.live(now) {
             tracing::warn!(target: "music_link", edit = %a.label, "Music's library still doesn't show an edit Music confirmed");
             return false;
         }
@@ -140,8 +145,19 @@ pub fn settle(pending: &mut Vec<Awaited>, read: Option<&MusicSnapshot>, now: Ins
 /// Why an edit must wait, if it acts on something still waiting.
 #[must_use]
 pub fn refusal_for_edit(pending: &[Awaited], edit: &MusicEdit, now: Instant) -> Option<String> {
-    let top = matches!(edit, MusicEdit::CreatePlaylist { parent: None, .. } | MusicEdit::CreateFolder { parent: None, .. });
-    refusal(pending, &edit.touched(), top, now)
+    match edit {
+        // A Create only adds to its folder, so siblings still waiting don't
+        // stop it; the folder itself still waiting (made, renamed or moved
+        // a moment ago) does, as its state isn't what the window shows.
+        MusicEdit::CreatePlaylist { parent, .. } | MusicEdit::CreateFolder { parent, .. } => {
+            parent.and_then(|folder| pending.iter().find(|a| a.object == folder && a.live(now)).map(wait_message))
+        }
+        _ => refusal(pending, &edit.touched(), false, now),
+    }
+}
+
+fn wait_message(a: &Awaited) -> String {
+    format!("Wait a moment: Music's library hasn't shown “{}” yet.", a.label)
 }
 
 /// Why an Undo or Redo of `recorded` must wait, if it acts on something
@@ -160,8 +176,8 @@ pub fn refusal_for_step(pending: &[Awaited], recorded: &Recorded, now: Instant) 
 fn refusal(pending: &[Awaited], ids: &[u64], top: bool, now: Instant) -> Option<String> {
     pending
         .iter()
-        .find(|a| now.saturating_duration_since(a.at) < WAIT_FOR && a.blocks(ids, top))
-        .map(|a| format!("Wait a moment: Music's library hasn't shown “{}” yet.", a.label))
+        .find(|a| a.live(now) && a.blocks(ids, top))
+        .map(wait_message)
 }
 
 #[cfg(test)]
@@ -234,7 +250,7 @@ mod tests {
         let now = Instant::now();
         let pending = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: 0x77 }, "Move".into(), now)];
         for folder in [DJ, 0x77] {
-            assert!(refusal_for_edit(&pending, &MusicEdit::CreatePlaylist { parent: Some(folder), name: "x".into() }, now).is_some());
+            assert!(refusal_for_edit(&pending, &MusicEdit::Move { id: 0x88, into: folder }, now).is_some());
         }
         assert!(refusal_for_edit(&pending, &MusicEdit::Rename { id: HOUSE, name: "x".into() }, now + WAIT_FOR).is_none());
         // A newer edit on the same object takes the older one's place.
@@ -253,8 +269,11 @@ mod tests {
         let pending = vec![Awaited::of(&created(Some(DJ)), "New Playlist stage1 A".into(), now)];
         let rename = MusicEdit::Rename { id: NEW, name: "x".into() };
         assert_eq!(refusal_for_edit_now(&pending, &rename).unwrap(), "Wait a moment: Music's library hasn't shown “New Playlist stage1 A” yet.");
-        // Another Create in the same folder waits too; one elsewhere doesn't.
-        assert!(refusal_for_edit_now(&pending, &MusicEdit::CreatePlaylist { parent: Some(DJ), name: "B".into() }).is_some());
+        // Another Create in the same folder goes ahead: it only adds.
+        assert!(refusal_for_edit_now(&pending, &MusicEdit::CreatePlaylist { parent: Some(DJ), name: "B".into() }).is_none());
+        // One inside the folder still waiting does not.
+        let folder = vec![Awaited::of(&Recorded::Created { id: 0x66, parent: Some(DJ), name: "F".into(), folder: true }, "New Folder F".into(), now)];
+        assert!(refusal_for_edit_now(&folder, &MusicEdit::CreatePlaylist { parent: Some(0x66), name: "B".into() }).is_some());
         assert!(refusal_for_edit_now(&pending, &MusicEdit::CreatePlaylist { parent: None, name: "B".into() }).is_none());
         assert!(refusal_for_edit_now(&pending, &MusicEdit::Append { playlist: HOUSE, tracks: vec![1] }).is_none());
         // Undo of that Create waits; an undo elsewhere doesn't.
@@ -262,7 +281,7 @@ mod tests {
         assert!(refusal_for_step_now(&pending, &Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }).is_none());
         // At the top level, the top's child list is what waits.
         let top = vec![Awaited::of(&created(None), "New".into(), now)];
-        assert!(refusal_for_edit_now(&top, &MusicEdit::CreateFolder { parent: None, name: "F".into() }).is_some());
+        assert!(refusal_for_edit_now(&top, &MusicEdit::CreateFolder { parent: None, name: "F".into() }).is_none());
         assert!(refusal_for_step_now(&top, &Recorded::Created { id: 0x99, parent: None, name: "y".into(), folder: true }).is_some());
     }
 

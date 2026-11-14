@@ -1611,6 +1611,10 @@ Added to decision (a); the per-playlist switches stay.
 - **Recovery.** The verified Music backup S7 takes before the edit holds the playlist (`playlists.json`, `m3u8/`). A restore-as-new from it can come later.
 - **For that phase, open.** Whether to delete a playlist with entries in one event, which needs relaxing the firewall's empty-only rule, or to empty it first. Interview first, then the full review loop.
 
+#### A Create's precondition is its folder's identity (2026-11-14, the user)
+
+S5 for a Create no longer compares what its folder, or the top level, holds. It checks only that the folder is still where and what it was. Create and Delete read back by every playlist's persistent ID, read in bulk. Details and the safeguards kept are in `docs/plans/responsive-itunes-tree.md`, "Fixes after the first try".
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.

@@ -188,6 +188,10 @@ pub struct Known {
     pub children: HashMap<u64, usize>,
     /// The entries of each playlist, hidden ones included, by persistent ID.
     pub entries: HashMap<u64, usize>,
+    /// Read a folder without what it holds: for a Create, which only adds
+    /// to it. Its kind, smart and genius flags are still read; its child
+    /// count is iTunesLibrary's, which nothing that adds relies on.
+    pub contents_unread: bool,
 }
 
 impl Known {
@@ -206,7 +210,7 @@ impl Known {
             .filter(|p| p.kind != crate::itunes_link::MusicPlaylistKind::Folder)
             .map(|p| (p.id, p.items.len()))
             .collect();
-        Self { ticked, children, entries }
+        Self { ticked, children, entries, contents_unread: false }
     }
 }
 
@@ -249,7 +253,11 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             playlist.smart = boolean("smart", r.get(SMART, at())?)?;
             playlist.genius = boolean("genius", r.get(GENIUS, at())?)?;
         }
-        if class == FOLDER_PLAYLIST {
+        if class == FOLDER_PLAYLIST && known.contents_unread {
+            // A Create only adds to it: what it holds isn't read, so its
+            // count is unknown, never one an emptiness check could pass on.
+            playlist.child_count = u64::MAX;
+        } else if class == FOLDER_PLAYLIST {
             // Two reads must agree on what a folder holds, so a read that
             // missed something cannot make a full folder look empty. Music
             // has no working `whose parent`, so the Apple Event side asks
@@ -473,13 +481,41 @@ pub fn read_artist(music: &dyn Music, facts: &Facts, track: i64) -> AppResult<St
 
 /// The persistent ID and name of what a `make` answered (a reference such
 /// as `user playlist id N of source id S`).
-pub fn read_made(music: &dyn Music, facts: &Facts, made: &Desc) -> AppResult<(u64, String)> {
+/// What Music made, read from its own answer to `make`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub pid: u64,
+    pub name: String,
+    pub parent: Option<u64>,
+    pub class: Code,
+}
+
+pub fn read_made(music: &dyn Music, facts: &Facts, made: &Desc) -> AppResult<Made> {
     let r = Reader { music, process: facts.process };
     let pid = pid_of("a new playlist's persistent ID", &r.get(PERSISTENT_ID, made.clone())?)?;
+    let parent = read_parent(&r, made.clone())?;
+    let class = code_of("a new playlist's class", r.get(CLASS, made.clone())?)?;
     match r.get(NAME, made.clone())? {
-        Desc::Text(name) => Ok((pid, name)),
+        Desc::Text(name) => Ok(Made { pid, name, parent, class }),
         other => Err(unexpected("a new playlist's name", &other)),
     }
+}
+
+/// Every playlist's persistent ID and class, in two bulk reads between two
+/// counts: what a Create or a delete is read back by. Unlike [`read_tree`],
+/// no playlist's parent is read (one Apple Event each), as neither event
+/// can move a playlist; the new one's parent is read by [`read_made`].
+pub fn read_pids(music: &dyn Music, facts: &Facts) -> AppResult<Vec<(u64, Code)>> {
+    let r = Reader { music, process: facts.process };
+    let source_ref = || build::by_id(SOURCE, facts.library_source, Desc::Null);
+    let every = || build::every(PLAYLIST, source_ref());
+    let before = r.count(PLAYLIST, source_ref())?;
+    let pids = list(r.get(PERSISTENT_ID, every())?);
+    let classes = list(r.get(CLASS, every())?);
+    if pids.len() != classes.len() || i64::try_from(pids.len()).ok() != Some(before) || r.count(PLAYLIST, source_ref())? != before {
+        return Err(changed_while_read());
+    }
+    pids.iter().zip(classes).map(|(pid, class)| Ok((pid_of("a persistent ID", pid)?, code_of("a playlist's class", class)?))).collect()
 }
 
 /// The library source's persistent ID: the library's identity (§8c item 5).
@@ -754,7 +790,7 @@ mod tests {
     fn facts_come_from_reads_and_a_planned_change_is_probed_but_never_sent() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
         let ticked: HashSet<u64> = [HOUSE_PID, DJ_PID].into_iter().collect();
-        let known = Known { ticked, children: [(DJ_PID, 1)].into_iter().collect(), entries: HashMap::new() };
+        let known = Known { ticked, children: [(DJ_PID, 1)].into_iter().collect(), entries: HashMap::new(), contents_unread: false };
         let (facts, ids) = read_facts(&music, &[HOUSE_PID, DJ_PID], &[SONG_PID], &known).unwrap();
         assert_eq!(facts.library_source, SRC);
         assert_eq!(facts.library_playlist, LIB);
@@ -781,16 +817,16 @@ mod tests {
     fn a_folder_the_two_reads_disagree_about_is_refused() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
         let ticked: HashSet<u64> = [DJ_PID].into_iter().collect();
-        let known = Known { ticked: ticked.clone(), children: [(DJ_PID, 3)].into_iter().collect(), entries: HashMap::new() };
+        let known = Known { ticked: ticked.clone(), children: [(DJ_PID, 3)].into_iter().collect(), entries: HashMap::new(), contents_unread: false };
         assert!(read_facts(&music, &[DJ_PID], &[], &known).is_err());
-        let unknown = Known { ticked, children: HashMap::new(), entries: HashMap::new() };
+        let unknown = Known { ticked, children: HashMap::new(), entries: HashMap::new(), contents_unread: false };
         assert!(read_facts(&music, &[DJ_PID], &[], &unknown).is_err());
     }
 
     #[test]
     fn an_empty_playlist_reads_as_empty() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
-        let known = Known { ticked: [EMPTY_PID].into_iter().collect(), children: HashMap::new(), entries: [(EMPTY_PID, 0)].into_iter().collect() };
+        let known = Known { ticked: [EMPTY_PID].into_iter().collect(), children: HashMap::new(), entries: [(EMPTY_PID, 0)].into_iter().collect(), contents_unread: false };
         let (facts, ids) = read_facts(&music, &[EMPTY_PID], &[], &known).unwrap();
         let empty = &facts.playlists[&EMPTY];
         assert_eq!((empty.track_count, empty.entries.len()), (0, 0));

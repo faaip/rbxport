@@ -228,18 +228,56 @@ pub(crate) fn snapshot() -> AppResult<Arc<MusicSnapshot>> {
     current().map(|(_, snapshot)| snapshot).ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music's library has not been read."))
 }
 
+/// One whole-library read at a time: overlapping reads (an edit's and the
+/// one Music's notice started, say) each took twice as long.
+static READING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Tickets of reads begun, counted under `READING`; only ever up.
+static STARTED: AtomicU64 = AtomicU64::new(0);
+/// The ticket of the newest read that ended well. A read that failed or
+/// panicked never sets it, so nobody takes it for theirs.
+static ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a read that ended well began after the caller asked (`asked`:
+/// `STARTED` then), standing in for the caller's own: it shows everything
+/// Music held when the caller asked.
+fn joined(asked: u64, ended: u64) -> bool {
+    ended > asked
+}
+
 /// Reads Music's library and keeps it. The new generation when it differs
 /// from the last read, which is what the window is told about; a new
 /// generation also starts the background drop index build ([`prebuild`]).
+/// With `unless`, it reads only if that is still false once it is this
+/// read's turn (an Undo that a read just ended may no longer need).
+fn refresh_unless(unless: Option<fn() -> bool>) -> AppResult<Option<u64>> {
+    let asked = STARTED.load(Ordering::SeqCst);
+    let _one = READING.lock();
+    if joined(asked, ENDED.load(Ordering::SeqCst)) || unless.is_some_and(|done| done()) {
+        // That read was judged and told to the window already.
+        return Ok(None);
+    }
+    let ticket = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+    let read = read_and_keep();
+    if read.is_ok() {
+        ENDED.store(ticket, Ordering::SeqCst);
+    }
+    read
+}
+
 fn refresh() -> AppResult<Option<u64>> {
+    refresh_unless(None)
+}
+
+/// One read of Music's library, kept if it is the newest and judged.
+fn read_and_keep() -> AppResult<Option<u64>> {
     let began = std::time::Instant::now();
     let heard_then = HEARD.load(Ordering::SeqCst);
     let fresh = native::read()?;
     let read_ms = rbl_core::time::millis(began.elapsed());
     let mut held =
         SNAPSHOT.lock().map_err(|_| AppError::new(ErrorKind::Internal, "The Music library state was poisoned."))?;
-    // Reads may overlap: one begun before the read kept knows less, and
-    // must not take its place.
+    // `refresh` reads no longer overlap; kept as a guard: a read begun
+    // before the read kept knows less, and must not take its place.
     if !keeps(heard_then, COVERED.load(Ordering::SeqCst)) {
         tracing::info!(target: "music_speed", read_ms, "Music read left: a newer one is kept");
         return Ok(None);
@@ -290,6 +328,18 @@ pub(crate) fn refresh_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppRe
         return Ok(());
     }
     if let Some(generation) = refresh()? {
+        let _ = tauri::Emitter::emit(app, "itunes:changed", generation);
+    }
+    Ok(())
+}
+
+/// [`refresh_now`] for an Undo: once it is its turn, no read if the last
+/// one already shows every change Music has announced.
+pub(crate) fn refresh_now_unless_current<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppResult<()> {
+    if !ACTIVE.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if let Some(generation) = refresh_unless(Some(read_is_current))? {
         let _ = tauri::Emitter::emit(app, "itunes:changed", generation);
     }
     Ok(())
@@ -480,6 +530,11 @@ pub(crate) fn read_is_current() -> bool {
         HEARD.load(Ordering::SeqCst),
         COVERED.load(Ordering::SeqCst),
     )
+}
+
+/// Whether Music's change notification is being heard (macOS 13 and later).
+pub(crate) fn notifying() -> bool {
+    NOTIFYING.load(Ordering::SeqCst)
 }
 
 fn current_by(watched: bool, settling: bool, heard: u64, covered: u64) -> bool {
@@ -1459,6 +1514,13 @@ mod tests {
         // an older library look current.
         assert!(keeps(5, 5) && keeps(6, 5));
         assert!(!keeps(4, 5));
+        // A caller waiting behind a read begun before it asked reads itself;
+        // one behind a read begun after it asked takes that read.
+        assert!(!joined(3, 3));
+        assert!(joined(3, 4));
+        // A read that failed never ended well: a caller who asked while it
+        // ran (asked 4, the last good read 3) reads for itself.
+        assert!(!joined(4, 3));
     }
 
     #[test]

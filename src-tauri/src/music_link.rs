@@ -638,6 +638,13 @@ pub enum JournalLine {
         what: String,
         checks: Vec<Check>,
         reason: String,
+        /// What the window asked, and the state it asked it against: so a
+        /// refusal can be told from the journal alone (lines before these
+        /// fields have neither).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit: Option<MusicEdit>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        expected: Vec<Expected>,
     },
     Event {
         request: String,
@@ -1140,6 +1147,8 @@ struct Run<'a> {
     report: Report,
     journal: &'a Journal,
     request: &'a str,
+    /// What the window asked, for a refusal's journal line.
+    asked: &'a EditRequest,
     env: &'a dyn Env,
     /// When the last check ended, or the edit began: each check's `ms`.
     last: Instant,
@@ -1181,6 +1190,8 @@ impl Run<'_> {
                 what: self.report.what.clone(),
                 checks: self.report.checks.clone(),
                 reason: reason.clone(),
+                edit: Some(self.asked.edit.clone()),
+                expected: self.asked.expected.clone(),
             };
             if let Err(e) = self.journal.write(&line) {
                 tracing::warn!(target: "music_link", "a refusal could not be journalled: {}", e.message);
@@ -1305,6 +1316,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         },
         journal,
         request: &request.request,
+        asked: request,
         env,
         last: start,
         journalled: false,
@@ -1371,14 +1383,20 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     }
 
     // 7. Precondition (S5): Music's live state is what the window showed.
-    let known = Known::from_playlists(&snapshot.playlists, ticked.clone());
+    // A Create only adds: what its folder (or the top level) holds is not
+    // its precondition. That keeps it from refusing for a sibling it made a
+    // moment ago that iTunesLibrary hasn't listed yet, and saves reading
+    // every playlist's parent first. Its read-back still checks that exactly
+    // one playlist was made, of that kind, with that name, in that folder.
+    let create = matches!(edit, MusicEdit::CreatePlaylist { .. } | MusicEdit::CreateFolder { .. });
+    let known = Known { contents_unread: create, ..Known::from_playlists(&snapshot.playlists, ticked.clone()) };
     // The facts are as old as the start of the read behind them.
     let read_at = env.now();
     let (facts, ids) = match music_shadow::read_facts(env.music(), &edit.touched(), edit.tracks(), &known) {
         Ok(read) => read,
         Err(e) => return run.refuse("music read", e.full_message()),
     };
-    if let Err(changed) = compare(env.music(), &facts, &ids, &request.expected) {
+    if let Err(changed) = compare(env.music(), &facts, &ids, &request.expected, known.contents_unread) {
         return changed.refuse(run, &request.purpose);
     }
     if let Err(reason) = undo_precondition(request, link, Some(&ids)) {
@@ -1776,8 +1794,9 @@ fn listed(node: &LiveNode) -> bool {
 /// nowhere is also left out: iTunesLibrary can keep listing a playlist
 /// Music no longer has, and one deleted since does no harm.
 ///
-/// Any other child that came, went or moved away still fails, so a Create
-/// sent twice is still caught.
+/// Any other child that came, went or moved away still fails. A Create
+/// skips this (`contents_unread`): it only adds, and its read-back checks
+/// that exactly one playlist was made; a retried request is caught by its id.
 fn same_children(tree: &[LiveNode], parent: Option<u64>, expected: &[u64]) -> bool {
     let counted: HashSet<u64> = tree.iter().filter(|n| listed(n)).map(|n| n.pid).collect();
     let mut want: Vec<u64> = expected.iter().copied().filter(|pid| counted.contains(pid)).collect();
@@ -1816,7 +1835,10 @@ impl Changed {
 const MOVED: &str = "It was renamed or moved in Music since you started";
 
 /// Music's live state against what the window showed (S5).
-fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -> Result<(), Changed> {
+/// With `contents_unread` (a Create), a folder's or the top level's
+/// children are not compared: only that the folder is still where and what
+/// it was.
+fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], contents_unread: bool) -> Result<(), Changed> {
     let mut tree: Option<Vec<LiveNode>> = ids.tree.clone();
     let named = |pid: u64| -> Result<(String, Option<u64>), String> {
         let id = ids.playlists.get(&pid).ok_or("Music no longer has it")?;
@@ -1840,11 +1862,15 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected]) -
                 if !same_name(&live_name, name) || live_parent != *parent {
                     return Err(Changed { why: MOVED.into(), place: true });
                 }
+                if contents_unread {
+                    continue;
+                }
                 let nodes = tree.as_deref().ok_or("Music's folders were not read")?;
                 if !same_children(nodes, Some(*id), children) {
                     return Err("What it holds changed in Music since you started".into());
                 }
             }
+            Expected::Top { .. } if contents_unread => {}
             Expected::Top { children } => {
                 if tree.is_none() {
                     tree = Some(music_shadow::read_tree(music, facts).map_err(|e| e.full_message())?);
@@ -1976,7 +2002,7 @@ fn events(
                 Ok(read) => read,
                 Err(e) => return refused(next, e.full_message()),
             };
-            if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected) {
+            if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected, known.contents_unread) {
                 return refused(next, format!("{} during the edit. Nothing more was checked.", reason.why));
             }
             (facts, ids, at)
@@ -2144,7 +2170,7 @@ fn read_again(
     let (facts, ids) = music_shadow::read_facts(env.music(), &request.edit.touched(), &step_tracks(Some(step)), known).map_err(|e| e.full_message())?;
     let same = match (state, target) {
         (Some(entries), Some(pid)) => ids.entries.get(&pid).is_some_and(|now| now == entries),
-        _ => compare(env.music(), &facts, &ids, &request.expected).is_ok(),
+        _ => compare(env.music(), &facts, &ids, &request.expected, known.contents_unread).is_ok(),
     };
     if !same {
         let what = target.map_or_else(|| "Music".into(), quoted);
@@ -2176,8 +2202,8 @@ struct Baseline {
     library: u64,
     /// A Remove's track, when the library held it: it must still after.
     removed: Option<u64>,
-    /// Every playlist with its parent, before a Create or a delete.
-    tree: Option<Vec<LiveNode>>,
+    /// Every playlist's persistent ID, before a Create or a delete.
+    pids: Option<HashSet<u64>>,
 }
 
 fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> AppResult<Baseline> {
@@ -2194,12 +2220,14 @@ fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, 
         }
         _ => None,
     };
-    let tree = match (step, &ids.tree) {
-        (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, Some(tree)) => Some(tree.clone()),
-        (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, None) => Some(music_shadow::read_tree(music, facts)?),
+    let pids = match (step, &ids.tree) {
+        (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, Some(tree)) => Some(tree.iter().map(|n| n.pid).collect()),
+        (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, None) => {
+            Some(music_shadow::read_pids(music, facts)?.into_iter().map(|(pid, _)| pid).collect())
+        }
         _ => None,
     };
-    Ok(Baseline { library, removed, tree })
+    Ok(Baseline { library, removed, pids })
 }
 
 /// The hard rule across one sent event (§9.13 item 3.8): the library lost
@@ -2372,37 +2400,45 @@ fn read_back(
             ReadBack::settle(shows, applied, place(&name, parent), answer_error, None)
         }
         Step::Make { class, name, parent } => {
-            let before: HashSet<u64> = base.tree.iter().flatten().map(|n| n.pid).collect();
-            let tree = match music_shadow::read_tree(music, facts) {
-                Ok(tree) => tree,
+            // Exactly one playlist more and none gone; the new one of that
+            // class, with that name, in that folder.
+            let before = base.pids.clone().unwrap_or_default();
+            let now = match music_shadow::read_pids(music, facts) {
+                Ok(now) => now,
                 Err(e) => return unread(e),
             };
-            let new: Vec<&LiveNode> = tree.iter().filter(|n| !before.contains(&n.pid)).collect();
+            let new: Vec<(u64, Code)> = now.iter().copied().filter(|(pid, _)| !before.contains(pid)).collect();
+            let kept = now.len() == before.len() + new.len();
             let made = match answer {
-                Ok(desc @ Desc::Object(_)) => music_shadow::read_made(music, facts, desc).ok(),
-                _ => None,
+                Ok(desc @ Desc::Object(_)) => music_shadow::read_made(music, facts, desc).map_err(|e| e.full_message()),
+                _ => Err("Music's answer names no new playlist".into()),
             };
             let one = match new.as_slice() {
-                [node] if node.parent == *parent && node.class == *class => Some(node.pid),
+                [(pid, _)] if kept => Some(*pid),
                 _ => None,
             };
-            let shows = one.is_some() && made.as_ref().is_some_and(|(pid, made)| Some(*pid) == one && same_name(made, name));
+            let shows = one.is_some()
+                && made.as_ref().is_ok_and(|m| Some(m.pid) == one && m.class == *class && same_name(&m.name, name) && m.parent == *parent);
+            let made = made.map_err(|why| tracing::warn!(target: "music_link", "a new playlist could not be read back: {why}")).ok();
             let applied = if new.is_empty() { Some(false) } else if shows { Some(true) } else { None };
-            let found = format!("{} new: {}", new.len(), new.iter().map(|n| format!("{} in {}", hex(n.pid), n.parent.map_or_else(|| "the top level".into(), hex))).collect::<Vec<_>>().join(", "));
+            let place = |pid: u64| match &made {
+                Some(m) if m.pid == pid => m.parent.map_or_else(|| "the top level".into(), hex),
+                _ => "a folder not read".into(),
+            };
+            let found = format!("{} new: {}", new.len(), new.iter().map(|(pid, _)| format!("{} in {}", hex(*pid), place(*pid))).collect::<Vec<_>>().join(", "));
             ReadBack::settle(shows, applied, found, answer_error, one)
         }
         Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder => {
-            // Only what was named is gone; every other playlist is where it was.
+            // Only what was named is gone; every other playlist is still there
+            // (a delete moves nothing, so parents are not read again).
             let Some(pid) = target else { return ReadBack::failed(None, "The edit names no playlist.".into()) };
-            let tree = match music_shadow::read_tree(music, facts) {
-                Ok(tree) => tree,
+            let now: BTreeSet<u64> = match music_shadow::read_pids(music, facts) {
+                Ok(now) => now.into_iter().map(|(pid, _)| pid).collect(),
                 Err(e) => return unread(e),
             };
-            let places = |nodes: &[LiveNode]| -> BTreeSet<(u64, Option<u64>)> { nodes.iter().map(|n| (n.pid, n.parent)).collect() };
-            let before = places(base.tree.as_deref().unwrap_or(&[]));
-            let now = places(&tree);
-            let gone = !now.iter().any(|(p, _)| *p == pid);
-            let meant: BTreeSet<(u64, Option<u64>)> = before.iter().copied().filter(|(p, _)| *p != pid).collect();
+            let before: BTreeSet<u64> = base.pids.iter().flatten().copied().collect();
+            let gone = !now.contains(&pid);
+            let meant: BTreeSet<u64> = before.iter().copied().filter(|p| *p != pid).collect();
             let shows = gone && now == meant && meant.len() + 1 == before.len();
             let applied = if gone { Some(true) } else if now == before { Some(false) } else { None };
             ReadBack::settle(shows, applied, format!("{} playlists, {} before", now.len(), before.len()), answer_error, None)
@@ -3396,6 +3432,8 @@ pub mod app {
     /// Edits Music confirmed that its library hasn't shown yet
     /// (`music_pending`). Taken alone: nothing else is locked under it.
     static PENDING: Mutex<Vec<crate::music_pending::Awaited>> = Mutex::new(Vec::new());
+    /// A read for a refused edit is running (macOS 11, 12).
+    static CATCHING_UP: AtomicBool = AtomicBool::new(false);
     /// The re-read worker is running.
     static REREADING: AtomicBool = AtomicBool::new(false);
 
@@ -4046,14 +4084,14 @@ pub mod app {
         }
         if let Some(applied) = &report.applied {
             reread_later(app, applied);
-            // Built, and the newest read taken, before PENDING is locked:
-            // nothing is locked under it.
+            // Built before PENDING is locked, and the newest read taken only
+            // after it is added: nothing is locked under PENDING, and a read
+            // kept in between has either settled it or is the one taken.
             let awaited = crate::music_pending::Awaited::of(applied, label_now(applied), Instant::now());
-            let read = crate::itunes_link::latest();
-            let mut pending = PENDING.lock();
-            crate::music_pending::add(&mut pending, awaited);
+            crate::music_pending::add(&mut PENDING.lock(), awaited);
             // A slow edit Music's library already shows waits for nothing.
-            crate::music_pending::settle(&mut pending, read.as_deref(), Instant::now());
+            let read = crate::itunes_link::latest();
+            crate::music_pending::settle(&mut PENDING.lock(), read.as_deref(), Instant::now());
         }
         Ok(report)
     }
@@ -4068,13 +4106,31 @@ pub mod app {
             let _one = EDITING.try_lock().ok_or_else(busy)?;
             // Never an undo or the canary from the window, whatever it sent.
             let request = EditRequest { purpose: super::Purpose::Window, ..request };
-            // On what Music's library hasn't shown yet, it waits. Read once
-            // first where Music's notice may not have come (macOS 11, 12).
-            let waiting = || crate::music_pending::refusal_for_edit(&PENDING.lock(), &request.edit, Instant::now());
-            if waiting().is_some() && !crate::itunes_link::read_is_current() {
-                crate::itunes_link::refresh_now(&app)?;
-            }
-            if let Some(why) = waiting() {
+            // On what Music's library hasn't shown yet, it waits, at once:
+            // the window's `expected` was drawn before the library showed it,
+            // so a read now could only turn this into a refusal by S5. Where
+            // Music sends no notice (macOS 11, 12), a read in the background
+            // lets the window catch up.
+            let waiting = crate::music_pending::refusal_for_edit(&PENDING.lock(), &request.edit, Instant::now());
+            if let Some(why) = waiting {
+                tracing::info!(target: "music_link", "an edit waits for Music's library: {why}");
+                // One such read at a time, however often it is asked.
+                if !crate::itunes_link::notifying() && !CATCHING_UP.swap(true, Ordering::SeqCst) {
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        // Cleared however the read ends, a panic included.
+                        struct Done;
+                        impl Drop for Done {
+                            fn drop(&mut self) {
+                                CATCHING_UP.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        let _done = Done;
+                        if let Err(e) = crate::itunes_link::refresh_now(&app) {
+                            tracing::warn!(target: "music_link", "Music's library could not be read for a waiting edit: {}", e.message);
+                        }
+                    });
+                }
                 return Err(AppError::new(ErrorKind::Conflict, why));
             }
             let report = run_one(&app, backups, &request)?;
@@ -4115,7 +4171,7 @@ pub mod app {
         // recent (iTunesLibrary lags), or no read was taken (the link not
         // watching).
         if !crate::itunes_link::read_is_current() {
-            crate::itunes_link::refresh_now(app)?;
+            crate::itunes_link::refresh_now_unless_current(app)?;
         }
         // An edit Music's library still hasn't shown waits, with no Keep or
         // Take Out: the window shows it waiting.

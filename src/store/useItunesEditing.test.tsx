@@ -14,7 +14,7 @@ declare global {
 /** The backend the hook reaches: what it answers, and what was called. */
 const held = vi.hoisted(() => {
   const answers: { verdict: unknown; canary: unknown[] } = { verdict: null, canary: [] };
-  return { calls: new Array<string>(), ...answers };
+  return { calls: new Array<string>(), requests: new Array<unknown>(), ...answers };
 });
 
 const LINK: MusicLinkState = {
@@ -23,8 +23,9 @@ const LINK: MusicLinkState = {
 
 vi.mock("@/ipc/client", () => ({
   getBackend: () => Promise.resolve({
-    itunesEdit: () => {
+    itunesEdit: (request: unknown) => {
       held.calls.push("edit");
+      held.requests.push(request);
       return Promise.resolve<MusicEditReport>({ what: "rename \"HOUSE\" to \"x\"", verdict: held.verdict as MusicEditReport["verdict"], checks: [], events: [], journal: "/j" });
     },
     itunesLinkState: () => Promise.resolve(LINK),
@@ -52,9 +53,21 @@ let editing: ItunesEditing;
 const said = { reported: [] as string[], refused: [] as string[], asked: [] as string[] };
 let answers: boolean[] = [];
 
+const folder = { id: "music:00000000000000F1", kind: "itunesFolder", name: "Sandbox" } as TreeNode;
+const libraryWith = (children: string[]) => ({
+  generation: children.length,
+  top: null,
+  nodes: [
+    { ...node, expected: { kind: "playlist", id: "A1", name: "HOUSE", parent: null, count: 0, order: "0" } },
+    { ...folder, expected: { kind: "folder", id: "F1", name: "Sandbox", parent: null, children } },
+  ],
+});
+let shownLibrary = libraryWith([]);
+let nameTyped: Promise<string | null> = Promise.resolve(null);
+
 function Probe() {
   const itunes = {
-    library: { generation: 1, top: null, nodes: [{ ...node, expected: { kind: "playlist", id: "A1", name: "HOUSE", parent: null, count: 0, order: "0" } }] },
+    library: shownLibrary,
     link: LINK,
     setLink: () => undefined,
   } as unknown as Itunes;
@@ -67,7 +80,7 @@ function Probe() {
       return Promise.resolve(answers.shift() ?? false);
     },
     askDuplicates: () => Promise.resolve(false),
-    askName: () => Promise.resolve(null),
+    askName: () => nameTyped,
     untitled: { playlist: "Untitled Playlist", folder: "Untitled Folder" },
   });
   return null;
@@ -79,6 +92,9 @@ async function settle() {
 
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  shownLibrary = libraryWith([]);
+  nameTyped = Promise.resolve(null);
+  held.requests = [];
   held.calls = [];
   held.canary = [];
   said.reported = [];
@@ -139,5 +155,21 @@ describe("the version check (§9.13 (b))", () => {
     answers = [false];
     await act(() => editing.runCheck());
     expect(held.calls).toEqual(["canary"]);
+  });
+});
+
+describe("a new playlist", () => {
+  it("is sent against the folder as Music's newest read shows it once the name is typed", async () => {
+    held.verdict = { kind: "sent", events: 1 };
+    let type: (name: string) => void = () => undefined;
+    nameTyped = new Promise((resolve) => { type = resolve; });
+    act(() => editing.newPlaylist(folder, false));
+    // A read arrives while the name is being typed: the folder now holds one more.
+    shownLibrary = libraryWith(["C1"]);
+    act(() => root.render(<Probe />));
+    type("B");
+    await settle();
+    const sent = held.requests[0] as { expected: { children?: string[] }[] };
+    expect(sent.expected[0]?.children).toEqual(["C1"]);
   });
 });
