@@ -52,6 +52,17 @@ fn flush_with(file: &std::fs::File, full: impl FnOnce(&std::fs::File) -> std::io
     }
 }
 
+/// Pushes a file's data to the device without the drive-cache barrier
+/// (plain `fsync` on Apple systems, where [`flush`] adds `F_FULLFSYNC`). For
+/// many files written together: each is pushed, then one [`flush`] of a later
+/// file asks the drive to write its cache once for all of them.
+pub fn push(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    return rustix::fs::fsync(file).map_err(std::io::Error::from);
+    #[cfg(not(target_vendor = "apple"))]
+    file.sync_all()
+}
+
 /// Whether the filesystem rejected an operation it does not implement
 /// (`ENOTSUP`/`EOPNOTSUPP`, or `ENOSYS`), as opposed to failing it.
 #[must_use]

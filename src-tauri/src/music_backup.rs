@@ -76,8 +76,13 @@ const PINNED: &str = "pinned";
 pub const WAIT: Duration = Duration::from_secs(120);
 
 mod prune;
-/// How long the bundle's files must hold still before and after the copy.
-const STILL_FOR: Duration = Duration::from_secs(5);
+/// How long Music must have left every file of its bundle alone before it is
+/// copied: the guarantee the old 5 s wait gave, without the wait when idle.
+const QUIET: Duration = Duration::from_secs(5);
+/// How often a bundle that is not yet quiet is looked at again, and how many
+/// times (15 s in all) before it is left out.
+const POLL: Duration = Duration::from_millis(500);
+const POLLS: u32 = 30;
 /// The least free space left after a set: max(10 GB, twice the set).
 const MIN_FREE: u64 = 10 * 1024 * 1024 * 1024;
 
@@ -195,31 +200,88 @@ fn stillness(bundle: &Path) -> std::io::Result<Stillness> {
     Ok(files)
 }
 
-fn copy_tree(from: &Path, to: &Path, files: &Stillness) -> std::io::Result<u64> {
+/// Clones a file (`backup_copy::try_clone`): false where it cannot be
+/// cloned here. A clone on APFS shares the blocks, takes no time, and is a
+/// snapshot of the file at one moment, unflushed data included.
+type CloneFile<'a> = dyn Fn(&Path, &Path) -> std::io::Result<bool> + 'a;
+
+/// Clones each file of `files` from `from` into `to`, copying where a clone
+/// cannot be made. Each file's data is pushed to the device and each folder
+/// flushed once; the `F_FULLFSYNC` of `manifest.json`, written after, writes
+/// the drive's cache for all of them.
+fn copy_tree(from: &Path, to: &Path, files: &Stillness, clone: &CloneFile<'_>) -> std::io::Result<u64> {
     let mut bytes = 0;
-    for file in files.keys() {
+    let mut dirs = std::collections::BTreeSet::new();
+    for (file, (len, _)) in files {
         let Ok(relative) = file.strip_prefix(from) else { continue };
         let target = to.join(relative);
         if let Some(parent) = target.parent() {
             crate::durable::create_dir_all(parent)?;
+            dirs.insert(parent.to_path_buf());
         }
-        bytes += rbl_core::durable::copy(file, &target)?;
+        // The staging folder is the set's own, so a copy goes straight in.
+        if !clone(file, &target)? {
+            fs::copy(file, &target)?;
+        }
+        // Written to only on Windows, whose flush needs a writable handle; a
+        // copy keeps the source's mode, which may be read-only.
+        rbl_core::durable::push(&fs::File::options().read(true).write(cfg!(windows)).open(&target)?)?;
+        // As read before the copy: the check after it holds the size to that.
+        bytes += len;
+    }
+    for dir in dirs {
+        crate::durable::sync_dir(&dir)?;
     }
     Ok(bytes)
 }
 
-/// Copies the bundle only if its files hold still for [`STILL_FOR`] before
-/// and stay unchanged through the copy; otherwise the copy is removed and
-/// the reason kept.
-fn copy_bundle(bundle: &Path, before: &Stillness, into: &Path, wait: &dyn Fn(Duration)) -> BundleOutcome {
-    let skipped = |reason: &str| BundleOutcome::Skipped { reason: reason.to_owned() };
-    wait(STILL_FOR);
-    if stillness(bundle).ok().as_ref() != Some(before) {
-        return skipped("Music was writing its library; try again when Music is idle");
+/// When each folder of a bundle last changed: a file renamed or deleted in
+/// it changes the folder, not the file.
+fn folder_times(bundle: &Path) -> std::io::Result<Vec<std::time::SystemTime>> {
+    let mut times = Vec::new();
+    let mut stack = vec![bundle.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        times.push(fs::symlink_metadata(&dir)?.modified()?);
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.metadata()?.is_dir() {
+                stack.push(entry.path());
+            }
+        }
     }
+    Ok(times)
+}
+
+/// The bundle's files once Music has left it alone for [`QUIET`] (every
+/// file and every folder), starting from `files` and looking again every
+/// [`POLL`] up to [`POLLS`] times. None if it never did, or something in it
+/// is dated in the future.
+fn quiet(bundle: &Path, mut files: Stillness, wait: &dyn Fn(Duration)) -> Option<Stillness> {
+    for poll in 0..=POLLS {
+        if poll > 0 {
+            wait(POLL);
+            files = stillness(bundle).ok()?;
+        }
+        let now = std::time::SystemTime::now();
+        let old = |modified: &std::time::SystemTime| now.duration_since(*modified).is_ok_and(|age| age >= QUIET);
+        if files.values().all(|(_, modified)| old(modified)) && folder_times(bundle).ok()?.iter().all(old) {
+            return Some(files);
+        }
+    }
+    None
+}
+
+/// Copies the bundle only once its files are quiet ([`quiet`]) and if they
+/// stay unchanged through the copy; otherwise the copy is removed and the
+/// reason kept.
+fn copy_bundle(bundle: &Path, first: Stillness, into: &Path, wait: &dyn Fn(Duration), clone: &CloneFile<'_>) -> BundleOutcome {
+    let skipped = |reason: &str| BundleOutcome::Skipped { reason: reason.to_owned() };
+    let Some(before) = quiet(bundle, first, wait) else {
+        return skipped("Music was writing its library; try again when Music is idle");
+    };
     let target = into.join("Music Library.musiclibrary");
-    let outcome = match copy_tree(bundle, &target, before) {
-        Ok(bytes) if stillness(bundle).ok().as_ref() == Some(before) => {
+    let outcome = match copy_tree(bundle, &target, &before, clone) {
+        Ok(bytes) if stillness(bundle).ok().as_ref() == Some(&before) => {
             return BundleOutcome::Copied { source: bundle.to_path_buf(), bytes };
         }
         Ok(_) => skipped("Music wrote its library during the copy; try again when Music is idle"),
@@ -243,12 +305,14 @@ fn reserve(root: &Path) -> PathBuf {
     }
 }
 
-/// Writes a file in the staging folder and flushes it to the disk
-/// (`sync_all` is `F_FULLFSYNC` on macOS), before the set is renamed whole.
-fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes a file in the staging folder and saves it with `sync`: a full
+/// flush (`rbl_core::durable::flush`), or, for one of many files, a push
+/// (`rbl_core::durable::push`), whose drive cache the `F_FULLFSYNC` of
+/// `manifest.json`, written after them all, writes once for every one.
+fn stage(path: &Path, bytes: &[u8], sync: fn(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     let mut file = fs::File::create(path)?;
     file.write_all(bytes)?;
-    file.sync_all()
+    sync(&file)
 }
 
 /// How long each phase of a backup took (§9.11 phase 1), logged when it is
@@ -316,18 +380,18 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
     timer.lap("prepare");
     let result = (|| {
         fs::create_dir(staging.join("m3u8")).map_err(io("The Music backup could not be started"))?;
-        stage(&staging.join("playlists.json"), &json).map_err(io("playlists.json could not be written"))?;
+        stage(&staging.join("playlists.json"), &json, rbl_core::durable::flush).map_err(io("playlists.json could not be written"))?;
         timer.lap("playlists.json");
         let by_id: HashMap<u64, &MusicPlaylist> = export.playlists.iter().map(|p| (p.id, p)).collect();
         let mut m3u8_files = 0;
         for playlist in export.playlists.iter().filter(|p| p.kind != MusicPlaylistKind::Folder) {
             let file = staging.join("m3u8").join(m3u8_name(playlist));
-            stage(&file, m3u8(&export, &by_id, playlist).as_bytes()).map_err(io("A playlist file could not be written"))?;
+            stage(&file, m3u8(&export, &by_id, playlist).as_bytes(), rbl_core::durable::push).map_err(io("A playlist file could not be written"))?;
             m3u8_files += 1;
         }
         timer.lap("m3u8");
         let bundle = match (&sources.bundle, bundle_before) {
-            (Some(bundle), Some(Ok(before))) => copy_bundle(bundle, &before, &staging, sources.wait),
+            (Some(bundle), Some(Ok(first))) => copy_bundle(bundle, first, &staging, sources.wait, &crate::backup_copy::try_clone),
             (Some(bundle), _) => BundleOutcome::Skipped { reason: format!("{} could not be read", bundle.display()) },
             (None, _) => BundleOutcome::Skipped { reason: "Music's library bundle was not found".into() },
         };
@@ -580,12 +644,125 @@ mod tests {
         assert_eq!(differences(&a, &b), vec!["HOUSE/Disco".to_owned(), "HOUSE/Disco".to_owned(), "New".to_owned()]);
     }
 
+    /// Dates a file `ago` in the past (or, negative, in the future).
+    fn age(file: &Path, ago: i64) {
+        let now = std::time::SystemTime::now();
+        let at = if ago >= 0 { now - Duration::from_secs(ago.unsigned_abs()) } else { now + Duration::from_secs(ago.unsigned_abs()) };
+        fs::File::options().write(true).open(file).unwrap().set_modified(at).unwrap();
+    }
+
+    /// A bundle Music last wrote a minute ago.
     fn bundle(dir: &Path) -> PathBuf {
         let bundle = dir.join("Music Library.musiclibrary");
         fs::create_dir_all(&bundle).unwrap();
-        fs::write(bundle.join("Library.musicdb"), b"db").unwrap();
-        fs::write(bundle.join("Preferences.plist"), b"prefs").unwrap();
+        for (name, bytes) in [("Library.musicdb", &b"db"[..]), ("Preferences.plist", &b"prefs"[..])] {
+            fs::write(bundle.join(name), bytes).unwrap();
+            age(&bundle.join(name), 60);
+        }
+        age_folder(&bundle, 60);
         bundle
+    }
+
+    fn age_folder(dir: &Path, ago: u64) {
+        let at = std::time::SystemTime::now() - Duration::from_secs(ago);
+        let times = fs::FileTimes::new().set_modified(at).set_accessed(at);
+        // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS, and
+        // sets its times only through a writable handle; Unix opens it read-only.
+        #[cfg(windows)]
+        let folder = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(dir).unwrap()
+        };
+        #[cfg(not(windows))]
+        let folder = fs::File::open(dir).unwrap();
+        folder.set_times(times).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_music_writes_during_the_copy_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        let into = dir.path().join("set");
+        // Music saves while its files are being cloned.
+        let clone = |from: &Path, to: &Path| {
+            fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
+            crate::backup_copy::try_clone(from, to)
+        };
+        let outcome = copy_bundle(&source, stillness(&source).unwrap(), &into, &no_wait, &clone);
+        assert!(matches!(outcome, BundleOutcome::Skipped { .. }), "{outcome:?}");
+        assert!(!into.join("Music Library.musiclibrary").exists());
+    }
+
+    #[test]
+    fn a_file_renamed_or_removed_in_the_bundle_is_not_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        // A save by rename leaves old file times but a fresh folder time.
+        fs::remove_file(source.join("Preferences.plist")).unwrap();
+        let outcome = copy_bundle(&source, stillness(&source).unwrap(), &dir.path().join("set"), &no_wait, &crate::backup_copy::try_clone);
+        assert!(matches!(outcome, BundleOutcome::Skipped { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_bundle_is_copied_once_music_has_left_it_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        // Music wrote a moment ago; time passes while the set waits.
+        fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
+        let waits = std::cell::Cell::new(0);
+        let wait = |_: Duration| {
+            waits.set(waits.get() + 1);
+            age(&source.join("Library.musicdb"), 10);
+        };
+        let into = dir.path().join("set");
+        let clone = crate::backup_copy::try_clone;
+        let outcome = copy_bundle(&source, stillness(&source).unwrap(), &into, &wait, &clone);
+        assert!(matches!(outcome, BundleOutcome::Copied { bytes: 14, .. }), "{outcome:?}");
+        assert_eq!(waits.get(), 1);
+        assert_eq!(fs::read(into.join("Music Library.musiclibrary/Library.musicdb")).unwrap(), b"db, newer");
+        // An idle Music is not waited for at all.
+        let again = dir.path().join("again");
+        let outcome = copy_bundle(&source, stillness(&source).unwrap(), &again, &|_| panic!("waited for an idle bundle"), &clone);
+        assert!(matches!(outcome, BundleOutcome::Copied { .. }));
+    }
+
+    #[test]
+    fn a_bundle_dated_in_the_future_is_not_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        age(&source.join("Preferences.plist"), -3600);
+        let outcome = copy_bundle(&source, stillness(&source).unwrap(), &dir.path().join("set"), &no_wait, &crate::backup_copy::try_clone);
+        assert!(matches!(outcome, BundleOutcome::Skipped { .. }), "{outcome:?}");
+        assert!(!dir.path().join("set/Music Library.musiclibrary").exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_cloned_here_is_copied_and_any_other_error_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = bundle(dir.path());
+        let files = stillness(&source).unwrap();
+        let elsewhere = |_: &Path, _: &Path| Ok(false);
+        let bytes = copy_tree(&source, &dir.path().join("copied"), &files, &elsewhere).unwrap();
+        assert_eq!(bytes, 7);
+        assert_eq!(fs::read(dir.path().join("copied/Preferences.plist")).unwrap(), b"prefs");
+        let denied = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(copy_tree(&source, &dir.path().join("denied"), &files, &denied).is_err());
+    }
+
+    /// The clone itself, on the dev Mac's APFS temp folder. It must be a
+    /// clone: a fallback copy here would prove nothing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clone_holds_data_written_but_not_yet_flushed() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("Library.musicdb");
+        // Kept open and never flushed, as Music's own file may be.
+        let mut file = fs::File::create(&from).unwrap();
+        file.write_all(b"written, never flushed").unwrap();
+        let to = dir.path().join("clone");
+        assert!(crate::backup_copy::try_clone(&from, &to).unwrap(), "clonefile on APFS");
+        assert_eq!(fs::read(&to).unwrap(), b"written, never flushed");
     }
 
     #[test]
@@ -619,11 +796,9 @@ mod tests {
         let source = bundle(dir.path());
         let root = dir.path().join("Music backups");
         let read = |_: Detail| Ok(library());
-        // Music writes while the set waits for its files to hold still.
-        let wait = |_: Duration| {
-            std::thread::sleep(Duration::from_millis(20));
-            fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
-        };
+        // Music keeps writing while the set waits for it to stop.
+        fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
+        let wait = |_: Duration| fs::write(source.join("Library.musicdb"), b"db, newer").unwrap();
         let (path, manifest) = create_in(&root, &Sources { read: &read, bundle: Some(source.clone()), wait: &wait, pin: false }).unwrap();
         assert!(matches!(manifest.bundle, BundleOutcome::Skipped { .. }));
         assert!(!path.join("Music Library.musiclibrary").exists());

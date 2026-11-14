@@ -1205,3 +1205,12 @@ Four phases, each one tested, run through /simplify, reviewed by Opus to GREEN, 
 - **Lock order:** `RUNNING → BACKGROUND_READ` for the background backup, and `BACKGROUND_READ → INDEXING` for the prebuild (the reverse of the plan text). An edit's own backup takes only `RUNNING`; a drop takes only `INDEXING`. Nothing holding `INDEXING` takes anything but leaf locks (`held`, `SNAPSHOT`), so there is no cycle. An edit can still wait on a prebuild indirectly (its backup waits on `RUNNING`, held by a background backup waiting on `BACKGROUND_READ`). That wait is bounded, adding up to one index build (~6.5 s). The prebuild reads the generation only once it holds `BACKGROUND_READ`. So a drop never waits on `INDEXING` behind a backup's export, and a request that went stale meanwhile finds the newer index already held.
 - **`IndexCache::get` looks for a held index before taking `INDEXING`,** so a drop with the index built never waits.
 - **Not done: reusing the index when only playlists changed.** `MusicSnapshot.files` covers only tracks in playlists, so it can't tell whether a file elsewhere in the library changed.
+
+**Phase 4 as built (2026-11-14, after /simplify).**
+- **Cloning reuses `backup_copy::try_clone`** (CLONE_NOFOLLOW|CLONE_NOOWNERCOPY; false on EXDEV/ENOTSUP/ENOSYS). It does not have a wrapper of its own.
+- **One drive-cache flush per set.** Each cloned or copied bundle file is pushed (plain `fsync`), each folder gets `sync_dir` once, and the `F_FULLFSYNC` of `manifest.json` writes the drive cache for all of them, as for the m3u8 files.
+- **Each copy that falls back** goes straight into the private staging folder.
+- **The plain-fsync helper is `rbl_core::durable::push`** (called `fsync` in the plan text above). On Windows the target is opened writable for the flush.
+- **The quiet check also needs every bundle folder's modification time to be at least `QUIET` old,** so a save by rename or a delete counts as a write (Opus review, phase 4).
+- **The quiet check starts from the stat walk the free-space estimate already made.** A bundle that never goes quiet is given up after 30 waits (15 s), with no wait after the last look.
+- **Measured on the real library** (debug build, warm cache): a whole set takes 10–14 s, against 21 s before; the library reads vary from run to run. The bundle clone takes 77 ms, the 429 m3u8 files 249 ms, the export read 6.5 s and the verify read 3.3 s. The two library reads are what's left, and in shadow mode they now run in the background.

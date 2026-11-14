@@ -210,6 +210,18 @@ fn buffered_copy(source: &Path, target: &Path, progress: &mut Progress<'_>) -> i
     Ok(bytes)
 }
 
+/// Clones `source` to `target` where the file system can (APFS on macOS):
+/// false when it cannot here, and the file must be copied instead.
+pub(crate) fn try_clone(source: &Path, target: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    return mac::try_clone(source, target);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (source, target);
+        Ok(false)
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod mac {
