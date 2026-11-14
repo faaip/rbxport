@@ -769,6 +769,10 @@ fn a_shadow_begin_with_no_end_leaves_nothing_indeterminate() {
     assert_eq!(journal.unfinished_sends().unwrap(), Vec::new());
 }
 
+fn end(request: &str) -> JournalLine {
+    JournalLine::End { request: request.into(), outcome: EndOutcome::Completed, ended_at: String::new(), ms: 0, reads: 0 }
+}
+
 fn begin(env: &TestEnv, request: &str, sends: bool) -> JournalLine {
     JournalLine::Begin {
         v: JOURNAL_VERSION,
@@ -789,7 +793,7 @@ fn a_sending_begin_with_no_end_leaves_its_playlist_indeterminate_even_after_a_to
     let (_dir, journal) = journal();
     let env = env();
     journal.write(&begin(&env, "done", true)).unwrap();
-    journal.write(&JournalLine::End { request: "done".into(), outcome: EndOutcome::Completed }).unwrap();
+    journal.write(&end("done")).unwrap();
     journal.write(&begin(&env, "cut", true)).unwrap();
     // A crash tore the next line; the line written after it is still read.
     std::fs::OpenOptions::new().append(true).open(journal.path()).unwrap().write_all(b"{\"line\":\"ev").unwrap();
@@ -799,7 +803,7 @@ fn a_sending_begin_with_no_end_leaves_its_playlist_indeterminate_even_after_a_to
     assert_eq!(open[0].1, vec![HOUSE]);
     // A line that is whole but unreadable, not the torn last one, is an error.
     std::fs::OpenOptions::new().append(true).open(journal.path()).unwrap().write_all(b"{\"line\":\"what\"}\n").unwrap();
-    journal.write(&JournalLine::End { request: "after".into(), outcome: EndOutcome::Completed }).unwrap();
+    journal.write(&end("after")).unwrap();
     assert!(journal.unfinished_sends().is_err());
 }
 
@@ -997,4 +1001,50 @@ fn a_ticked_playlist_that_shrinks_or_vanishes_raises_an_alert_until_it_recovers(
     assert_eq!(open.iter().map(|a| a.id).collect::<Vec<_>>(), [DISCO]);
     // A small playlist losing more than half alerts too.
     assert!(shrank(4, 1) && !shrank(4, 2) && !shrank(100, 80) && shrank(100, 79) && shrank(1000, 899));
+}
+
+#[test]
+fn the_journal_times_each_check_and_event_and_counts_every_apple_event() {
+    let mut music = library();
+    music.per_read = Duration::from_millis(10);
+    let env = env_with(music);
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] }));
+    assert!(sound(&report), "{report:?}");
+    let lines = lines(&journal);
+    let (ended_at, total, reads) = match lines.last() {
+        Some(JournalLine::End { ended_at, ms, reads, .. }) => (ended_at.clone(), *ms, *reads),
+        other => panic!("{other:?}"),
+    };
+    assert_ne!(ended_at, "");
+    assert_eq!(reads, env.music.reads.get() as u64, "every read the edit sent is counted");
+    assert_eq!(total, 10 * reads, "the whole edit is timed on the edit's clock");
+    let events: Vec<(String, u64, u64)> = lines
+        .iter()
+        .filter_map(|l| match l {
+            JournalLine::Event { at, ms, reads, .. } => Some((at.clone(), *ms, *reads)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|(at, ms, reads)| !at.is_empty() && *reads > 0 && *ms == 10 * reads), "{events:?}");
+    let checks: u64 = report.checks.iter().map(|c| c.ms).sum();
+    assert!(report.checks.iter().any(|c| c.name == "music state" && c.ms > 0), "{:?}", report.checks);
+    assert!(checks <= total);
+}
+
+#[test]
+fn journal_lines_written_before_timing_still_read() {
+    let (_dir, journal) = journal();
+    let old = concat!(
+        r#"{"line":"begin","v":1,"request":"old","mode":"shadow","sends":true,"at":"","what":"","edit":{"kind":"deletePlaylist","id":"0000000000000001"},"expected":[],"state":[],"checks":[{"name":"mode","passed":true,"detail":""}]}"#,
+        "\n",
+        r#"{"line":"event","request":"old","n":1,"what":"x","aeprint":"","check":{"Ok":null},"outcome":"matched"}"#,
+        "\n",
+        r#"{"line":"end","request":"old","outcome":{"kind":"completed"}}"#,
+        "\n",
+    );
+    std::fs::write(journal.path(), old).unwrap();
+    journal.write(&end("later")).unwrap();
+    assert_eq!(journal.unfinished_sends().unwrap(), Vec::new());
 }

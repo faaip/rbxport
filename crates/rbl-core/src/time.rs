@@ -31,11 +31,17 @@ pub fn now() -> String {
     format_utc(secs, since.subsec_millis())
 }
 
+/// A duration in whole milliseconds, saturating, for logs and journals.
+#[must_use]
+pub fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Milliseconds since the epoch, as rekordbox stamps a stick's sync record.
 #[must_use]
 pub fn unix_millis() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    millis(since)
 }
 
 /// Milliseconds since the epoch of a moment as the database stores it

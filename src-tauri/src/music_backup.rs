@@ -243,6 +243,35 @@ fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+/// How long each phase of a backup took (§9.11 phase 1), logged when it is
+/// dropped, so a backup that failed or was refused at any point is logged too.
+struct Phases {
+    began: std::time::Instant,
+    last: std::time::Instant,
+    laps: Vec<(&'static str, u64)>,
+    made: bool,
+}
+
+impl Phases {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self { began: now, last: now, laps: Vec::new(), made: false }
+    }
+
+    fn lap(&mut self, phase: &'static str) {
+        let now = std::time::Instant::now();
+        self.laps.push((phase, rbl_core::time::millis(now.duration_since(self.last))));
+        self.last = now;
+    }
+}
+
+impl Drop for Phases {
+    fn drop(&mut self) {
+        let laps: Vec<String> = self.laps.iter().map(|(phase, ms)| format!("{phase} {ms} ms")).collect();
+        tracing::info!(target: "music_speed", total_ms = rbl_core::time::millis(self.began.elapsed()), made = self.made, "Music backup: {}", laps.join(", "));
+    }
+}
+
 /// Everything a set is made from, so it can be made from fixtures in tests.
 pub struct Sources<'a> {
     pub read: &'a dyn Fn(Detail) -> AppResult<LibraryExport>,
@@ -252,8 +281,10 @@ pub struct Sources<'a> {
 
 /// Takes one backup set in `root`. The set's folder on success.
 pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Manifest)> {
+    let mut timer = Phases::start();
     crate::durable::create_dir_all(root).map_err(io("The Music backup folder could not be made"))?;
     let export = (sources.read)(Detail::Tracks)?;
+    timer.lap("export read");
     let json = serde_json::to_vec_pretty(&export).map_err(|e| error(e.to_string()))?;
     let bundle_before = sources.bundle.as_deref().map(stillness);
     let bundle_bytes: u64 = match &bundle_before {
@@ -272,9 +303,11 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
     let staging = PathBuf::from(format!("{}{PARTIAL}", final_path.display()));
     // `create_dir`, not `_all`: a staging folder another backup made is never shared.
     fs::create_dir(&staging).map_err(io("The Music backup could not be started"))?;
+    timer.lap("prepare");
     let result = (|| {
         fs::create_dir(staging.join("m3u8")).map_err(io("The Music backup could not be started"))?;
         stage(&staging.join("playlists.json"), &json).map_err(io("playlists.json could not be written"))?;
+        timer.lap("playlists.json");
         let by_id: HashMap<u64, &MusicPlaylist> = export.playlists.iter().map(|p| (p.id, p)).collect();
         let mut m3u8_files = 0;
         for playlist in export.playlists.iter().filter(|p| p.kind != MusicPlaylistKind::Folder) {
@@ -282,11 +315,13 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
             stage(&file, m3u8(&export, &by_id, playlist).as_bytes()).map_err(io("A playlist file could not be written"))?;
             m3u8_files += 1;
         }
+        timer.lap("m3u8");
         let bundle = match (&sources.bundle, bundle_before) {
             (Some(bundle), Some(Ok(before))) => copy_bundle(bundle, &before, &staging, sources.wait),
             (Some(bundle), _) => BundleOutcome::Skipped { reason: format!("{} could not be read", bundle.display()) },
             (None, _) => BundleOutcome::Skipped { reason: "Music's library bundle was not found".into() },
         };
+        timer.lap("bundle");
         // The file written is read back and set against a second read of
         // Music, so the set is known to say what Music holds.
         let written: LibraryExport = serde_json::from_slice(
@@ -297,6 +332,7 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
             return Err(error("playlists.json did not read back as written."));
         }
         let changed = differences(&written.playlists, &(sources.read)(Detail::Entries)?.playlists);
+        timer.lap("verify read");
         let verified = if changed.is_empty() { Verification::Matched } else { Verification::ChangedDuringBackup { playlists: changed } };
         let manifest = Manifest {
             format: FORMAT,
@@ -316,8 +352,10 @@ pub fn create_in(root: &Path, sources: &Sources<'_>) -> AppResult<(PathBuf, Mani
         crate::durable::sync_dir(&staging.join("m3u8")).map_err(io("The playlist files could not be saved"))?;
         rbl_core::durable::rename(&staging, &final_path).map_err(io("The Music backup could not be completed"))?;
         crate::durable::sync_dir(root).map_err(io("The Music backup could not be completed"))?;
+        timer.lap("finish");
         Ok(manifest)
     })();
+    timer.made = result.is_ok();
     match result {
         Ok(manifest) => Ok((final_path, manifest)),
         Err(e) => {

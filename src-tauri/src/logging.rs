@@ -44,6 +44,10 @@ const OUR_CRATES: [&str; 18] = [
     "rbl_onelibrary", "rbl_difftool",
 ];
 
+/// Log targets of our own that are not crate paths, so the crate list does
+/// not reach them: the Music link's journal notes, shadow probes and timings.
+const OUR_TARGETS: [&str; 3] = ["music_link", "music_shadow", "music_speed"];
+
 /// The level when `LOG_LEVEL` is not set.
 const DEFAULT_LEVEL: &str = "debug";
 
@@ -51,7 +55,7 @@ const DEFAULT_LEVEL: &str = "debug";
 /// dependencies at `warn` (or `error`, when even less is asked for).
 fn filter_for(level: &str) -> String {
     let deps = if level == "error" { "error" } else { "warn" };
-    let ours: Vec<String> = OUR_CRATES.iter().map(|c| format!("{c}={level}")).collect();
+    let ours: Vec<String> = OUR_CRATES.iter().chain(&OUR_TARGETS).map(|c| format!("{c}={level}")).collect();
     format!(
         "{deps},symphonia_bundle_mp3::layer3=error,symphonia_bundle_mp3::demuxer=error,{}",
         ours.join(",")
@@ -328,6 +332,17 @@ mod tests {
         assert!(filter.contains("rbl_link=trace"));
         assert!(filter.contains("rbxport=trace"));
         assert!(filter_for("error").starts_with("error,"));
+    }
+
+    #[test]
+    fn the_music_link_targets_follow_the_level() {
+        let filter = EnvFilter::new(filter_for("debug"));
+        let subscriber = tracing_subscriber::registry().with(filter);
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "music_speed", tracing::Level::INFO));
+            assert!(tracing::enabled!(target: "music_link", tracing::Level::INFO));
+            assert!(!tracing::enabled!(target: "some_dependency", tracing::Level::INFO));
+        });
     }
 
     /// A buffer of its own, so lines other tests log do not land in it.

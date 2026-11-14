@@ -394,10 +394,29 @@ pub enum JournalLine {
         /// log shows what the event acts on, not only ids.
         #[serde(default)]
         tracks: Vec<String>,
+        /// When it was checked.
+        #[serde(default)]
+        at: String,
+        /// How long planning and probing it took.
+        #[serde(default)]
+        ms: u64,
+        /// The Apple Events it cost, probes included.
+        #[serde(default)]
+        reads: u64,
     },
     End {
         request: String,
         outcome: EndOutcome,
+        #[serde(default)]
+        ended_at: String,
+        /// The whole edit, from its first check.
+        #[serde(default)]
+        ms: u64,
+        /// Every Apple Event the edit sent, the gate's identity read aside.
+        /// Beyond the events' own, these are the fact reads: the first, and
+        /// the fresh one before each later chunk.
+        #[serde(default)]
+        reads: u64,
     },
 }
 
@@ -520,6 +539,8 @@ fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
 // ---------------------------------------------------------------- the pipeline
 
 /// What the pipeline needs from the app, so tests can stand in for it.
+/// A new method must also be forwarded in [`Counted`], or a default body
+/// would silently stand in for the app's.
 pub trait Env {
     fn music(&self) -> &dyn Music;
     /// The latest iTunesLibrary read.
@@ -538,6 +559,10 @@ pub trait Env {
     fn now(&self) -> Instant;
     /// Told how old the facts are as each event is checked: for tests.
     fn checked_at(&self, _age: Duration) {}
+    /// The Apple Events sent so far, where they are counted.
+    fn reads(&self) -> u64 {
+        0
+    }
 }
 
 /// One check the pipeline ran.
@@ -547,6 +572,9 @@ pub struct Check {
     pub name: std::borrow::Cow<'static, str>,
     pub passed: bool,
     pub detail: String,
+    /// Milliseconds since the previous check, or since the edit began.
+    #[serde(default)]
+    pub ms: u64,
 }
 
 /// One event the edit would send, as checked.
@@ -588,6 +616,9 @@ struct Run<'a> {
     report: Report,
     journal: &'a Journal,
     request: &'a str,
+    env: &'a dyn Env,
+    /// When the last check ended, or the edit began: each check's `ms`.
+    last: Instant,
     /// Past the version and library gate: a refusal from here on is
     /// journalled, so the shadow log shows what stopped each edit.
     journalled: bool,
@@ -595,11 +626,18 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn pass(&mut self, name: &'static str, detail: impl Into<String>) {
-        self.report.checks.push(Check { name: name.into(), passed: true, detail: detail.into() });
+        self.check(name, true, detail.into());
     }
 
     fn fail(&mut self, name: &'static str, detail: impl Into<String>) {
-        self.report.checks.push(Check { name: name.into(), passed: false, detail: detail.into() });
+        self.check(name, false, detail.into());
+    }
+
+    fn check(&mut self, name: &'static str, passed: bool, detail: String) {
+        let now = self.env.now();
+        let ms = millis(now.saturating_duration_since(self.last));
+        self.last = now;
+        self.report.checks.push(Check { name: name.into(), passed, detail, ms });
     }
 
     fn refuse(mut self, name: &'static str, reason: impl Into<String>) -> Report {
@@ -622,6 +660,68 @@ impl Run<'_> {
     }
 }
 
+use rbl_core::time::millis;
+
+/// Milliseconds on the edit's clock since `since`.
+fn ms_since(env: &dyn Env, since: Instant) -> u64 {
+    millis(env.now().saturating_duration_since(since))
+}
+
+/// Music, counting the Apple Events an edit sends (reads only: asking which
+/// Music process is running sends none).
+struct Counting<'a> {
+    music: &'a dyn Music,
+    reads: std::cell::Cell<u64>,
+}
+
+impl Music for Counting<'_> {
+    fn process(&self) -> Option<crate::music_firewall::MusicProcess> {
+        self.music.process()
+    }
+
+    fn read(&self, read: &crate::music_firewall::CheckedRead<'_>, to: crate::music_firewall::MusicProcess) -> AppResult<crate::music_firewall::Desc> {
+        self.reads.set(self.reads.get() + 1);
+        self.music.read(read, to)
+    }
+}
+
+/// The app, with its Music counted: whatever the pipeline asks of
+/// `env.music()` is in the edit's count, so nothing can go around it.
+struct Counted<'a> {
+    env: &'a dyn Env,
+    music: Counting<'a>,
+}
+
+impl Env for Counted<'_> {
+    fn music(&self) -> &dyn Music {
+        &self.music
+    }
+    fn snapshot(&self) -> std::sync::Arc<MusicSnapshot> {
+        self.env.snapshot()
+    }
+    fn gate(&self, identity: Option<&Identity>) -> Result<(), String> {
+        self.env.gate(identity)
+    }
+    fn backup(&self, within: Duration) -> Result<(), String> {
+        self.env.backup(within)
+    }
+    fn paused(&self) -> bool {
+        self.env.paused()
+    }
+    fn shrink_locked(&self, playlist: u64) -> bool {
+        self.env.shrink_locked(playlist)
+    }
+    fn now(&self) -> Instant {
+        self.env.now()
+    }
+    fn checked_at(&self, age: Duration) {
+        self.env.checked_at(age);
+    }
+    fn reads(&self) -> u64 {
+        self.music.reads.get()
+    }
+}
+
 /// The S8 thresholds (§3, §8c item 1) for a removal of `removed` of `total`.
 fn removal_needs_confirmation(removed: u64, total: u64) -> bool {
     removed > (total / 10).max(20)
@@ -629,6 +729,11 @@ fn removal_needs_confirmation(removed: u64, total: u64) -> bool {
 
 /// Takes one edit through §9.2's steps and journals it. Nothing is sent.
 pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &EditRequest) -> Report {
+    // Every Apple Event from here is counted. The gate's library identity
+    // read goes to Music directly and is not.
+    let counted = Counted { env, music: Counting { music: env.music(), reads: std::cell::Cell::new(0) } };
+    let env: &dyn Env = &counted;
+    let start = env.now();
     let snapshot = env.snapshot();
     let names: HashMap<u64, &MusicPlaylist> = snapshot.playlists.iter().map(|p| (p.id, p)).collect();
     let name = |id: u64| names.get(&id).map_or_else(|| hex(id), |p| format!("\"{}\"", p.name));
@@ -643,6 +748,8 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         },
         journal,
         request: &request.request,
+        env,
+        last: start,
         journalled: false,
     };
 
@@ -763,7 +870,13 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         return run.refuse("journal", e.full_message());
     }
     let outcome = events(env, &mut run, request, &known, &steps, (facts, ids, read_at));
-    let end = JournalLine::End { request: request.request.clone(), outcome: outcome.clone() };
+    let end = JournalLine::End {
+        request: request.request.clone(),
+        outcome: outcome.clone(),
+        ended_at: rbl_core::time::now(),
+        ms: ms_since(env, start),
+        reads: env.reads(),
+    };
     // The end line says it all from here: no separate refusal line.
     run.journalled = false;
     if let Err(e) = run.journal.write(&end) {
@@ -1120,7 +1233,9 @@ fn events(
             let Some(event) = build_event(step, target, &facts, &ids) else {
                 return refused(next, "Music no longer has something this edit names.".into());
             };
+            let (started_at, reads_before) = (env.now(), env.reads());
             let planned = music_shadow::plan_probing(env.music(), &facts, &ids, &what, &event, &mut seen);
+            let (ms, reads) = (ms_since(env, started_at), env.reads() - reads_before);
             let depends = !applied.is_empty() && matches!(step, Step::Remove { .. } | Step::DeleteEmptyPlaylist | Step::Append { .. });
             let outcome = if planned.check.is_err() || planned.probes.iter().any(|p| p.outcome() == Outcome::Mismatch) {
                 EventOutcome::Mismatch
@@ -1143,6 +1258,9 @@ fn events(
                 check: planned.check.clone(),
                 outcome,
                 tracks,
+                at: rbl_core::time::now(),
+                ms,
+                reads,
             };
             if let Err(e) = run.journal.write(&line) {
                 return refused(next, e.full_message());

@@ -229,10 +229,14 @@ pub(crate) fn snapshot() -> AppResult<Arc<MusicSnapshot>> {
 /// Reads Music's library and keeps it. The new generation when it differs
 /// from the last read, which is what the window is told about.
 fn refresh() -> AppResult<Option<u64>> {
+    let began = std::time::Instant::now();
     let fresh = native::read()?;
+    let read_ms = rbl_core::time::millis(began.elapsed());
     let mut held =
         SNAPSHOT.lock().map_err(|_| AppError::new(ErrorKind::Internal, "The Music library state was poisoned."))?;
-    if held.as_ref().is_some_and(|(_, last)| **last == fresh) {
+    let changed = !held.as_ref().is_some_and(|(_, last)| **last == fresh);
+    tracing::info!(target: "music_speed", read_ms, changed, "Music read");
+    if !changed {
         return Ok(None);
     }
     let generation = GENERATIONS.fetch_add(1, Ordering::SeqCst) + 1;
@@ -665,10 +669,12 @@ fn file_index() -> AppResult<Arc<FileIndex>> {
             return Ok(index);
         }
     }
+    let began = std::time::Instant::now();
     let mut index: HashMap<PathBuf, Vec<u64>> = HashMap::new();
     for (track, path) in native::all_files()? {
         index.entry(rbl_core::durable::nfc_path(&path)).or_default().push(track);
     }
+    tracing::info!(target: "music_speed", ms = rbl_core::time::millis(began.elapsed()), files = index.len(), "drop file index built");
     let index = Arc::new(index);
     if let Ok(mut held) = FILES.lock() {
         *held = Some((generation, Arc::clone(&index)));
@@ -752,8 +758,12 @@ pub async fn itunes_match_tracks(state: State<'_, Arc<AppState>>, ids: Vec<Strin
                 (None, None) => PathBuf::new(),
             })
             .collect();
+        let began = std::time::Instant::now();
         let index = file_index()?;
+        let index_ms = rbl_core::time::millis(began.elapsed());
+        let matching = std::time::Instant::now();
         let mut matches = match_files(&index, &paths);
+        tracing::info!(target: "music_speed", index_ms, match_ms = rbl_core::time::millis(matching.elapsed()), files = paths.len(), "drop matched");
         // Which the playlist already holds, for the Add / Skip question.
         let held: HashSet<u64> = match (playlist, current()) {
             (Some(id), Some((_, snapshot))) => snapshot.playlists.iter().find(|p| p.id == id).map(|p| p.items.iter().copied().collect()).unwrap_or_default(),
