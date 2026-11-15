@@ -110,6 +110,32 @@ pub fn permutation(current: &[u64], target: &[u64]) -> Option<Vec<usize>> {
     target.iter().map(|track| at.get_mut(track)?.pop_front()).collect()
 }
 
+/// [`permutation`] with the last `places.len()` entries of `current` (those
+/// appended) put at `places` in `target`, ascending, one each, and the rest
+/// matched in order: an Undo of a Remove puts each copy of a track back where
+/// that copy was, not where the k-th copy was.
+#[must_use]
+pub fn permutation_placing(current: &[u64], target: &[u64], places: &[u32]) -> Option<Vec<usize>> {
+    let kept = current.len().checked_sub(places.len())?;
+    if current.len() != target.len() {
+        return None;
+    }
+    let mut perm: Vec<Option<usize>> = vec![None; target.len()];
+    for (i, &place) in places.iter().enumerate() {
+        let slot = perm.get_mut(place as usize)?;
+        if slot.is_some() || target[place as usize] != current[kept + i] {
+            return None;
+        }
+        *slot = Some(kept + i);
+    }
+    let rest: Vec<usize> = (0..target.len()).filter(|&k| perm[k].is_none()).collect();
+    let rest_tracks: Vec<u64> = rest.iter().map(|&k| target[k]).collect();
+    for (k, i) in rest.into_iter().zip(permutation(&current[..kept], &rest_tracks)?) {
+        perm[k] = Some(i);
+    }
+    perm.into_iter().collect()
+}
+
 /// Whether `perm` is one lift-and-insert: some entries lifted out and put
 /// down together as one run, in their old order, the rest keeping theirs.
 /// Every drag in a list shown in Music's order is one; a list sorted by a
@@ -386,5 +412,26 @@ mod tests {
         let mut shuffled: Vec<usize> = (0..50).collect();
         rng.shuffle(&mut shuffled);
         assert!(!lift_and_insert(&shuffled));
+    }
+
+    #[test]
+    fn placing_puts_each_appended_copy_at_its_place_and_matches_the_rest_in_order() {
+        // [x, T, y, z, T] with the first T removed: [x, y, z, T] plus T.
+        let current = [1, 3, 4, 2, 2];
+        let target = [1, 2, 3, 4, 2];
+        assert_eq!(permutation_placing(&current, &target, &[1]), Some(vec![0, 4, 1, 2, 3]));
+        assert_eq!(permutation(&current, &target), Some(vec![0, 3, 1, 2, 4]), "copies in order would swap them");
+        assert_eq!(permutation_placing(&current, &target, &[]), permutation(&current, &target));
+        // A place that holds another track, twice the same place, or out of range.
+        assert_eq!(permutation_placing(&current, &target, &[0]), None);
+        assert_eq!(permutation_placing(&[1, 2, 2], &[2, 1, 2], &[0, 0]), None);
+        assert_eq!(permutation_placing(&current, &target, &[9]), None);
+        let perm = permutation_placing(&current, &target, &[1]).unwrap();
+        assert!(is_permutation(&perm));
+        let mut seq = current.to_vec();
+        for m in plan(&perm).unwrap() {
+            apply(&mut seq, m);
+        }
+        assert_eq!(seq, target);
     }
 }

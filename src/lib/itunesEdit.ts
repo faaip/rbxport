@@ -193,3 +193,34 @@ export function tracksToAppend(plan: AppendPlan, addDuplicates: boolean): string
     return true;
   });
 }
+
+/** Said when an iTunes edit is asked for while another runs. */
+export const ANOTHER_EDIT_RUNNING = "Another iTunes edit is still running.";
+
+/** What the reorder gate reads of the open iTunes playlist and the list. */
+export interface ReorderState {
+  /** The playlist as the tree draws it: its name, hold and Send edits mark. */
+  node: { name: string; held?: true; live?: true };
+  /** Shown in Music's own order: no column sort, no search, no filter. */
+  inMusicOrder: boolean;
+  /** Its entries rbxport doesn't show (not downloaded, or not in the library). */
+  hidden: number;
+  /** Another iTunes edit is running. */
+  busy: boolean;
+}
+
+/**
+ * Why the open iTunes playlist can't be dragged into a new order now, or
+ * null when it can (reorder-in-music.md §11). The backend checks the drag
+ * again, whatever this says.
+ */
+export function reorderRefusal({ node, inMusicOrder, hidden, busy }: ReorderState): string | null {
+  if (node.held) return `${node.name} is on hold.`;
+  if (!inMusicOrder) return "Sort by Music's order and clear the search to reorder.";
+  if (!node.live) return `Send edits is off for ${node.name}.`;
+  if (hidden > 0) {
+    return `${node.name} has ${hidden === 1 ? "1 song" : `${hidden} songs`} rbxport doesn't show (not downloaded, or Apple Music songs not in your library), so it can't be reordered here. Reorder it in Music.`;
+  }
+  if (busy) return ANOTHER_EDIT_RUNNING;
+  return null;
+}

@@ -900,7 +900,13 @@ export interface TrackTableProps {
    * order of its own to change, and only while it is being shown in that
    * order rather than sorted by a column.
    */
-  onReorder?: ((order: readonly string[]) => void) | undefined;
+  onReorder?: ((order: readonly string[], viewId: number) => void) | undefined;
+  /**
+   * Why the rows can't be dragged into a new order here, said when a drag
+   * within the list is let go over it, with no drop line drawn. Only where
+   * reordering is offered at all and something stands in its way now.
+   */
+  reorderBlocked?: string | undefined;
   /**
    * Playlist > Renumber Track Order: write the order the list shows, sorted
    * by whatever column, as the playlist's own.
@@ -1125,7 +1131,7 @@ function rowKey(row: RowDto | undefined, slot: number | string | bigint, keyed: 
 export const TrackTable = memo(function TrackTable({
   deckTrackIds = NO_DECKS, onShowCollection, spec, onSortChange, onSelectionChange, onTotalsChange, title, query, onQueryChange, searchRef, searchField = "all", onSearchFieldChange,
   columns: layoutColumns, onColumnMove, onColumnResize, onColumnToggle, onColumnAutoSize,
-  onColumnAutoSizeAll, onFocusedRow, onDragTracks, dragging = false, onDropTracks, onDropFiles, onDragError, onRate, onComment, onReorder, onRenumber, subBrowser = false, onEditField, onEditColor, onEditBlocked, seed, onFirstRows,
+  onColumnAutoSizeAll, onFocusedRow, onDragTracks, dragging = false, onDropTracks, onDropFiles, onDragError, onRate, onComment, onReorder, reorderBlocked, onRenumber, subBrowser = false, onEditField, onEditColor, onEditBlocked, seed, onFirstRows,
   libraryGeneration, pendingEdits, pendingRows = 0, onSelectedTracks, onAnalyse,
   onShowInformation, onShowInFinder, onRemoveFromPlaylist: onRemoveFromLibraryPlaylist, onRemoveFromItunes, onRemoveFromHistory, onResetPlayCount,
   onRemoveFromCollection, onAutoRelocate, onRelocate, onConvertMemoryCues, readOnly = false,
@@ -1848,6 +1854,9 @@ export const TrackTable = memo(function TrackTable({
    * rewrites `TrackNo` from what it is handed, and a partial list would leave
    * the rest of the playlist to be appended in its old order.
    */
+  /** Why a drag let go within the list can't reorder it, where one is said. */
+  const blockedReason = onReorder ? undefined : reorderBlocked;
+
   const reorderDrop = useEventCallback((at: { index: number; below: boolean } | null = dropAt) => {
     const moved = carrying.current;
     // A drop on a row never reaches the table's own `onDrop`; the repeat stops
@@ -1872,7 +1881,7 @@ export const TrackTable = memo(function TrackTable({
       if (lifted.some(isEntryKey)) {
         reselect.current = { from: insertAt, to: insertAt + lifted.length - 1, token: view.token, tracks: lifted.map(trackIdOf) };
       }
-      onReorder([...staying.slice(0, insertAt), ...lifted, ...staying.slice(insertAt)]);
+      onReorder([...staying.slice(0, insertAt), ...lifted, ...staying.slice(insertAt)], viewId);
     })();
   });
 
@@ -2333,9 +2342,12 @@ export const TrackTable = memo(function TrackTable({
           e.preventDefault();
           e.dataTransfer.dropEffect = nativeTrackDragging() ? "copy" : "move";
         }
+        // Taken without a line, so letting go says why it can't be reordered.
+        if (carrying.current && blockedReason !== undefined) e.preventDefault();
       }}
       onDragOver={(e) => {
         if (carrying.current) {
+          if (blockedReason !== undefined) e.preventDefault();
           if (onReorder) autoscroll.move(e.clientX, e.clientY);
           if (onReorder && view.count > 0 && isBelowTracks(e.target, e.clientY)) {
             e.preventDefault();
@@ -2368,6 +2380,7 @@ export const TrackTable = memo(function TrackTable({
           if (onReorder && view.count > 0 && isBelowTracks(e.target, e.clientY)) {
             reorderDrop({ index: view.count - 1, below: true });
           }
+          if (blockedReason !== undefined) onDragError?.(blockedReason);
           return;
         }
         if (dragging && onDropTracks && (spec.source.kind === "playlist" || spec.source.kind === "itunes")) {

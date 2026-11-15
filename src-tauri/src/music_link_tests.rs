@@ -2437,13 +2437,29 @@ fn undo_of_an_append_is_refused_and_dropped_once_the_playlist_changed() {
 }
 
 #[test]
-fn undo_of_a_remove_appends_the_tracks_at_the_end_in_order() {
+fn undo_of_a_remove_puts_the_tracks_back_in_place_once_range_moves_passed() {
     let env = self::env();
     let mut store = sending_link();
     let entries = vec![Entry { position: 0, track: track_pid(1) }, Entry { position: 2, track: track_pid(3) }];
     let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
     assert_eq!(entries_of(&env, 101), [2, 2].map(track_pid));
+    // Not yet passed on this version: nothing is sent, and it stays undoable.
+    let sends = env.music.sends.get();
     let (report, _d) = undo(&env, &mut store, &done);
+    assert!(matches!(&report.verdict, Verdict::Refused { reason } if reason.contains("check first")), "{report:?}");
+    assert_eq!(env.music.sends.get(), sends);
+    store.reorder_passed = env.version.clone().into_iter().collect();
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid), "put back where they were");
+    // The old behaviour, behind the switch: re-added at the end (Q2).
+    let env = self::env();
+    let mut store = sending_link();
+    let entries = vec![Entry { position: 0, track: track_pid(1) }, Entry { position: 2, track: track_pid(3) }];
+    let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
+    env.refresh().unwrap();
+    let (_d, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &done.inverse_with(&env.snapshot(), false).unwrap());
     assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
     assert_eq!(entries_of(&env, 101), [2, 2, 1, 3].map(track_pid), "re-added at the end (Q2), in the playlist's old order");
     // Refused once the playlist changed meanwhile.
@@ -2707,6 +2723,7 @@ fn a_forced_re_read_after_a_truncation_finds_the_entries_icloud_dropped() {
 
 const SANDBOX_DIR: u64 = 0xD5;
 const DUMMY: u64 = 0x7050;
+const DUMMY2: u64 = 0x7051;
 
 /// The library with the sandbox folder and a dummy track by its artist.
 fn sandboxed() -> Fake {
@@ -2722,6 +2739,7 @@ fn sandboxed() -> Fake {
         entries: vec![],
     });
     music.tracks.borrow_mut().push(T { id: 5050, pid: DUMMY, cloud: *b"kUpl", artist: SANDBOX });
+    music.tracks.borrow_mut().push(T { id: 5051, pid: DUMMY2, cloud: *b"kUpl", artist: SANDBOX });
     music
 }
 
@@ -2735,8 +2753,8 @@ fn canary_env() -> (TestEnv, LinkStore) {
     env.version = Some(new_version());
     let mut store = sending_link();
     let proposal = propose_sandbox(&env).unwrap();
-    assert_eq!((proposal.folder, proposal.track), (SANDBOX_DIR, DUMMY));
-    set_up_sandbox(&env, &mut store, proposal.folder, proposal.track).unwrap();
+    assert_eq!((proposal.folder, proposal.track, proposal.second), (SANDBOX_DIR, DUMMY, DUMMY2));
+    set_up_sandbox(&env, &mut store, proposal.folder, proposal.track, proposal.second).unwrap();
     assert!(store.ticks.contains(&SANDBOX_DIR), "ticked, so the firewall admits it");
     (env, store)
 }
@@ -2752,8 +2770,10 @@ fn the_canary_makes_its_playlist_then_adds_removes_and_renames_and_passes_the_ve
     *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
     assert_eq!(canary(&env, &mut store, &journal), Ok(new_version()));
     assert!(store.passed.0.contains(&new_version()));
-    // Create, Append, Remove, Rename, Rename back: each one event, sent.
-    assert_eq!(env.music.sends.get(), 5);
+    assert!(store.reorder_passed.contains(&new_version()), "the pass covers range moves");
+    // Create, Append A, Append B B, the range move, Remove of the three,
+    // Rename, Rename back: each event sent.
+    assert_eq!(env.music.sends.get(), 10);
     let made = store.canary.as_ref().unwrap().playlist.unwrap();
     let canary_list = env.music.playlists.borrow().iter().find(|p| p.pid == made).cloned().unwrap();
     assert_eq!((canary_list.name.as_str(), canary_list.parent, canary_list.entries.len()), (CANARY, Some(SANDBOX_DIR), 0));
@@ -2761,7 +2781,7 @@ fn the_canary_makes_its_playlist_then_adds_removes_and_renames_and_passes_the_ve
     assert!(lines(&journal).iter().any(|l| matches!(l, JournalLine::Canary { passed: true, .. })));
     // A second run reuses the playlist.
     assert_eq!(canary(&env, &mut store, &journal), Ok(new_version()));
-    assert_eq!(env.music.sends.get(), 9);
+    assert_eq!(env.music.sends.get(), 19);
     // Now an edit is sent.
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
     assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
@@ -2772,22 +2792,66 @@ fn a_canary_that_fails_holds_its_playlist_and_leaves_the_version_unpassed() {
     let (env, mut store) = canary_env();
     let (_d, journal) = self::journal();
     *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
-    // Music deletes the dummy from the library on its Remove (send 3).
-    env.music.fault.set(Some((3, Fault::DeletesLibraryTrack)));
+    // Music deletes the dummy from the library on its Remove (send 6).
+    env.music.fault.set(Some((6, Fault::DeletesLibraryTrack)));
     let why = canary(&env, &mut store, &journal).unwrap_err();
     assert!(why.contains("no longer in your library"), "{why}");
     assert!(!store.passed.0.contains(&new_version()));
     let made = store.canary.as_ref().unwrap().playlist.unwrap();
     assert_eq!(store.holds.iter().map(|h| h.id).collect::<Vec<_>>(), [made]);
     assert!(store.suspended.is_some());
-    assert_eq!(env.music.sends.get(), 3, "nothing after the failed event");
+    assert_eq!(env.music.sends.get(), 6, "nothing after the failed event");
+    assert_eq!(store.reorder_passed, []);
     assert!(lines(&journal).iter().any(|l| matches!(l, JournalLine::Canary { passed: false, .. })));
     // A failure after the add was sent (the rename goes elsewhere) is kind (c) too.
     let (env, mut store) = canary_env();
     *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
-    env.music.fault.set(Some((4, Fault::RenameOther)));
+    env.music.fault.set(Some((9, Fault::RenameOther)));
     assert!(canary(&env, &mut store, &journal).is_err());
     assert!(store.suspended.is_some() && !store.passed.0.contains(&new_version()));
+}
+
+#[test]
+fn the_canary_range_step_fails_on_every_wrong_move_and_passes_nothing() {
+    // Send 5 is the range move: A and the first B to the end.
+    for fault in [Fault::Reversed, Fault::Single, Fault::Ignored, Fault::Refuses, Fault::DropsEntry, Fault::MoveDeletesLibraryTrack] {
+        let (env, mut store) = canary_env();
+        let (_d, journal) = self::journal();
+        *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+        env.music.fault.set(Some((5, fault)));
+        let why = canary(&env, &mut store, &journal).unwrap_err();
+        assert!(why.contains("check"), "{fault:?}: {why}");
+        assert!(!store.passed.0.contains(&new_version()) && store.reorder_passed.is_empty(), "{fault:?}");
+        assert_eq!(env.music.sends.get(), 5, "{fault:?}: nothing after the move");
+        // An order-only or refused move is a clean stop; a loss holds.
+        let lost = matches!(fault, Fault::DropsEntry | Fault::MoveDeletesLibraryTrack);
+        assert_eq!(store.suspended.is_some(), lost, "{fault:?}: {why}");
+        // The next check takes the dummies left in it as they are, and passes.
+        if !lost {
+            assert_eq!(canary(&env, &mut store, &journal), Ok(new_version()), "{fault:?}");
+            assert!(store.reorder_passed.contains(&new_version()));
+        }
+    }
+}
+
+#[test]
+fn a_sandbox_from_before_the_range_step_is_asked_for_again_and_keeps_its_playlist() {
+    let (env, mut store) = canary_env();
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    assert!(canary(&env, &mut store, &journal).is_ok());
+    let made = store.canary.as_ref().unwrap().playlist;
+    store.canary.as_mut().unwrap().second = None;
+    assert!(needs_sandbox(&store));
+    let sends = env.music.sends.get();
+    assert!(canary(&env, &mut store, &journal).unwrap_err().contains("Set it up again"));
+    assert_eq!(env.music.sends.get(), sends);
+    // Set up again in the same folder: the playlist it made is kept.
+    store.canary = Some(CanarySetup { folder: SANDBOX_DIR, track: DUMMY, second: None, playlist: made });
+    set_up_sandbox(&env, &mut store, SANDBOX_DIR, DUMMY, DUMMY2).unwrap();
+    assert_eq!(store.canary.as_ref().unwrap().playlist, made);
+    assert!(!needs_sandbox(&store));
+    assert!(set_up_sandbox(&env, &mut store, SANDBOX_DIR, DUMMY, DUMMY).is_err());
 }
 
 #[test]
@@ -3318,14 +3382,14 @@ fn swapping() -> TestEnv {
 fn removes_appends_and_their_undo_and_redo_pass_while_music_swaps_the_ids_of_copies() {
     // HOUSE is 1, 2, 3, 2: both copies of 2, and the 1.
     let env = swapping();
-    let mut store = sending_link();
+    let mut store = reorder_link(&env);
     let entries = [(0, 1), (1, 2), (3, 2)].map(|(position, t)| Entry { position, track: track_pid(t) }).to_vec();
     let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
     assert_eq!(entries_of(&env, 101), [track_pid(3)]);
     assert!(matches!(&done, Recorded::Removed { removed, .. } if removed.iter().map(|r| r.track).eq([1, 2, 2].map(track_pid))), "{done:?}");
     let (report, _d) = undo(&env, &mut store, &done);
-    assert_eq!(report.verdict, Verdict::Sent { events: 3 }, "{report:?}");
-    assert_eq!(entries_of(&env, 101), [3, 1, 2, 2].map(track_pid));
+    assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid), "put back in place");
     // Redo removes the re-added three by position, copies and all.
     let (report, _d) = undo(&env, &mut store, &report.applied.unwrap());
     assert_eq!(report.verdict, Verdict::Sent { events: 3 }, "{report:?}");
@@ -3365,7 +3429,7 @@ fn music_renumbering_its_entries_between_events_or_before_an_undo_changes_nothin
         music.clock.set(music.clock.get() + Duration::from_secs(10));
         music.renumber(101);
     })));
-    let mut store = sending_link();
+    let mut store = reorder_link(&env);
     let entries = vec![Entry { position: 0, track: track_pid(1) }, Entry { position: 2, track: track_pid(3) }];
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
     assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
@@ -3374,8 +3438,8 @@ fn music_renumbering_its_entries_between_events_or_before_an_undo_changes_nothin
     let done = report.applied.unwrap();
     env.music.renumber(101);
     let (report, _d) = undo(&env, &mut store, &done);
-    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
-    assert_eq!(entries_of(&env, 101), [2, 2, 1, 3].map(track_pid));
+    assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
 
     // An undo of an Append stopped partway, renumbered before the rest is
     // undone: the rest is the last entries, by position.
@@ -3651,7 +3715,7 @@ fn hidden_entries_a_sorted_order_and_a_reorder_that_changes_nothing_are_refused_
     assert_eq!(env.music.sends.get(), 0);
     // From the window, an Arrange is never asked for.
     let env = crate_env();
-    let arrange = MusicEdit::Arrange { playlist: LOOSE, target: (1..=8).rev().map(track_pid).collect(), add: vec![] };
+    let arrange = MusicEdit::Arrange { playlist: LOOSE, target: (1..=8).rev().map(track_pid).collect(), add: vec![], places: vec![] };
     assert!(refused(&send(&env, &mut reorder_link(&env), arrange).0).contains("Only Undo and Redo"));
 }
 
@@ -3670,7 +3734,7 @@ fn more_than_ten_moves_asks_first_and_appends_never_count() {
         let (_d, journal) = self::journal();
         run(env, store, &journal, &request)
     };
-    let eleven = MusicEdit::Arrange { playlist: BIG, target: songs(&order), add: vec![] };
+    let eleven = MusicEdit::Arrange { playlist: BIG, target: songs(&order), add: vec![], places: vec![] };
     let report = ask(&env, &mut store, eleven.clone(), None);
     match &report.verdict {
         Verdict::NeedsConfirmation { count: 11, text } => assert!(text.starts_with("Put \"Big\" back in order in Music in 11 steps?"), "{text}"),
@@ -3687,7 +3751,7 @@ fn more_than_ten_moves_asks_first_and_appends_never_count() {
         .map(|k| add.iter().copied().chain((0..k).rev().chain(k..60).map(|p| big[p])).collect::<Vec<u64>>())
         .find(|target| moves(target) == 10)
         .expect("an order ten moves away");
-    let ten = MusicEdit::Arrange { playlist: BIG, target: order.clone(), add };
+    let ten = MusicEdit::Arrange { playlist: BIG, target: order.clone(), add, places: vec![] };
     let report = ask(&env, &mut reorder_link(&env), ten, None);
     assert_eq!(report.verdict, Verdict::Sent { events: 3 + 10 }, "{report:?}");
     assert_eq!(entries_of(&env, 106), order);
@@ -3987,4 +4051,41 @@ fn a_reorder_pass_taken_off_stays_off_at_the_next_start_even_unsaved() {
     // A passed canary after it lifts it.
     journal.write(&JournalLine::Canary { at: String::new(), version: version.clone(), passed: true, reason: None }).unwrap();
     assert_eq!(journal.state().unwrap().reorder_off, []);
+}
+
+#[test]
+fn undo_of_a_remove_puts_each_copy_back_where_that_copy_was_and_redo_takes_the_same_one() {
+    // HOUSE is 1, 2, 3, 2. The first 2 removed leaves 1, 3, 2.
+    for env in [self::env(), swapping()] {
+        let mut store = reorder_link(&env);
+        let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 1, track: track_pid(2) }] });
+        assert_eq!(entries_of(&env, 101), [1, 3, 2].map(track_pid));
+        let request = done.inverse(&env.snapshot()).unwrap();
+        assert!(matches!(&request.edit, MusicEdit::Arrange { places, .. } if places == &[1]), "{:?}", request.edit);
+        let (report, _d) = undo(&env, &mut store, &done);
+        assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+        assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
+        let restored = report.applied.unwrap();
+        assert!(matches!(&restored, Recorded::Restored { inserted, .. } if inserted == &[1]), "{restored:?}");
+        // Redo takes out the copy put back, not the other one.
+        let (report, _d) = undo(&env, &mut store, &restored);
+        assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+        assert_eq!(entries_of(&env, 101), [1, 3, 2].map(track_pid), "the same copy removed again");
+        assert!(store.holds.is_empty() && store.suspended.is_none());
+    }
+}
+
+#[test]
+fn a_drag_against_a_view_music_has_moved_on_from_is_refused_before_anything_is_sent() {
+    let env = crate_env();
+    let mut store = reorder_link(&env);
+    let request = request(&env, reorder(drag(&[0], 3)));
+    // Music's library shows another order by the time it is checked.
+    env.music.playlists.borrow_mut()[4].entries.swap(1, 2);
+    env.refresh().unwrap();
+    let (_d, journal) = self::journal();
+    let sends = env.music.sends.get();
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(matches!(&report.verdict, Verdict::Refused { reason } if reason.contains("changed in Music since it was shown")), "{report:?}");
+    assert_eq!(env.music.sends.get(), sends);
 }

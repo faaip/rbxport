@@ -76,7 +76,7 @@ import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
 import { itunesLabel, leaving } from "@/lib/itunes";
-import { stillSending } from "@/lib/itunesEdit";
+import { reorderRefusal, stillSending } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
 import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
@@ -103,7 +103,7 @@ import type { LibraryQuestion } from "@/views/library/NewLibraryDialog";
 import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, toSpecFilter, type FilterState } from "@/lib/trackFilter";
-import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
+import type { AnalysisResult, ConfirmedStep, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
 import { useTooltip } from "@/store/usePreferences";
@@ -1923,9 +1923,25 @@ function AppBody() {
         holdLibraryHistory(true);
       }
       void writeNow(async (backend) => {
-        const history = action === "undo"
-          ? await backend.edits.undoEdit()
-          : await backend.edits.redoEdit();
+        const step = (confirmed?: ConfirmedStep) => (action === "undo" ? backend.edits.undoEdit(confirmed) : backend.edits.redoEdit(confirmed));
+        let history = await step();
+        // A Music edit of many steps is asked about first, then stepped
+        // again with that yes, which holds for that entry alone.
+        if (history.ask !== undefined) {
+          const { seq, count, text } = history.ask;
+          if (run === itunesStepRun.current) setItunesStep(null);
+          if (!(await confirmItunes(text, { yes: action === "undo" ? "Undo" : "Redo", no: "Cancel" }))) {
+            setEditHistory(history);
+            return "Nothing was sent to Music.";
+          }
+          if (what !== null) setItunesStep(`${action === "undo" ? "Undoing" : "Redoing"} in Music: ${what}…`);
+          history = await step({ seq, count });
+          // Asked again: Music changed since the question, so nothing ran.
+          if (history.ask !== undefined) {
+            setEditHistory(history);
+            return "Nothing was sent: the playlist changed in Music since you were asked. Try again.";
+          }
+        }
         setEditHistory(history);
         setLibraryEditHistory(history.undoLabel, history.redoLabel);
         // A Music edit that could not run stays the next step: offer to take
@@ -2010,6 +2026,30 @@ function AppBody() {
     sortState.column === "trackNo" &&
     query === "" &&
     spec.filter === undefined;
+
+  /**
+   * Why the open iTunes playlist can't be dragged into a new order now, or
+   * null when it can. Undefined where reordering isn't offered at all: not
+   * one of Music's plain playlists, editing off, or on its way out. The
+   * backend checks the drag again (reorder-in-music.md §11).
+   */
+  const itunesReorderBlocked = useMemo(
+    () => (itunesEdit.editing && selectedItunes !== undefined && !leaving(selectedItunes)
+      ? reorderRefusal({
+        node: selectedItunes,
+        inMusicOrder: sortState.column === "trackNo" && !sortState.descending && query === "" && spec.filter === undefined,
+        hidden: itunes.library?.nodes.find((n) => n.id === selectedItunes.id)?.notDownloaded ?? 0,
+        busy: itunesEdit.busy,
+      })
+      : undefined),
+    [itunesEdit.editing, itunesEdit.busy, selectedItunes, sortState, query, spec.filter, itunes.library],
+  );
+  // On the stable `reorder` alone: the whole hook object changes with
+  // `busy`, which would re-render the table at each edit's start and end.
+  const { reorder: reorderInMusic } = itunesEdit;
+  const reorderItunes = useCallback((order: readonly string[], viewId: number) => {
+    void reorderInMusic(viewId, order);
+  }, [reorderInMusic]);
 
   // Asked first, as rekordbox asks (its history wording). One Undo entry
   // for the whole selection; play counts stay as they are (#508).
@@ -3636,7 +3676,8 @@ function AppBody() {
           onEditColor={editTrackColor}
           // The sub-browser's list is left out on purpose: it has a source and
           // a sort of its own, which this gate does not describe.
-          onReorder={canReorder ? reorderPlaylistTracks : undefined}
+          onReorder={canReorder ? reorderPlaylistTracks : itunesReorderBlocked === null ? reorderItunes : undefined}
+          reorderBlocked={itunesReorderBlocked ?? undefined}
           // An intelligent playlist's order is its rule's, not a track number.
           onRenumber={selectedNode?.kind === "playlist" ? reorderPlaylistTracks : undefined}
           onEditField={editTrackField}

@@ -1149,7 +1149,7 @@ export interface Backend {
   /** The version check on the sandbox playlist; asks for the sandbox first if none is set up. */
   itunesCanary(): Promise<MusicCanary>;
   /** Records the sandbox the person confirmed for the version check. */
-  itunesCanarySetup(folder: string, track: string): Promise<MusicLinkState>;
+  itunesCanarySetup(folder: string, track: string, second: string): Promise<MusicLinkState>;
   /** One edit: checked and logged, and sent to Music where Send edits is on. */
   itunesEdit(request: MusicEditRequest): Promise<MusicEditReport>;
   /** Reveals the iTunes edit log in Finder. */
@@ -1157,6 +1157,8 @@ export interface Backend {
   /** The entries of every row showing one of `ids` in an open single-playlist iTunes view. */
   /** The entries the selected rows' entry keys name; refused whole if any is stale. */
   itunesViewEntries(viewId: number, entries: readonly string[]): Promise<MusicViewEntries>;
+  /** Every entry of an open single-playlist view in the order of `keys`, the rows after a drag; refused unless they name each entry once. */
+  itunesViewOrder(viewId: number, keys: readonly string[]): Promise<MusicViewEntries>;
   /**
    * What each dragged track (collection id or `file:` id) is in Music, and
    * whether `playlist` (a node id) already holds it.
@@ -2047,6 +2049,14 @@ export interface EditHistoryState {
   note?: string;
   /** A Music edit that could not run and is still the next Undo (or Redo), by its sequence number. */
   kept?: number;
+  /** A Music edit that needs many steps: asked first, then stepped again with `confirmed`. */
+  ask?: { seq: number; count: number; text: string };
+}
+
+/** The person's yes to an `ask`: it holds for that entry alone. */
+export interface ConfirmedStep {
+  seq: number;
+  count: number;
 }
 
 export interface Edits {
@@ -2074,8 +2084,8 @@ export interface Edits {
    */
   sortItems(folder: string, language?: string): Promise<EditHistoryState>;
   deletePlaylist(id: string): Promise<EditHistoryState>;
-  undoEdit(): Promise<EditHistoryState>;
-  redoEdit(): Promise<EditHistoryState>;
+  undoEdit(confirmed?: ConfirmedStep): Promise<EditHistoryState>;
+  redoEdit(confirmed?: ConfirmedStep): Promise<EditHistoryState>;
   /** Take Out: a Music edit that could not be undone (or redone) leaves the history, by its sequence number. */
   dropMusicStep(undo: boolean, seq: number): Promise<EditHistoryState>;
   /**
@@ -2338,6 +2348,8 @@ export interface MusicEntry {
 export type MusicEdit =
   | { kind: "append"; playlist: string; tracks: string[] }
   | { kind: "remove"; playlist: string; entries: MusicEntry[] }
+  /** Every entry of the playlist in its new order: `order[k]` is the entry that ends at place k (reorder-in-music.md §2). */
+  | { kind: "reorder"; playlist: string; order: MusicEntry[] }
   | { kind: "createPlaylist"; parent: string | null; name: string }
   | { kind: "createFolder"; parent: string | null; name: string }
   | { kind: "rename"; id: string; name: string }
@@ -2430,8 +2442,11 @@ export interface MusicSandboxProposal {
   /** Persistent IDs, as hex. */
   folder: string;
   track: string;
-  /** The dummy track's title. */
+  /** A second dummy, for the check's reorder step. */
+  second: string;
+  /** The dummy tracks' titles. */
   title: string;
+  secondTitle: string;
 }
 
 /** What the version check came to (docs/plans/music-app-live-link.md §9.13 (b)). */

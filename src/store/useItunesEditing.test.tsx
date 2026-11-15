@@ -39,9 +39,17 @@ vi.mock("@/ipc/client", () => ({
       held.calls.push("canary");
       return Promise.resolve(held.canary.shift() as MusicCanary);
     },
-    itunesCanarySetup: (folder: string, track: string) => {
-      held.calls.push(`setup:${folder}:${track}`);
+    itunesCanarySetup: (folder: string, track: string, second: string) => {
+      held.calls.push(`setup:${folder}:${track}:${second}`);
       return Promise.resolve(LINK);
+    },
+    itunesViewOrder: (viewId: number, keys: string[]) => {
+      held.calls.push(`order:${viewId}:${keys.join(",")}`);
+      if (keys.includes("stale")) return Promise.reject(new Error("Every song of the playlist must be shown to reorder it."));
+      return Promise.resolve({
+        expected: { kind: "playlist", id: "A1", name: "HOUSE", parent: null, count: keys.length, order: "h" },
+        entries: keys.map((key, k) => ({ position: Number(key.slice(1)), track: `T${k}` })),
+      });
     },
     itunesSetSend: (send: string[], top: boolean) => {
       held.calls.push(`send:${send.join(",")}:${top}`);
@@ -164,16 +172,17 @@ describe("the version check (§9.13 (b))", () => {
   });
 
   it("asks the person to confirm the sandbox before the first check", async () => {
-    held.canary = [{ kind: "needsSetup", proposal: { folder: "D5", track: "7050", title: "dummy 01" } }, passed];
+    const proposal = { folder: "D5", track: "7050", second: "7051", title: "dummy 01", secondTitle: "dummy 02" };
+    held.canary = [{ kind: "needsSetup", proposal }, passed];
     answers = [true];
     await act(() => editing.runCheck());
     await settle();
-    expect(said.asked[0]).toContain("“dummy 01”");
-    expect(held.calls).toEqual(["canary", "setup:D5:7050", "canary"]);
+    expect(said.asked[0]).toContain("“dummy 01” and “dummy 02”");
+    expect(held.calls).toEqual(["canary", "setup:D5:7050:7051", "canary"]);
     expect(said.reported).toHaveLength(1);
     // Declined: nothing is set up or run.
     held.calls = [];
-    held.canary = [{ kind: "needsSetup", proposal: { folder: "D5", track: "7050", title: "dummy 01" } }];
+    held.canary = [{ kind: "needsSetup", proposal }];
     answers = [false];
     await act(() => editing.runCheck());
     expect(held.calls).toEqual(["canary"]);
@@ -263,5 +272,34 @@ describe("an edit of something drawn as waiting", () => {
     await settle();
     expect(held.calls).toEqual([]);
     expect(said.refused).toEqual(["Wait a moment: Music's library hasn't shown “Rename “HOUSE”” yet."]);
+  });
+});
+
+describe("a reorder by drag (reorder-in-music.md §11)", () => {
+  it("sends the whole order the drop made, as entries, against the view it was made in", async () => {
+    held.verdict = { kind: "sent", events: 2 };
+    let took = false;
+    await act(async () => { took = await editing.reorder(7, ["e2", "e0", "e1"]); });
+    expect(took).toBe(true);
+    expect(held.calls.slice(0, 2)).toEqual(["order:7:e2,e0,e1", "edit"]);
+    const request = held.requests[0] as { edit: unknown; expected: unknown[] };
+    expect(request.edit).toEqual({ kind: "reorder", playlist: "A1", order: [{ position: 2, track: "T0" }, { position: 0, track: "T1" }, { position: 1, track: "T2" }] });
+    expect(request.expected).toHaveLength(1);
+  });
+
+  it("sends nothing when the backend refuses the order, and says why", async () => {
+    let took = true;
+    await act(async () => { took = await editing.reorder(7, ["e1", "stale"]); });
+    expect(took).toBe(false);
+    expect(held.calls).toEqual(["order:7:e1,stale"]);
+    expect(said.refused[0]).toContain("Every song");
+  });
+
+  it("asks with Reorder and Cancel above ten moves, and sends nothing on Cancel", async () => {
+    held.verdict = { kind: "needsConfirmation", count: 11, text: "Reorder “HOUSE” in Music in 11 steps?" };
+    answers = [false];
+    await act(async () => { await editing.reorder(7, ["e1", "e0"]); });
+    expect(said.asked).toEqual(["Reorder “HOUSE” in Music in 11 steps?"]);
+    expect(held.calls.filter((c) => c === "edit")).toHaveLength(1);
   });
 });

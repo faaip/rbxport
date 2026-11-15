@@ -118,6 +118,8 @@ pub enum MusicEdit {
     },
     /// rbxport's own, for Undo and Redo only: `add` appended, then the
     /// playlist moved into the track sequence `target`. It never removes.
+    /// `places`, when given, is each added track's place in `target`
+    /// (ascending), so a copy goes back where that copy was.
     Arrange {
         #[serde(with = "hex_id")]
         playlist: u64,
@@ -125,6 +127,8 @@ pub enum MusicEdit {
         target: Vec<u64>,
         #[serde(with = "hex_list")]
         add: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        places: Vec<u32>,
     },
 }
 
@@ -499,6 +503,10 @@ pub struct CanarySetup {
     /// A dummy track by the artist "rbxport sandbox".
     #[serde(with = "hex_id")]
     pub track: u64,
+    /// A second one, for the range step (`reorder-in-music.md` §10). A
+    /// setup from before it is asked for again.
+    #[serde(default, with = "hex_option")]
+    pub second: Option<u64>,
     /// "rbxport canary", once a sent Create made it.
     #[serde(default, with = "hex_option")]
     pub playlist: Option<u64>,
@@ -1520,7 +1528,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     }
 
     // 5. S8, from what the window showed.
-    let shown = match shown_count(edit, &request.expected, &snapshot) {
+    let shown = match shown_count(edit, &request.expected, &snapshot, &request.purpose) {
         Ok(shown) => shown,
         Err(reason) => return run.refuse("plan", reason),
     };
@@ -1749,12 +1757,14 @@ impl NotSent {
 }
 
 /// Whether `edit` is one of the canary's own: a Create in the sandbox
-/// folder, or an Append, Remove or Rename of its recorded playlist.
+/// folder, or an Append, Remove, Reorder or Rename of its recorded playlist.
 fn canary_edit(edit: &MusicEdit, link: &LinkStore) -> bool {
     let Some(setup) = &link.canary else { return false };
     match edit {
         MusicEdit::CreatePlaylist { parent, .. } => *parent == Some(setup.folder),
-        MusicEdit::Append { playlist: id, .. } | MusicEdit::Remove { playlist: id, .. } | MusicEdit::Rename { id, .. } => setup.playlist == Some(*id),
+        MusicEdit::Append { playlist: id, .. } | MusicEdit::Remove { playlist: id, .. } | MusicEdit::Reorder { playlist: id, .. } | MusicEdit::Rename { id, .. } => {
+            setup.playlist == Some(*id)
+        }
         _ => false,
     }
 }
@@ -1962,10 +1972,13 @@ fn arrangement(edit: &MusicEdit, live: &[u64]) -> Result<Option<Arrangement>, St
             let perm = order.iter().map(|e| e.position as usize).collect();
             (live.to_vec(), order.iter().map(|e| e.track).collect::<Vec<_>>(), Vec::new(), perm)
         }
-        MusicEdit::Arrange { target, add, .. } => {
+        MusicEdit::Arrange { target, add, places, .. } => {
             let start: Vec<u64> = live.iter().chain(add).copied().collect();
             let changed = || concat!("It changed in Music since that edit, ", elsewhere!(), ", so it can't be undone.").to_owned();
-            let perm = crate::music_reorder::permutation(&start, target).ok_or_else(changed)?;
+            // No places: copies matched in order (a reorder's undo adds none).
+            let perm = crate::music_reorder::permutation_placing(&start, target, places)
+                .filter(|_| places.is_empty() || places.len() == add.len())
+                .ok_or_else(changed)?;
             (start, target.clone(), add.clone(), perm)
         }
         _ => return Ok(None),
@@ -2005,18 +2018,21 @@ fn needs_confirmation(edit: &MusicEdit, count: u64) -> Option<u64> {
 /// delete; a reorder's range moves, planned from the confirmed view. S5
 /// then reads that same order live (count and order hash), so the plan from
 /// it, step 8's, is this one.
-fn shown_count(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapshot) -> Result<u64, String> {
+fn shown_count(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapshot, purpose: &Purpose) -> Result<u64, String> {
     let items = edit.target().and_then(|pid| snapshot.playlists.iter().find(|p| p.id == pid)).map(|p| p.items.as_slice()).unwrap_or_default();
     let (total, order) = match expected.first() {
         Some(Expected::Playlist { count, order, .. }) => (*count, order.as_str()),
         _ => (0, ""),
     };
-    // The view must show what the edit was asked against first: it lags
-    // Music while an Undo's own edit is still on its way (S5 reads it live).
-    let reorders = matches!(edit, MusicEdit::Reorder { .. } | MusicEdit::Arrange { .. });
-    if reorders && (items.len() as u64 != total || order_hash(items.iter().copied()) != order) {
-        return Err("Music's library doesn't show the playlist as that edit left it. Try again in a moment, or take the edit out if the playlist changed since.".into());
+    // A drag, from the view it was made in, which must still be the one
+    // it was asked against.
+    if matches!(edit, MusicEdit::Reorder { .. }) && (items.len() as u64 != total || order_hash(items.iter().copied()) != order) {
+        return Err("The playlist changed in Music since it was shown. Try again.".into());
     }
+    // An Undo plans from what its edit left, which S5 reads live: the view
+    // may lag its edit by seconds, and a playlist changed since is S5's to
+    // judge (stale, and dropped).
+    let items = if let Purpose::Undo(Precondition::Tracks(left)) = purpose { left.as_slice() } else { items };
     let plan = arrangement(edit, items)?;
     Ok(plan.map_or_else(|| s8_count(edit, total), |arranged| moves_to_ask(arranged.moves.len())))
 }
@@ -2520,12 +2536,17 @@ impl<'a> Sending<'a> {
         if progress.playlist.is_none() {
             let order: Vec<u64> = was.map(|w| tracks(w).collect()).unwrap_or_default();
             let states = vec![(order.len() as u64, order_hash(order.iter().copied()))];
-            *progress = Progress { playlist: Some(pid), before: order.len() as u64, order, states, ..Progress::default() };
+            let who = (0..order.len()).collect();
+            *progress = Progress { playlist: Some(pid), before: order.len() as u64, order, states, who, ..Progress::default() };
         }
         progress.after = entries.len() as u64;
         progress.states.push((entries.len() as u64, order_hash(tracks(&entries))));
         match step {
-            Step::Append { .. } => progress.appended += 1,
+            Step::Append { .. } => {
+                progress.who.push(progress.order.len() + progress.appended);
+                progress.appended += 1;
+            }
+            Step::MoveRange(m) if m.last < progress.who.len() => crate::music_reorder::apply(&mut progress.who, *m),
             Step::Remove { position, track } => {
                 progress.removed.extend(was.and_then(|w| entry_at(w, *position, *track)).map(|(entry, track)| Removal { entry, position: *position, track }));
             }
@@ -2581,6 +2602,11 @@ struct Progress {
     /// (count, order hash) of each state the target was read back in,
     /// the one before the first event first.
     states: Vec<(u64, String)>,
+    /// Which entry holds each place now, through the events read back:
+    /// `k < order.len()` is the k-th of `order`, and the rest are those
+    /// appended, in turn. A move is followed as planned, so copies of a
+    /// track keep who they are.
+    who: Vec<usize>,
 }
 
 impl Progress {
@@ -3180,8 +3206,8 @@ pub enum Recorded {
     Added { playlist: u64, added: Vec<i64>, entries: Vec<(i64, u64)> },
     /// Entries removed from `playlist`, in the playlist's order, which then
     /// held `entries`; `before` is its whole track sequence before. Undo
-    /// appends their tracks at the end (Q2), or, once
-    /// [`UNDO_REMOVE_IN_PLACE`] is on, puts them back where they were.
+    /// puts them back where they were ([`UNDO_REMOVE_IN_PLACE`]), or with
+    /// that off appends them at the end (Q2).
     Removed { playlist: u64, before: Vec<u64>, removed: Vec<Removal>, entries: Vec<(i64, u64)> },
     /// `playlist` put in another order: `before` its tracks before, then
     /// it held `entries`; `states` (count, order hash) of every state read
@@ -3211,8 +3237,9 @@ pub struct Removal {
 }
 
 /// Whether ⌘Z of a Remove puts the songs back where they were (plan §8),
-/// rather than at the end. Off until the canary checks range moves (R6).
-pub const UNDO_REMOVE_IN_PLACE: bool = false;
+/// rather than at the end. It needs the canary's range step passed, as any
+/// reorder does.
+pub const UNDO_REMOVE_IN_PLACE: bool = true;
 
 /// Why an inverse cannot be built: from a fresh read, Music no longer shows
 /// what the edit left (renamed, moved or deleted since).
@@ -3304,14 +3331,15 @@ impl Recorded {
             Self::Removed { playlist, before, removed, entries } => {
                 let add: Vec<u64> = removed.iter().map(|r| r.track).collect();
                 let edit = if in_place {
-                    MusicEdit::Arrange { playlist: *playlist, target: before.clone(), add }
+                    let places = removed.iter().map(|r| r.position).collect();
+                    MusicEdit::Arrange { playlist: *playlist, target: before.clone(), add, places }
                 } else {
                     MusicEdit::Append { playlist: *playlist, tracks: add }
                 };
                 (edit, vec![left_with(*playlist, entries)?], Precondition::Tracks(tracks(entries).collect()))
             }
             Self::Reordered { playlist, before, entries, .. } => (
-                MusicEdit::Arrange { playlist: *playlist, target: before.clone(), add: Vec::new() },
+                MusicEdit::Arrange { playlist: *playlist, target: before.clone(), add: Vec::new(), places: Vec::new() },
                 vec![left_with(*playlist, entries)?],
                 Precondition::Tracks(tracks(entries).collect()),
             ),
@@ -3539,16 +3567,18 @@ fn recorded(edit: &MusicEdit, expected: &[Expected], sending: &Sending<'_>, done
                 return (now != before).then_some(Recorded::Reordered { playlist: *playlist, before, entries, states });
             }
             // Where the appended songs are now, from the last read itself,
-            // not from the plan: a move Music made otherwise would point the
-            // record at other songs. Copies of a track are matched in order,
-            // as the plan matched them.
+            // not from the plan alone: a move Music made otherwise would
+            // point the record at other songs. Each entry is followed
+            // through the moves read back as meant, and only a last read
+            // off the plan is matched by copies in order.
             let appended = match edit {
                 MusicEdit::Arrange { add, .. } => add.get(..progress.appended)?,
                 _ => return None,
             };
             let start: Vec<u64> = before.iter().chain(appended).copied().collect();
-            let from = crate::music_reorder::permutation(&start, &now)?;
-            let inserted = from.iter().enumerate().filter(|(_, i)| **i >= before.len()).map(|(k, _)| u32::try_from(k).ok()).collect::<Option<_>>()?;
+            let followed: Vec<u64> = progress.who.iter().map(|&i| start.get(i).copied()).collect::<Option<_>>()?;
+            let from = crate::music_reorder::permutation(&followed, &now)?;
+            let inserted = from.iter().enumerate().filter(|(_, i)| progress.who[**i] >= before.len()).map(|(k, _)| u32::try_from(k).ok()).collect::<Option<_>>()?;
             Recorded::Restored { playlist: *playlist, before, inserted, entries, states }
         }
         MusicEdit::Rename { id, name } => Recorded::Renamed { id: *id, from: old_name, to: name.trim().to_owned() },
@@ -3878,12 +3908,15 @@ pub struct SandboxProposal {
     pub folder: u64,
     #[serde(with = "hex_id")]
     pub track: u64,
-    /// The dummy track's title.
+    #[serde(with = "hex_id")]
+    pub second: u64,
+    /// The dummy tracks' titles.
     pub title: String,
+    pub second_title: String,
 }
 
 /// The sandbox to propose: the one folder named "rbxport sandbox", and the
-/// first track by the artist "rbxport sandbox".
+/// first two tracks by the artist "rbxport sandbox" that rbxport shows.
 pub fn propose_sandbox(env: &dyn Env) -> Result<SandboxProposal, String> {
     let snapshot = env.snapshot();
     let folders: Vec<u64> = snapshot.playlists.iter().filter(|p| p.kind == MusicPlaylistKind::Folder && same_name(&p.name, SANDBOX)).map(|p| p.id).collect();
@@ -3892,26 +3925,42 @@ pub fn propose_sandbox(env: &dyn Env) -> Result<SandboxProposal, String> {
     };
     let (facts, _) = music_shadow::read_facts(env.music(), &[], &[], &Known::default()).map_err(|e| e.full_message())?;
     let tracks = music_shadow::tracks_by(env.music(), &facts, SANDBOX).map_err(|e| e.full_message())?;
-    let (track, title) = tracks.into_iter().next().ok_or_else(|| format!("The check needs a track by the artist \"{SANDBOX}\" in Music."))?;
-    // The check adds it to a playlist: iCloud must allow that (S14).
-    let (facts, ids) = music_shadow::read_facts(env.music(), &[], &[track], &Known::default()).map_err(|e| e.full_message())?;
-    cloud_check(env.music(), &facts, &ids, &[track]).map_err(|(why, _)| format!("The check can't use \"{title}\": {why}"))?;
-    Ok(SandboxProposal { folder: *folder, track, title })
+    let two: Vec<(u64, String)> = tracks.into_iter().take(2).collect();
+    let [(track, title), (second, second_title)] =
+        <[(u64, String); 2]>::try_from(two).map_err(|_| format!("The check needs two tracks by the artist \"{SANDBOX}\" in Music."))?;
+    // The check adds them to a playlist: iCloud must allow that (S14).
+    let (facts, ids) = music_shadow::read_facts(env.music(), &[], &[track, second], &Known::default()).map_err(|e| e.full_message())?;
+    cloud_check(env.music(), &facts, &ids, &[track, second]).map_err(|(why, _)| format!("The check can't use \"{title}\" and \"{second_title}\": {why}"))?;
+    Ok(SandboxProposal { folder: *folder, track, second, title, second_title })
 }
 
 /// Records the sandbox the person confirmed, and ticks its folder so the
-/// firewall's allowlist (S2) admits it.
-pub fn set_up_sandbox(env: &dyn Env, link: &mut LinkStore, folder: u64, track: u64) -> Result<(), String> {
-    check_sandbox(env, link, folder, track)?;
-    link.canary = Some(CanarySetup { folder, track, playlist: None });
+/// firewall's allowlist (S2) admits it. A setup again in the same folder
+/// keeps the canary playlist it made.
+pub fn set_up_sandbox(env: &dyn Env, link: &mut LinkStore, folder: u64, track: u64, second: u64) -> Result<(), String> {
+    if track == second {
+        return Err("The check needs two different tracks.".into());
+    }
+    check_sandbox(env, link, folder, &[track, second])?;
+    let playlist = link.canary.as_ref().filter(|c| c.folder == folder).and_then(|c| c.playlist);
+    link.canary = Some(CanarySetup { folder, track, second: Some(second), playlist });
     Ok(())
 }
 
-/// The sandbox folder and its dummy track are still as set up; the folder
+/// Whether the version check must ask for its sandbox first: none set up,
+/// or one from before the range step.
+#[must_use]
+pub fn needs_sandbox(link: &LinkStore) -> bool {
+    link.canary.as_ref().is_none_or(|c| c.second.is_none())
+}
+
+/// The sandbox folder and its dummy tracks are still as set up; the folder
 /// is ticked.
-fn check_sandbox(env: &dyn Env, link: &mut LinkStore, folder: u64, track: u64) -> Result<(), String> {
+fn check_sandbox(env: &dyn Env, link: &mut LinkStore, folder: u64, tracks: &[u64]) -> Result<(), String> {
     sandbox_folder(&env.snapshot(), folder)?;
-    sandbox_track(env.music(), track)?;
+    for track in tracks {
+        sandbox_track(env.music(), *track)?;
+    }
     if !link.ticks.contains(&folder) {
         link.ticks.push(folder);
     }
@@ -3935,9 +3984,10 @@ fn sandbox_track(music: &dyn Music, track: u64) -> Result<(), String> {
 }
 
 /// The version check (§9.13 (b), P4b-2 item 3): on the canary playlist in
-/// the sandbox, made by a sent Create if missing, it appends the dummy,
-/// removes it, renames the playlist and renames it back, each event with
-/// every check `run` makes. A pass records this Music and macOS as passed.
+/// the sandbox, made by a sent Create if missing, it appends the dummy A,
+/// then B twice, moves A and the first B to the end in one range move
+/// (`reorder-in-music.md` §10), removes the three, renames the playlist and
+/// renames it back, each event with every check `run` makes. A pass records this Music and macOS as passed.
 /// A failure after anything was sent holds the canary playlist and
 /// suspends sending, as any indeterminate edit does.
 pub fn canary(env: &dyn Env, link: &mut LinkStore, journal: &Journal) -> Result<MusicVersion, String> {
@@ -3948,6 +3998,10 @@ pub fn canary(env: &dyn Env, link: &mut LinkStore, journal: &Journal) -> Result<
         Ok(()) => {
             journal.write(&ran).map_err(|e| e.full_message())?;
             link.passed.add(&version);
+            // Every pass includes the range step.
+            if !link.reorder_passed.contains(&version) {
+                link.reorder_passed.push(version.clone());
+            }
             Ok(version)
         }
         Err(reason) => {
@@ -3961,7 +4015,11 @@ pub fn canary(env: &dyn Env, link: &mut LinkStore, journal: &Journal) -> Result<
 
 fn canary_events(env: &dyn Env, link: &mut LinkStore, journal: &Journal) -> Result<(), String> {
     let setup = link.canary.clone().ok_or("The check's sandbox is not set up.")?;
-    if let Err(why) = check_sandbox(env, link, setup.folder, setup.track) {
+    let Some(second) = setup.second else {
+        // Asked for again; a setup in the same folder keeps the playlist.
+        return Err(format!("The check now needs a second track by \"{SANDBOX}\". Set it up again."));
+    };
+    if let Err(why) = check_sandbox(env, link, setup.folder, &[setup.track, second]) {
         // The next check asks for the sandbox again.
         link.canary = None;
         return Err(why);
@@ -3976,23 +4034,16 @@ fn canary_events(env: &dyn Env, link: &mut LinkStore, journal: &Journal) -> Resu
             setup.playlist = Some(id);
         }
         // iTunesLibrary must list it before an edit can name it.
-        for _ in 0..30 {
-            if listed(id) {
-                break;
-            }
-            env.wait(Duration::from_secs(1));
-            env.refresh()?;
-        }
-        if !listed(id) {
+        if !wait_for_view(env, |_| listed(id))? {
             return Err(format!("Music made \"{CANARY}\" but rbxport can't see it yet. Run the check again in a minute."));
         }
         id
     };
-    // Only the dummy may be in it: the check never touches anything else.
+    // Only the dummies may be in it: the check never touches anything else.
     let (facts, ids) = music_shadow::read_facts(env.music(), &[playlist], &[], &Known { ticked: link.ticked(&env.snapshot()), ..Known::default() })
         .map_err(|e| e.full_message())?;
     let mut entries = ids.entries.get(&playlist).cloned().unwrap_or_default();
-    if entries.iter().any(|(_, t)| *t != setup.track) {
+    if entries.iter().any(|(_, t)| *t != setup.track && *t != second) {
         return Err(format!("\"{CANARY}\" holds a track other than the check's own. Empty it in Music, then run the check again."));
     }
     let shown = |name: &str, entries: &[(i64, u64)]| Expected::playlist_with(playlist, name.into(), Some(setup.folder), entries);
@@ -4001,18 +4052,51 @@ fn canary_events(env: &dyn Env, link: &mut LinkStore, journal: &Journal) -> Resu
     if named.is_some_and(|(name, _)| same_name(&name, CANARY_CHECKING)) {
         canary_step(env, link, journal, MusicEdit::Rename { id: playlist, name: CANARY.into() }, Some(shown(CANARY_CHECKING, &entries)))?;
     }
-    match canary_step(env, link, journal, MusicEdit::Append { playlist, tracks: vec![setup.track] }, Some(shown(CANARY, &entries)))? {
-        Some(Recorded::Added { entries: now, .. }) => entries = now,
-        _ => return Err("The check's add did not read back.".into()),
+    for add in [vec![setup.track], vec![second, second]] {
+        match canary_step(env, link, journal, MusicEdit::Append { playlist, tracks: add }, Some(shown(CANARY, &entries)))? {
+            Some(Recorded::Added { entries: now, .. }) => entries = now,
+            _ => return Err("The check's add did not read back.".into()),
+        }
     }
-    let last = Entry { position: u32::try_from(entries.len() - 1).map_err(|_| "The check's playlist is too long.")?, track: setup.track };
-    if !matches!(canary_step(env, link, journal, MusicEdit::Remove { playlist, entries: vec![last] }, Some(shown(CANARY, &entries)))?, Some(Recorded::Removed { .. })) {
-        return Err("The check's remove did not read back.".into());
+    // The range step: …A, B₁, B₂ becomes …B₂, A, B₁ by one move of A and
+    // B₁ to the end. A single-track move, a reversed range and an ignored
+    // move each read back otherwise. It is planned from iTunesLibrary's
+    // read, as a drag in the window is, so that read must show the adds.
+    let now: Vec<u64> = tracks(&entries).collect();
+    let n = now.len();
+    if n < 3 {
+        return Err("The check's adds did not read back.".into());
     }
-    entries.pop();
+    let entry = |k: usize, track: u64| u32::try_from(k).map(|position| Entry { position, track }).map_err(|_| "The check's playlist is too long.");
+    let order = (0..n - 3).chain([n - 1, n - 3, n - 2]).map(|k| entry(k, now[k])).collect::<Result<Vec<_>, _>>()?;
+    if !wait_for_view(env, |s| s.playlists.iter().any(|p| p.id == playlist && p.items == now))? {
+        return Err(format!("rbxport can't see the check's adds in \"{CANARY}\" yet. Run the check again in a minute."));
+    }
+    match canary_step(env, link, journal, MusicEdit::Reorder { playlist, order }, Some(shown(CANARY, &entries)))? {
+        Some(Recorded::Reordered { entries: moved, .. }) if tracks(&moved).skip(n - 3).eq([second, setup.track, second]) => entries = moved,
+        _ => return Err("The check's reorder did not read back.".into()),
+    }
+    let remove = (n - 3..n).map(|k| entry(k, entries[k].1)).collect::<Result<Vec<_>, _>>()?;
+    match canary_step(env, link, journal, MusicEdit::Remove { playlist, entries: remove }, Some(shown(CANARY, &entries)))? {
+        Some(Recorded::Removed { entries: now, .. }) if now.len() == n - 3 => entries = now,
+        _ => return Err("The check's remove did not read back.".into()),
+    }
     canary_step(env, link, journal, MusicEdit::Rename { id: playlist, name: CANARY_CHECKING.into() }, Some(shown(CANARY, &entries)))?;
     canary_step(env, link, journal, MusicEdit::Rename { id: playlist, name: CANARY.into() }, Some(shown(CANARY_CHECKING, &entries)))?;
     Ok(())
+}
+
+/// Whether iTunesLibrary's read shows `ok`, reading again each second for
+/// up to 30 s.
+fn wait_for_view(env: &dyn Env, ok: impl Fn(&MusicSnapshot) -> bool) -> Result<bool, String> {
+    for _ in 0..30 {
+        if ok(&env.snapshot()) {
+            return Ok(true);
+        }
+        env.wait(Duration::from_secs(1));
+        env.refresh()?;
+    }
+    Ok(ok(&env.snapshot()))
 }
 
 /// One of the canary's edits through `run`, which must be sent whole. An
@@ -5047,7 +5131,7 @@ pub mod app {
             let _one = EDITING.try_lock().ok_or_else(busy)?;
             let (env, mut store, journal) = RealEnv::open(&app, backups)?;
             let failed = |why: String| AppError::new(ErrorKind::Conflict, why);
-            if store.canary.is_none() {
+            if super::needs_sandbox(&store) {
                 return super::propose_sandbox(&env).map(|proposal| CanaryDto::NeedsSetup { proposal }).map_err(failed);
             }
             let outcome = super::canary(&env, &mut store, &journal);
@@ -5059,14 +5143,15 @@ pub mod app {
 
     /// The sandbox the person confirmed for the version check.
     #[tauri::command]
-    pub async fn itunes_canary_setup<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, folder: String, track: String) -> AppResult<LinkDto> {
+    pub async fn itunes_canary_setup<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, folder: String, track: String, second: String) -> AppResult<LinkDto> {
         let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_canary_setup", move || {
             let _one = EDITING.try_lock().ok_or_else(busy)?;
             let bad = || AppError::new(ErrorKind::Malformed, "That is not a persistent ID.");
-            let (folder, track) = (crate::itunes_link::parse_hex(&folder).ok_or_else(bad)?, crate::itunes_link::parse_hex(&track).ok_or_else(bad)?);
+            let parse = |hex: &str| crate::itunes_link::parse_hex(hex).ok_or_else(bad);
+            let (folder, track, second) = (parse(&folder)?, parse(&track)?, parse(&second)?);
             let (env, mut store, _) = RealEnv::open(&app, backups)?;
-            super::set_up_sandbox(&env, &mut store, folder, track).map_err(|why| AppError::new(ErrorKind::Conflict, why))?;
+            super::set_up_sandbox(&env, &mut store, folder, track, second).map_err(|why| AppError::new(ErrorKind::Conflict, why))?;
             merge_kept(&env.before, &store, true)?;
             current()
         })

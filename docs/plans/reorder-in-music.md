@@ -512,6 +512,25 @@ Each phase follows the repo's phase workflow (CLAUDE.md): tests and linter, /sim
   - (a) **Confirmed:** an order-only mismatch is a clean stop that withdraws `reorder_passed`, with no hold (§15's open default).
   - (b) **For range moves only:** when Music *answered* with an error (`music_sender::answered_with_error`, not a failed or timed-out send) and the read-back shows the playlist exactly as before, it is a clean stop that withdraws `reorder_passed` ("Music refused to reorder …, and nothing changed"). It is not counted as done. Timeouts stay kind (c). An Append or a Remove refused stays kind (c): one done later would be a loss with no record.
 
+**Batch 4 (R6 + R7) as built:**
+- **R6, the canary.**
+  - `CanarySetup.second`. A setup from before it is asked for again (`needs_sandbox`); a setup again in the same folder keeps its "rbxport canary" playlist.
+  - `propose_sandbox` takes the first two tracks by "rbxport sandbox". The confirmation names both.
+  - The steps: Append A; Append B, B; wait (≤ 30 s, `wait_for_view`) until iTunesLibrary's read shows the adds, since a Reorder is planned from that read as a drag is; Reorder to …B₂, A, B₁ (one range move), checked to end in B, A, B; Remove the three; Rename and back.
+  - A pass adds the version to `passed` and `reorder_passed`. Every wrong move fails the check in its §6 kind (tested for reversed, single, ignored, refused, a dropped entry and a library delete). An order-only or refused move is a clean stop: plain sends stay on for a version already passed, and reorder stays off until a check passes (this refines §10's "every send back to shadow", which still holds for a loss).
+  - The playlist may hold only the two dummies. A failure after the adds leaves dummy entries, which the next check accepts.
+- **R6, the in-place Undo of a Remove is on** (`UNDO_REMOVE_IN_PLACE = true`). It needs `reorder_passed` when it moves anything.
+  - **N1 fixed.** `MusicEdit::Arrange.places` (each added track's place in `target`; `serde(default)`) and `music_reorder::permutation_placing` put each copy back where that copy was. `Progress.who` follows each entry through the events read back, so `Restored.inserted` names the copies put back; only a last read off the plan is matched by copies in order. Tested with and without Music swapping copies' ids: Redo removes the same copy.
+  - **An Undo plans from what its edit left** (`Precondition::Tracks`), not from the view, which may lag its edit by seconds. S5's live read judges a playlist changed since (stale, and dropped). A drag still needs the view to be the one it was asked against ("The playlist changed in Music since it was shown. Try again.").
+- **R7, the window.**
+  - `useItunesEditing.reorder(viewId, keys)`: `itunesViewOrder`, then `send` of the `reorder` edit. The question above 10 moves is "Reorder" / "Cancel".
+  - The gate is `reorderRefusal` (`lib/itunesEdit.ts`): on hold; not in Music's order (`trackNo` ascending, no search, no filter); Send edits off; songs not shown; another edit running. `TrackTable` gets `onReorder(order, viewId)` and `reorderBlocked`, said when a drag is let go within the list, with no drop line.
+  - Undo and Redo: an `ask` is confirmed with "Undo"/"Redo" / "Cancel", then stepped again with `ConfirmedStep`. Asked again means Music changed: nothing ran.
+- **Opus review, round 1: GREENLIGHT.** NITs done: a test for the drag refused against a view Music moved on from; the setup without a second track keeps its playlist; doc comments. **Left open:**
+  - An in-place Undo stopped after its appends and before its moves leaves a record without `places`; a second ⌘Z matches those copies in order. No song is lost; copies of one track may swap places.
+  - Leftover dummies from failed checks are never emptied.
+  - The round-3 option, now dearer: one refusal withdraws `reorder_passed`, which also blocks every in-place Undo of a Remove that moves until the check runs again. Cheaper: stop only that edit and count repeats, or fall back to re-adding at the end.
+
 **R4's must-have tests:**
 - drags up, down, to the top, to the bottom, a block, a scattered selection, and copy 2 of a duplicate, each at its event bound;
 - every fault in its §6 kind;

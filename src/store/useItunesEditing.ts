@@ -17,7 +17,7 @@ import type { ConfirmLabels } from "@/ipc/confirmHost";
 import type { MusicEdit, MusicExpected, MusicLinkState, TreeNode } from "@/ipc/types";
 import { errorMessage } from "@/lib/errorMessage";
 import {
-  appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, sendQuestion, topLevelOff, tracksToAppend,
+  ANOTHER_EDIT_RUNNING, appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, sendQuestion, topLevelOff, tracksToAppend,
   type EditNote, type NameWarning,
 } from "@/lib/itunesEdit";
 import { itunesLabel } from "@/lib/itunes";
@@ -38,6 +38,11 @@ export interface ItunesEditing {
   append: (playlistId: string, ids: readonly string[]) => void;
   /** Remove from Playlist over the selected tracks of an open playlist view. */
   removeTracks: (viewId: number, keys: readonly string[]) => Promise<boolean>;
+  /**
+   * A drag within an open playlist view, shown in Music's order: every
+   * row's entry key in the new order (reorder-in-music.md §11).
+   */
+  reorder: (viewId: number, keys: readonly string[]) => Promise<boolean>;
   /** Resolves to whether it took: a failure has been reported. */
   setMode: (mode: MusicLinkState["mode"]) => Promise<boolean>;
   setTicks: (ticks: readonly string[]) => Promise<boolean>;
@@ -96,7 +101,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   /** Runs the version check, confirming the sandbox first if it is not set up. */
   const runCheck = useCallback(async () => {
     if (running.current) {
-      refuse("Another iTunes edit is still running.");
+      refuse(ANOTHER_EDIT_RUNNING);
       return;
     }
     running.current = true;
@@ -105,13 +110,13 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       const backend = await getBackend();
       let answer = await backend.itunesCanary();
       if (answer.kind === "needsSetup") {
-        const { folder, track, title } = answer.proposal;
+        const { folder, track, second, title, secondTitle } = answer.proposal;
         const use = await ask(
-          `Use the folder “rbxport sandbox” and the track “${title}” for the check? rbxport makes a playlist “rbxport canary” in that folder, then adds that track to it, removes it, and renames the playlist and back.`,
+          `Use the folder “rbxport sandbox” and the tracks “${title}” and “${secondTitle}” for the check? rbxport makes a playlist “rbxport canary” in that folder if it isn't there, then adds those tracks to it, reorders them, removes them, and renames the playlist and back.`,
           { yes: "Use Them", no: "Cancel" },
         );
         if (!use) return;
-        await backend.itunesCanarySetup(folder, track);
+        await backend.itunesCanarySetup(folder, track, second);
         answer = await backend.itunesCanary();
       }
       if (answer.kind === "passed") {
@@ -150,7 +155,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
    */
   const send = useCallback(async (edit: MusicEdit, expected: readonly (MusicExpected | null)[], of: readonly string[] = []): Promise<boolean> => {
     if (running.current) {
-      refuse("Another iTunes edit is still running.");
+      refuse(ANOTHER_EDIT_RUNNING);
       return false;
     }
     if (expected.some((e) => e === null)) {
@@ -172,7 +177,8 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       if (answer.verdict.kind === "needsConfirmation") {
         const { count, text } = answer.verdict;
         const deleting = edit.kind === "deletePlaylist" || edit.kind === "deleteFolder";
-        if (!(await ask(text, { yes: deleting ? "Delete" : "Remove", no: "Cancel" }))) return false;
+        const yes = deleting ? "Delete" : edit.kind === "reorder" ? "Reorder" : "Remove";
+        if (!(await ask(text, { yes, no: "Cancel" }))) return false;
         answer = await backend.itunesEdit(editRequest(edit, shown, { count }));
       }
       // An edit that changed Music: the next one is checked against what
@@ -267,6 +273,20 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     }
   }, [refuse, send]);
 
+  const reorder = useCallback(async (viewId: number, keys: readonly string[]): Promise<boolean> => {
+    try {
+      const backend = await getBackend();
+      // The whole order, by entry: the backend checks it names every entry
+      // of the playlist once, as the view showed it.
+      const { expected, entries } = await backend.itunesViewOrder(viewId, keys);
+      if (expected.kind !== "playlist") return false;
+      return await send({ kind: "reorder", playlist: expected.id, order: entries }, [expected]);
+    } catch (e) {
+      refuse(errorMessage(e));
+      return false;
+    }
+  }, [refuse, send]);
+
   const call = useCallback(async (run: (backend: Awaited<ReturnType<typeof getBackend>>) => Promise<MusicLinkState>) => {
     try {
       setLink(await run(await getBackend()));
@@ -316,8 +336,8 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   }, [refuse]);
 
   return useMemo(() => ({
-    editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
+    editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks, reorder,
     setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate,
-  }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
+  }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks, reorder,
     setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate]);
 }

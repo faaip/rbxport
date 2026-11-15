@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { MusicEditReport } from "@/ipc/types";
-import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, stillSending, tracksToAppend } from "./itunesEdit";
+import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, reorderRefusal, stillSending, tracksToAppend } from "./itunesEdit";
 import { itunesTreeMenu, entriesOf } from "./contextMenus";
 
 const report = (over: Partial<MusicEditReport>): MusicEditReport => ({
@@ -138,5 +138,20 @@ describe("iTunes edits", () => {
     expect(stillSending(off, { mode: "readOnly", send: ["music:A1"], sendTop: false }, name)).toEqual([]);
     // No link state yet: nothing was on before, so nothing to ask again.
     expect(stillSending(null, { mode: "shadow", send: ["music:A1"], sendTop: true }, name)).toEqual([]);
+  });
+});
+
+describe("the reorder gate (reorder-in-music.md §11)", () => {
+  const ok = { node: { name: "HOUSE", live: true as const }, inMusicOrder: true, hidden: 0, busy: false };
+  it("allows a drag in Music's order of a live playlist rbxport shows whole", () => {
+    expect(reorderRefusal(ok)).toBeNull();
+  });
+  it("says why each thing in the way blocks it", () => {
+    expect(reorderRefusal({ ...ok, node: { ...ok.node, held: true } })).toBe("HOUSE is on hold.");
+    expect(reorderRefusal({ ...ok, inMusicOrder: false })).toBe("Sort by Music's order and clear the search to reorder.");
+    expect(reorderRefusal({ ...ok, node: { name: "HOUSE" } })).toBe("Send edits is off for HOUSE.");
+    expect(reorderRefusal({ ...ok, hidden: 1 })).toContain("HOUSE has 1 song rbxport doesn't show");
+    expect(reorderRefusal({ ...ok, hidden: 3 })).toContain("3 songs");
+    expect(reorderRefusal({ ...ok, busy: true })).toBe("Another iTunes edit is still running.");
   });
 });

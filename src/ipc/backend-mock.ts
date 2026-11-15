@@ -3810,6 +3810,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       expected: MUSIC_LIBRARY.nodes[1]!.expected!,
       entries: entries.map((_, position) => ({ position, track: "00000000000000A0" })),
     }),
+    itunesViewOrder: (_viewId, keys) => wait({
+      expected: MUSIC_LIBRARY.nodes[1]!.expected!,
+      entries: keys.map((_, position) => ({ position, track: "00000000000000A0" })),
+    }),
     itunesMatchTracks: (ids) => wait(ids.map((id, i) => (id.startsWith("file:") ? { kind: "missing" as const } : { kind: "track" as const, id: `00000000000000B${i}`, held: false }))),
     explorerChildren: (path) => {
       const names = [...(EXPLORER_CHILDREN.get(path) ?? [])];

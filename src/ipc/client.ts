@@ -629,10 +629,11 @@ async function realBackend(): Promise<Backend> {
     itunesClearShrink: (id) => invoke<MusicLinkState>("itunes_clear_shrink", { id }),
     itunesClearLate: () => invoke<MusicLinkState>("itunes_clear_late"),
     itunesCanary: () => invoke<MusicCanary>("itunes_canary"),
-    itunesCanarySetup: (folder, track) => invoke<MusicLinkState>("itunes_canary_setup", { folder, track }),
+    itunesCanarySetup: (folder, track, second) => invoke<MusicLinkState>("itunes_canary_setup", { folder, track, second }),
     itunesEdit: (request) => invoke<MusicEditReport>("itunes_edit", { request }),
     itunesShowLog: () => invoke<void>("itunes_show_log"),
     itunesViewEntries: (viewId, entries) => invoke<MusicViewEntries>("itunes_view_entries", { viewId, entries: [...entries] }),
+    itunesViewOrder: (viewId, keys) => invoke<MusicViewEntries>("itunes_view_order", { viewId, keys: [...keys] }),
     itunesMatchTracks: (ids, playlist) => invoke<MusicTrackMatch[]>("itunes_match_tracks", { ids: [...ids], playlist }),
     deviceLibraries: (path) => invoke<DeviceLibrary[]>("device_libraries", { path }),
     devicePlaylistCollectionTracks: (path, format, tracks) =>
@@ -673,8 +674,8 @@ async function realBackend(): Promise<Backend> {
       movePlaylist: (id, parent, index) => invoke<EditHistoryState>("move_playlist", { id, parent, index }),
       sortItems: (folder, language) => invoke<EditHistoryState>("sort_playlist_items", { folder, language }),
       deletePlaylist: (id) => invoke<EditHistoryState>("delete_playlist", { id }),
-      undoEdit: () => invoke<EditHistoryState>("undo_edit"),
-      redoEdit: () => invoke<EditHistoryState>("redo_edit"),
+      undoEdit: (confirmed) => invoke<EditHistoryState>("undo_edit", { confirmed: confirmed ?? null }),
+      redoEdit: (confirmed) => invoke<EditHistoryState>("redo_edit", { confirmed: confirmed ?? null }),
       dropMusicStep: (undo, seq) => invoke<EditHistoryState>("drop_music_step", { undo, seq }),
       addTracksToPlaylist: (playlist, tracks, allowDuplicates, transaction) =>
         invoke<{ generation: number; added: number }>("add_tracks_to_playlist", { playlist, tracks, allowDuplicates, transaction }),
