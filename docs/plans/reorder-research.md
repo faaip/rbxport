@@ -767,6 +767,18 @@ Run in the sandbox playlist "reorder spike" (7 entries: dummies 01–06, then 01
 3. Entries can't be identified across reads by entry id: not for duplicates (ids swap), and not over time (renumbering). Within one fresh read, (position, track) is the identity, as rbxport's entry keys already are. A run must re-read before each move and plan from what it reads.
 4. A move is a permutation: count, multiset of tracks and library count never changed.
 
+## 6b. Range-move spikes (2026-11-15, after the options review in `reorder-options.md`)
+
+Fresh "reorder spike" (01–06, then 01). Each move confirmed by the user; run by Claude with `osascript`. Backups: `…/before/music-20261115-1628` and `…/after2/music-20261115-1652`; diff exit 0, no change anywhere. Library 37065 throughout; the iPhone showed each final order.
+
+| Spike | Result |
+|---|---|
+| R10 `move (tracks 2 thru 3 of P) to end of P` | **Works in one event.** [x1..x7] → [x1,x4,x5,x6,x7,x2,x3]: the range keeps its order; the moved entries get new ids; counts unchanged. `track i of P` is the i-th entry in play order (R10a, checked before each move). |
+| R11 `move {track id a of P, track id b of P} to end of P` | **Refused**, -1708 ("doesn't understand the move message"). Nothing changed. |
+| R12 5th entry to the top in two range moves (1 thru 4 to the end, then 2 thru 3) | **Works.** [x5,x1,x2,x3,x4,x6,x7], exactly. |
+
+**Consequence:** with range moves, any single drag (one row or one contiguous block, to any place) costs **at most 2 events**: moving rows p..p+r−1 up to q is "q..p−1 to the end", then "the rows after the block to the end"; moving down is the mirror. Option A in `reorder-options.md` is proven; the cost gate and S13a become largely moot.
+
 ## 7. Open questions for the user
 
 1. **What is "up front" for?** Is the order needed *in Music* (phone listening, other devices), or on the decks (rekordbox, USB)? If the decks, the DJ order (§5) may be the whole answer.
