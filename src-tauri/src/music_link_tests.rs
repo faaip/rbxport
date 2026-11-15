@@ -3114,3 +3114,50 @@ fn undo_redo_and_undo_of_a_just_made_playlist_and_an_appends_undo_go_ahead_befor
     assert!(matches!(report.verdict, Verdict::Sent { events: 2 }), "{report:?}");
     assert_eq!(entries_of(&env, 101), before, "back to what it held");
 }
+
+/// A probe Music didn't answer is said apart from one it answered with
+/// something else.
+#[test]
+fn a_probe_music_did_not_answer_is_said_apart_from_one_it_answered_otherwise() {
+    let answered = music_shadow::Probe {
+        reference: "track id 70 of user playlist id 900".into(),
+        track: true,
+        library: false,
+        expected: Some(0x1111),
+        persistent_id: Ok("0000000000002222".into()),
+        class: Ok("cFlT".into()),
+        name: Ok("x".into()),
+    };
+    let unanswered = music_shadow::Probe { persistent_id: Err("Connection is invalid. (-609)".into()), ..answered.clone() };
+    let planned = |probes: Vec<music_shadow::Probe>| music_shadow::Planned { what: "remove".into(), aeprint: String::new(), check: Ok(()), probes };
+
+    let (outcome, reason) = judge(&planned(vec![unanswered.clone()]));
+    assert_eq!(outcome, EventOutcome::Mismatch);
+    assert!(reason.as_deref().is_some_and(|r| r.contains("may be gone")), "{reason:?}");
+
+    // One reference answered with something else outweighs one unanswered.
+    for probes in [vec![answered.clone()], vec![unanswered, answered]] {
+        let (outcome, reason) = judge(&planned(probes));
+        assert_eq!(outcome, EventOutcome::Mismatch);
+        assert!(reason.as_deref().is_some_and(|r| r.contains("now something else")), "{reason:?}");
+    }
+}
+
+/// Stage 1, step 9: Music quit and opened again between two events. The
+/// edit stops cleanly after the ones sent, and says Music quit, not that
+/// something an event names is something else.
+#[test]
+fn music_quitting_between_events_stops_and_says_so() {
+    let mut env = self::env();
+    // After event 1, Music quits and is opened again: event 2's checks ask
+    // a Music that is not the one the edit started with.
+    env.between = Some((1, Box::new(|music: &Fake| music.process.set(MusicProcess { pid: 8, launched_ms: 8 }))));
+    let mut store = sending_link();
+    let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, total: 2, by_you: false, .. }), "{report:?}");
+    assert!(store.holds.is_empty() && store.suspended.is_none(), "a clean stop holds nothing");
+    match lines(&journal).last() {
+        Some(JournalLine::End { outcome: EndOutcome::Stopped { at: 2, reason }, .. }) => assert_eq!(reason, MUSIC_GONE),
+        other => panic!("{other:?}"),
+    }
+}

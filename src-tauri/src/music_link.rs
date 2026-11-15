@@ -1606,6 +1606,8 @@ const PENDING: [(Code, &str); 2] = [(*b"kUnk", "unknown"), (*b"kUpP", "not uploa
 
 /// Why an edit stopped when Stop was pressed.
 const STOP_PRESSED: &str = "You pressed Stop.";
+/// Why an edit stopped when Music quit or relaunched partway through.
+const MUSIC_GONE: &str = "Music quit or restarted during the edit.";
 
 /// S14 (§9.13 item 7): whether a track with this iCloud status may be added
 /// to a playlist. Only a settled status may; a pending one waits; every
@@ -2547,7 +2549,12 @@ fn judge(planned: &music_shadow::Planned) -> (EventOutcome, Option<String>) {
     let probes = |o: Outcome, library: bool| planned.probes.iter().any(|p| p.outcome() == o && (library || !p.library));
     match &planned.check {
         Err(refusal) => (EventOutcome::Mismatch, Some(format!("The firewall refused an event: {refusal}"))),
-        Ok(()) if probes(Outcome::Mismatch, true) => (EventOutcome::Mismatch, Some("Something an event names is not what rbxport meant in Music.".into())),
+        // Music naming something else is a change elsewhere; no answer at all
+        // is a song or playlist gone, or Music quitting (said by `send_events`).
+        Ok(()) if planned.probes.iter().any(|p| p.outcome() == Outcome::Mismatch && p.persistent_id.is_ok()) => {
+            (EventOutcome::Mismatch, Some("Something an event names is now something else in Music.".into()))
+        }
+        Ok(()) if probes(Outcome::Mismatch, true) => (EventOutcome::Mismatch, Some("Music didn't answer about something an event names: a song or playlist may be gone.".into())),
         Ok(()) if probes(Outcome::Unverified, false) => (EventOutcome::Unverified, Some("Music did not confirm what an event names.".into())),
         Ok(()) => (EventOutcome::Matched, None),
     }
@@ -2569,18 +2576,25 @@ fn send_events(
     let target = event_target(edit);
     let total = steps.len();
     let mut seen = HashSet::new();
+    let started = first.0.process;
     let mut next = Some(first);
     let mut sent = 0;
-    let halt = |sent: usize, reason: String| {
+    let end = |sent: usize, reason: String| {
         if sent == 0 { EndOutcome::Refused { at: 1, reason } } else { EndOutcome::Stopped { at: sent + 1, reason } }
+    };
+    // A check that failed because Music quit or relaunched says so (stage 1,
+    // step 9): asking which Music runs sends no Apple Event.
+    let halt = |sent: usize, reason: String| {
+        let gone = env.music().process() != Some(started);
+        end(sent, if gone { MUSIC_GONE.to_owned() } else { reason })
     };
     let too_slow = || "Music is answering too slowly. Try again when it is idle.".to_owned();
     while sent < total {
         if env.paused() {
-            return halt(sent, "The iTunes link was paused.".into());
+            return end(sent, "The iTunes link was paused.".into());
         }
         if env.stop_requested() {
-            return halt(sent, STOP_PRESSED.into());
+            return end(sent, STOP_PRESSED.into());
         }
         let step = &steps[sent];
         // Facts: the last read-back, or the precondition's read, while
@@ -2659,7 +2673,8 @@ fn send_events(
         };
         // Journal first: the line is on disk before Music gets the event.
         if let Err(e) = run.journal.write(&line(Some(Pending::Pending))) {
-            return halt(sent, e.full_message());
+            // A disk error is said as itself, whatever Music did meanwhile.
+            return end(sent, e.full_message());
         }
         run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check, outcome, tracks });
         let sent_at = env.now();
