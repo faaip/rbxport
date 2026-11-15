@@ -375,6 +375,27 @@ What I checked in `music_link.rs`:
 - **Remaining risk.** The id is resolved from facts up to `FRESH` (5 s) old, and a probe can't tell copies of a track apart. A copy swap just before the send can still remove the other copy. The read-back then sees a different track sequence and holds the playlist (kind (c)). Nothing is lost, and when the two copies are adjacent the result is identical anyway.
 - **Tests:** a Fake quirk `renumber` swaps the ids of copies after every change and between reads. With it, every existing Remove, Undo and continuity test still passes, and a wrong copy is still caught.
 
+**R1 as built (batch 1):**
+- `Step::Remove { position, track }`; `build_event` and shadow `apply` resolve the id with `entry_id_at` from the event's own facts. `entry_at(read, position, track)` is the one (position, track) lookup, used by `steps`, `verified`, the read-back and `entry_id_at`.
+- The Remove and Append read-backs, `read_again`'s continuity and `Precondition::Tracks` compare track sequences (`same_tracks`, `tracks`). `baseline` takes the track from the step.
+- **Beyond the plan's list, needed for the same reason:**
+  - The Append read-back's prefix check is by tracks. Its answer check accepts an answer naming *any* entry of the added song in the read-back, since the copies' ids may have swapped since the answer.
+  - `Recorded::Added.added` is the ids of the last N entries of the final read (`last_ids`), N = Appends read back as meant (`Progress.appended`). Before, it was the ids as each read-back saw them, which a swap between events made inconsistent with `entries`.
+  - `left_after(Added, Removed)` is positional: the rest are the last `added − removed` entries of the undo's last read. Before, it matched ids across reads.
+- One test changed meaning: `undo_of_an_append_is_refused_and_dropped_once_the_playlist_changed`, same tracks under new ids, now undoes by position (it was refused).
+- **The Fake:**
+  - `swap_copies` moves every entry id on to the next copy of its track at each read of a playlist's ids. It does not do this after a change too: with two copies, two swaps would cancel.
+  - `renumber(id)` shifts all of a playlist's ids.
+  - `Fault::OtherCopy` removes another copy of the named track.
+- **Left for R5** (the /simplify altitude review):
+  - `Added.added` could become a count, since it is now always the tail of `entries`.
+  - `merge_reread`'s Removed arm still matches entry ids across reads. It is harmless because copies decide the holds. The deeper fix is a `Reread` without ids, which also retires the `by_id` "ids rewritten" log line.
+- **Opus review: GREENLIGHT in round 1, no BLOCKING findings.** Its NIT tests were added: a real change still stops or refuses while copies swap, and an adjacent-copy Remove passes.
+- **Open, for the user, from that review** (safeguards whose cost may exceed their benefit; not changed):
+  - **The Append answer check.** After the relaxation, it adds little beyond the read-back by tracks. If Music renumbers between the answer and the read-back, it gives a false hold and suspends sending. The options are to keep only its playlist part, or to log a mismatch instead of failing.
+  - **For R2 and R4.** A renumber between a read and its send makes Music answer an error while the tracks are unchanged (`applied = Some(false)`). Today that holds the playlist and suspends sending. With many move events it may happen more often. The option is a clean stop when `applied == Some(false)` and Music answered an error.
+  - `Precondition::Tracks` is redundant with `expected`'s count and order hash. It is cheap, so it is a candidate for R5.
+
 ## 13. Phases and review depth (CLAUDE.md)
 
 | Phase | Content | Review |

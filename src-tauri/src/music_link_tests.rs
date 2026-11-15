@@ -40,6 +40,8 @@ enum Fault {
     WrongEntry,
     /// A Remove takes the first entry too.
     TwoRemoved,
+    /// A Remove takes another copy of the same track instead.
+    OtherCopy,
     /// An Append goes to Loose instead.
     AppendElsewhere,
     /// An Append answers an entry id one past the one it made.
@@ -105,6 +107,10 @@ struct Fake {
     sent_unjournalled: Cell<bool>,
     /// The running Music: a read for any other is refused, as the sender does.
     process: Cell<MusicProcess>,
+    /// Music's own renumbering (reorder spikes R6, R7): every read of a
+    /// playlist's entry ids finds them moved on by one among the copies of
+    /// each track, as if they had swapped since the last read.
+    swap_copies: Cell<bool>,
 }
 
 const HOUSE: u64 = 0xA1;
@@ -159,6 +165,7 @@ fn library() -> Fake {
         next_id: Cell::new(8000),
         sent_unjournalled: Cell::new(false),
         process: Cell::new(MusicProcess { pid: 7, launched_ms: 7 }),
+        swap_copies: Cell::new(false),
     }
 }
 
@@ -296,6 +303,9 @@ impl Fake {
             }
             (TRACK, FORM_INDEX) => {
                 let Desc::Int(id) = spec(&of.container).key else { panic!() };
+                if property == ID && self.swap_copies.get() {
+                    self.swap_copies_of(id);
+                }
                 let p = self.playlist(id).ok_or_else(not_found)?;
                 if p.entries.is_empty() {
                     return Err(not_found());
@@ -384,6 +394,31 @@ fn id_of(desc: &Desc) -> i64 {
 }
 
 impl Fake {
+    /// Moves each entry id of playlist `id` on to the next copy of its
+    /// track (the last copy's to the first).
+    fn swap_copies_of(&self, id: i64) {
+        let mut all = self.playlists.borrow_mut();
+        let Some(p) = all.iter_mut().find(|p| p.id == id) else { return };
+        let mut by_track: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, (_, t)) in p.entries.iter().enumerate() {
+            by_track.entry(*t).or_default().push(i);
+        }
+        for at in by_track.values().filter(|at| at.len() > 1) {
+            let ids: Vec<i64> = at.iter().map(|i| p.entries[*i].0).collect();
+            for (k, i) in at.iter().enumerate() {
+                p.entries[*i].0 = ids[(k + 1) % ids.len()];
+            }
+        }
+    }
+
+    /// Gives every entry of playlist `id` a new id, in order: Music
+    /// renumbering by itself (reorder spikes, between R1 and R2).
+    fn renumber(&self, id: i64) {
+        for (e, _) in &mut self.playlists.borrow_mut().iter_mut().find(|p| p.id == id).unwrap().entries {
+            *e += 500;
+        }
+    }
+
     fn new_id(&self) -> i64 {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
@@ -452,6 +487,10 @@ impl Fake {
                 let mut at = p.entries.iter().position(|(e, _)| *e == id).ok_or_else(not_found)?;
                 if fault == Some(Fault::WrongEntry) {
                     at = (at + 1) % p.entries.len();
+                }
+                if fault == Some(Fault::OtherCopy) {
+                    let track = p.entries[at].1;
+                    at = (0..p.entries.len()).find(|&i| i != at && p.entries[i].1 == track).unwrap();
                 }
                 let (_, track) = p.entries.remove(at);
                 if fault == Some(Fault::TwoRemoved) && !p.entries.is_empty() {
@@ -2301,13 +2340,15 @@ fn undo_of_an_append_is_refused_and_dropped_once_the_playlist_changed() {
     assert!(refused(&report).contains("changed"), "{report:?}");
     assert!(report.stale, "Music no longer holds what it undoes");
     assert_eq!(env.music.sends.get(), 1, "nothing more was sent");
-    // The same entries with other ids (iCloud rewrote the playlist) are not
-    // the entries rbxport added either.
+    // The same tracks under other ids (Music renumbered, or iCloud rewrote
+    // the playlist): the undo goes by position, and removes that entry.
     let env = self::env();
     let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
     env.music.playlists.borrow_mut()[1].entries.last_mut().unwrap().0 = 4242;
     let (report, _d) = undo(&env, &mut store, &done);
-    assert_eq!((refused_check(&report), report.stale), ("precondition", true), "{report:?}");
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert!(report.events[0].aeprint.contains("4242"), "{}", report.events[0].aeprint);
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
 }
 
 #[test]
@@ -3160,4 +3201,164 @@ fn music_quitting_between_events_stops_and_says_so() {
         Some(JournalLine::End { outcome: EndOutcome::Stopped { at: 2, reason }, .. }) => assert_eq!(reason, MUSIC_GONE),
         other => panic!("{other:?}"),
     }
+}
+
+// ---------------------------------------------------------------- R1: entries by (position, track)
+
+/// A Fake whose entry ids swap between the copies of a track at every read
+/// of them (reorder spikes R6, R7), each read a third of a second, so the
+/// facts age and are read again within an edit.
+fn swapping() -> TestEnv {
+    let mut music = library();
+    music.per_read = Duration::from_millis(333);
+    music.swap_copies.set(true);
+    env_with(music)
+}
+
+#[test]
+fn removes_appends_and_their_undo_and_redo_pass_while_music_swaps_the_ids_of_copies() {
+    // HOUSE is 1, 2, 3, 2: both copies of 2, and the 1.
+    let env = swapping();
+    let mut store = sending_link();
+    let entries = [(0, 1), (1, 2), (3, 2)].map(|(position, t)| Entry { position, track: track_pid(t) }).to_vec();
+    let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
+    assert_eq!(entries_of(&env, 101), [track_pid(3)]);
+    assert!(matches!(&done, Recorded::Removed { removed, .. } if removed.iter().map(|(_, t)| *t).eq([1, 2, 2].map(track_pid))), "{done:?}");
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 3 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [3, 1, 2, 2].map(track_pid));
+    // Redo removes the re-added three by position, copies and all.
+    let (report, _d) = undo(&env, &mut store, &report.applied.unwrap());
+    assert_eq!(report.verdict, Verdict::Sent { events: 3 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [track_pid(3)]);
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+
+    // An Append of a track the playlist holds: Music's answer may name the
+    // other copy by the read-back, and the undo still takes the last ones.
+    let env = swapping();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(2), track_pid(2)] });
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2, 2, 2].map(track_pid));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
+    let (report, _d) = undo(&env, &mut store, &report.applied.unwrap());
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2, 2, 2].map(track_pid));
+}
+
+#[test]
+fn a_playlist_delete_in_shadow_checks_out_while_music_swaps_the_ids_of_copies() {
+    // Big holds five tracks twelve times each; read again chunk by chunk.
+    let env = swapping();
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: BIG }), 60));
+    assert!(sound(&report), "{report:?}");
+    assert_eq!(report.events.len(), 61);
+    assert!(env.music.facts_reads.get() > 4, "{}", env.music.facts_reads.get());
+}
+
+#[test]
+fn music_renumbering_its_entries_between_events_or_before_an_undo_changes_nothing() {
+    // Between events: time passes and Music gives HOUSE new entry ids. The
+    // next event's facts are read again and continue from the last read-back.
+    let mut env = self::env();
+    env.between = Some((1, Box::new(|music: &Fake| {
+        music.clock.set(music.clock.get() + Duration::from_secs(10));
+        music.renumber(101);
+    })));
+    let mut store = sending_link();
+    let entries = vec![Entry { position: 0, track: track_pid(1) }, Entry { position: 2, track: track_pid(3) }];
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [2, 2].map(track_pid));
+    // Before the undo: the precondition is the tracks, not the ids.
+    let done = report.applied.unwrap();
+    env.music.renumber(101);
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 101), [2, 2, 1, 3].map(track_pid));
+
+    // An undo of an Append stopped partway, renumbered before the rest is
+    // undone: the rest is the last entries, by position.
+    let mut env = self::env();
+    let mut store = sending_link();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: DISCO, tracks: [6, 7, 8].map(track_pid).to_vec() });
+    let (mut history, entry) = history_with(done.clone());
+    env.stop_after = Some(4);
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(matches!(settle(&mut history, true, &entry, Ok(&report)), Err(Unsettled::Gone(_))));
+    let rest = history.music_next(true).unwrap().record;
+    assert!(matches!(&rest, Recorded::Added { added, .. } if added.len() == 2), "{rest:?}");
+    env.stop_after = None;
+    env.music.renumber(102);
+    let (report, _d) = undo(&env, &mut store, &rest);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 102), [track_pid(4)]);
+}
+
+#[test]
+fn a_remove_that_takes_another_copy_of_the_track_is_indeterminate() {
+    // HOUSE is 1, 2, 3, 2: the first 2 is named, Music takes the second.
+    for swap in [false, true] {
+        let env = faulty(Fault::OtherCopy, 1);
+        env.music.swap_copies.set(swap);
+        let mut store = sending_link();
+        let (report, _dir, journal) = send(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries: vec![Entry { position: 1, track: track_pid(2) }] });
+        assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+        assert_eq!(entries_of(&env, 101), [1, 2, 3].map(track_pid));
+        let applied = lines(&journal).into_iter().find_map(|l| match l {
+            JournalLine::Sent { applied, .. } => Some(applied),
+            _ => None,
+        });
+        assert_eq!(applied, Some(None), "neither the edit nor the state before");
+    }
+}
+
+#[test]
+fn each_remove_names_the_entry_id_its_copy_has_in_that_events_own_read() {
+    // Big's positions 0 and 5 both hold track 2, one of twelve copies. After
+    // the first event the ids of the copies have moved on: the second event
+    // must name the id position 0 has now, not the one planned from.
+    let env = swapping();
+    let mut store = sending_link();
+    let entries = vec![Entry { position: 0, track: track_pid(2) }, Entry { position: 5, track: track_pid(2) }];
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: BIG, entries });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    let want: Vec<u64> = (1..=60).map(|n| track_pid(n % 5 + 1)).enumerate().filter(|(i, _)| ![0, 5].contains(i)).map(|(_, t)| t).collect();
+    assert_eq!(entries_of(&env, 106), want);
+}
+
+#[test]
+fn while_music_swaps_the_ids_of_copies_a_real_change_still_stops_or_refuses() {
+    // A phone add between events is still a clean stop.
+    let mut env = swapping();
+    env.between = Some((1, Box::new(|music: &Fake| {
+        music.clock.set(music.clock.get() + Duration::from_secs(10));
+        music.playlists.borrow_mut()[1].entries.push((1999, track_pid(9)));
+    })));
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(2), track_pid(8)] });
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, by_you: false, reason, .. } if reason.contains("changed in Music during the edit")), "{report:?}");
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+    // An undo whose playlist really changed since is refused, and stale.
+    let env = swapping();
+    let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(2)] });
+    env.music.playlists.borrow_mut()[1].entries.remove(0);
+    let sends = env.music.sends.get();
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(report.stale && env.music.sends.get() == sends, "{report:?}");
+}
+
+#[test]
+fn a_remove_that_takes_the_adjacent_copy_of_its_track_leaves_the_same_playlist_and_passes() {
+    // The remaining risk of §12: when the copies sit side by side, either
+    // one going leaves the same playlist.
+    let mut music = library();
+    music.playlists.get_mut()[4].entries.push((3001, track_pid(5)));
+    let env = env_with(music);
+    env.music.fault.set(Some((1, Fault::OtherCopy)));
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: LOOSE, entries: vec![Entry { position: 0, track: track_pid(5) }] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert_eq!(env.music.playlist(104).unwrap().entries, [(3000, track_pid(5))], "the other copy went");
 }

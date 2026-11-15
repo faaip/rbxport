@@ -314,8 +314,10 @@ pub enum Purpose {
 /// What Music must hold for an undo, beyond the state in `expected`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Precondition {
-    /// The target holds exactly these entries, (entry id, track), in order.
-    Entries(Vec<(i64, u64)>),
+    /// The target holds exactly these tracks, in order. Entry ids are not
+    /// compared: Music renumbers them by itself and swaps them between
+    /// copies of a track (`reorder-research.md` §6a).
+    Tracks(Vec<u64>),
     /// What rbxport's own sent Create made: the only delete ever sent
     /// (§9.13 (e)), and only while it is empty.
     Created(u64),
@@ -1552,9 +1554,9 @@ fn undo_precondition(request: &EditRequest, link: &LinkStore, ids: Option<&Ids>)
             let names_it = matches!(&request.edit, MusicEdit::DeletePlaylist { id } | MusicEdit::DeleteFolder { id } if id == made);
             if names_it && link.created.contains(made) { Ok(()) } else { Err("rbxport did not make that playlist itself, so it won't delete it.") }
         }
-        (Purpose::Undo(Precondition::Entries(left)), Some(ids)) => {
+        (Purpose::Undo(Precondition::Tracks(left)), Some(ids)) => {
             let live = event_target(&request.edit).and_then(|pid| ids.entries.get(&pid));
-            if live == Some(left) { Ok(()) } else { Err(concat!("It changed in Music since that edit, ", elsewhere!(), ", so it can't be undone.")) }
+            if live.is_some_and(|live| tracks(live).eq(left.iter().copied())) { Ok(()) } else { Err(concat!("It changed in Music since that edit, ", elsewhere!(), ", so it can't be undone.")) }
         }
         _ => Ok(()),
     }
@@ -1898,7 +1900,7 @@ impl Changed {
     /// the entries alone (its precondition): a name or folder iTunesLibrary
     /// has not caught up on yet does not take it out of the history.
     fn refuse(self, run: Run<'_>, purpose: &Purpose) -> Report {
-        if self.place && matches!(purpose, Purpose::Undo(Precondition::Entries(_))) {
+        if self.place && matches!(purpose, Purpose::Undo(Precondition::Tracks(_))) {
             return run.refuse("music state", "Music hasn't shown its new name or folder in rbxport yet. Try again in a moment.");
         }
         run.stale("music state", format!("{}, {ELSEWHERE}. Try again once rbxport shows the change.", self.why))
@@ -1963,7 +1965,10 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], i
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Append { track: u64 },
-    Remove { entry: i64 },
+    /// The entry at `position` of the target, which holds `track`: an entry
+    /// id is good only for the read it came from, so it is looked up in the
+    /// facts of this very event (§12 of `reorder-in-music.md`).
+    Remove { position: u32, track: u64 },
     DeleteEmptyPlaylist,
     Make { class: Code, name: String, parent: Option<u64> },
     Rename { folder: bool, name: String },
@@ -1980,19 +1985,17 @@ fn steps(edit: &MusicEdit, facts: &Facts, ids: &Ids) -> Result<Vec<Step>, String
         MusicEdit::Append { tracks, .. } => tracks.iter().map(|t| Step::Append { track: *t }).collect(),
         MusicEdit::Remove { playlist, entries } => {
             let live = entries_of(*playlist)?;
-            let mut chosen: Vec<(u32, i64)> = Vec::with_capacity(entries.len());
-            for entry in entries {
-                match live.get(entry.position as usize) {
-                    Some((id, track)) if *track == entry.track => chosen.push((entry.position, *id)),
-                    _ => return Err("A track to remove is no longer where it was in Music".into()),
-                }
+            if !entries.iter().all(|e| entry_at(live, e.position, e.track).is_some()) {
+                return Err("A track to remove is no longer where it was in Music".into());
             }
-            chosen.sort_by_key(|c| std::cmp::Reverse(c.0));
-            chosen.into_iter().map(|(_, entry)| Step::Remove { entry }).collect()
+            let mut chosen = entries.clone();
+            chosen.sort_by_key(|e| std::cmp::Reverse(e.position));
+            chosen.into_iter().map(|Entry { position, track }| Step::Remove { position, track }).collect()
         }
         MusicEdit::DeletePlaylist { id } => {
             let live = entries_of(*id)?;
-            live.iter().rev().map(|(entry, _)| Step::Remove { entry: *entry }).chain([Step::DeleteEmptyPlaylist]).collect()
+            let n = u32::try_from(live.len()).map_err(|_| "The playlist is too long.")?;
+            (0..n).rev().zip(tracks(live).rev()).map(|(position, track)| Step::Remove { position, track }).chain([Step::DeleteEmptyPlaylist]).collect()
         }
         MusicEdit::CreatePlaylist { parent, name } => vec![Step::Make { class: USER_PLAYLIST, name: name.trim().to_owned(), parent: *parent }],
         MusicEdit::CreateFolder { parent, name } => vec![Step::Make { class: FOLDER_PLAYLIST, name: name.trim().to_owned(), parent: *parent }],
@@ -2014,12 +2017,41 @@ fn chunk_tracks(steps: &[Step], from: usize) -> Vec<u64> {
     }).collect()
 }
 
+/// The entry at `position` of one read of a playlist, (entry id, track),
+/// when it holds `track`: identity is (position, track), and an entry id is
+/// good only for the read it came from.
+fn entry_at(entries: &[(i64, u64)], position: u32, track: u64) -> Option<(i64, u64)> {
+    entries.get(position as usize).copied().filter(|(_, t)| *t == track)
+}
+
+/// The id, in this read, of the entry at `position` of `playlist`.
+fn entry_id_at(ids: &Ids, playlist: u64, position: u32, track: u64) -> Option<i64> {
+    entry_at(ids.entries.get(&playlist)?, position, track).map(|(e, _)| e)
+}
+
+/// A read's tracks in order, without their entry ids.
+fn tracks(entries: &[(i64, u64)]) -> impl DoubleEndedIterator<Item = u64> + '_ {
+    entries.iter().map(|(_, t)| *t)
+}
+
+/// Whether two reads of a playlist hold the same tracks in the same order,
+/// whatever their entry ids.
+fn same_tracks(a: &[(i64, u64)], b: &[(i64, u64)]) -> bool {
+    tracks(a).eq(tracks(b))
+}
+
+/// The ids of the last `n` entries of a read: what an Append added, every
+/// one read back as meant at the end.
+fn last_ids(entries: &[(i64, u64)], n: usize) -> Option<Vec<i64>> {
+    Some(entries[entries.len().checked_sub(n)?..].iter().map(|(e, _)| *e).collect())
+}
+
 /// Builds one event from facts; None when the facts lack an id it needs.
 fn build_event(step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> Option<AppleEvent> {
     let target_id = || target.and_then(|t| ids.playlists.get(&t)).copied();
     Some(match step {
         Step::Append { track } => build::append(facts.library_playlist, *ids.tracks.get(track)?, target_id()?),
-        Step::Remove { entry } => build::remove_entry(target_id()?, *entry),
+        Step::Remove { position, track } => build::remove_entry(target_id()?, entry_id_at(ids, target?, *position, *track)?),
         Step::DeleteEmptyPlaylist => build::delete_empty_playlist(target_id()?),
         Step::Make { class, name, parent } => build::make(*class, name, match parent {
             Some(p) => Some(*ids.playlists.get(p)?),
@@ -2037,11 +2069,13 @@ fn build_event(step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> Op
 /// Applies a step that was not sent to a copy of the facts, so the next
 /// one is checked as if it had been (shadow mode only).
 fn apply(step: &Step, target: Option<u64>, facts: &mut Facts, ids: &Ids) {
-    let Some(id) = target.and_then(|t| ids.playlists.get(&t)) else { return };
-    let Some(playlist) = facts.playlists.get_mut(id) else { return };
+    let Some(pid) = target else { return };
+    let Some(playlist) = ids.playlists.get(&pid).and_then(|id| facts.playlists.get_mut(id)) else { return };
     match step {
-        Step::Remove { entry } => {
-            if playlist.entries.remove(entry) {
+        // `ids` is not changed: the steps go last first, so the positions
+        // of the ones after it still hold.
+        Step::Remove { position, track } => {
+            if entry_id_at(ids, pid, *position, *track).is_some_and(|entry| playlist.entries.remove(&entry)) {
                 playlist.track_count = playlist.track_count.saturating_sub(1);
             }
         }
@@ -2219,9 +2253,10 @@ impl Sending<'_> {
             *progress = Progress { playlist: Some(pid), before: was.map_or(0, Vec::len) as u64, ..Progress::default() };
         }
         progress.after = entries.len() as u64;
-        progress.added.extend(back.added);
-        if let Step::Remove { entry } = step {
-            progress.removed.extend(was.into_iter().flatten().find(|(e, _)| e == entry));
+        match step {
+            Step::Append { .. } => progress.appended += 1,
+            Step::Remove { position, track } => progress.removed.extend(was.and_then(|w| entry_at(w, *position, *track))),
+            _ => {}
         }
         // The shrink baseline follows the edit, so a start after it is not
         // judged against the count before it.
@@ -2246,8 +2281,9 @@ fn read_again(
     let target = event_target(&request.edit);
     let at = env.now();
     let (facts, ids) = music_shadow::read_facts(env.music(), &request.edit.touched(), &step_tracks(Some(step)), known).map_err(|e| e.full_message())?;
+    // By tracks: entry ids change by themselves between reads.
     let same = match (state, target) {
-        (Some(entries), Some(pid)) => ids.entries.get(&pid).is_some_and(|now| now == entries),
+        (Some(entries), Some(pid)) => ids.entries.get(&pid).is_some_and(|now| same_tracks(now, entries)),
         _ => compare(env.music(), &facts, &ids, &request.expected, known.reads == Reads::Identity).is_ok(),
     };
     if !same {
@@ -2263,7 +2299,8 @@ struct Progress {
     playlist: Option<u64>,
     before: u64,
     after: u64,
-    added: Vec<i64>,
+    /// How many Appends were read back as meant: the target's last entries.
+    appended: usize,
     /// (entry id, track) of each entry removed, in the order sent.
     removed: Vec<(i64, u64)>,
 }
@@ -2284,18 +2321,12 @@ struct Baseline {
     pids: Option<HashSet<u64>>,
 }
 
-fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> AppResult<Baseline> {
+fn baseline(music: &dyn Music, step: &Step, facts: &Facts, ids: &Ids) -> AppResult<Baseline> {
     let library = music_shadow::read_library_count(music, facts)?;
     let removed = match step {
-        Step::Remove { entry } => {
-            let track = target.and_then(|t| ids.entries.get(&t)).and_then(|es| es.iter().find(|(e, _)| e == entry)).map(|(_, t)| *t);
-            match track {
-                // An entry that was never a library track (an Apple Music
-                // song not added to the library) is not checked.
-                Some(track) if music_shadow::in_library(music, facts, track)? => Some(track),
-                _ => None,
-            }
-        }
+        // An entry that was never a library track (an Apple Music song not
+        // added to the library) is not checked.
+        Step::Remove { track, .. } if music_shadow::in_library(music, facts, *track)? => Some(*track),
         _ => None,
     };
     let pids = match (step, &ids.tree) {
@@ -2353,22 +2384,20 @@ struct ReadBack {
     found: Result<String, String>,
     /// The read, as the next event's facts.
     next: Option<(Facts, Ids, Instant)>,
-    /// The entry an Append made, as `duplicate` answered and Music shows.
-    added: Option<i64>,
     /// What a Create made.
     made: Option<u64>,
 }
 
 impl ReadBack {
     fn failed(applied: Option<bool>, why: String) -> Self {
-        Self { applied, found: Err(why), next: None, added: None, made: None }
+        Self { applied, found: Err(why), next: None, made: None }
     }
 
     /// A single-event edit's read-back: as meant only when Music `shows` the
     /// edit and answered it without an error.
     fn settle(shows: bool, applied: Option<bool>, found: String, answer_error: Option<String>, made: Option<u64>) -> Self {
         match (shows, answer_error) {
-            (true, None) => Self { applied, found: Ok(found), next: None, added: None, made },
+            (true, None) => Self { applied, found: Ok(found), next: None, made },
             (true, Some(why)) => Self::failed(applied, why),
             (false, _) => Self::failed(applied, format!("Music shows {found}, not the edit.")),
         }
@@ -2427,35 +2456,41 @@ fn read_back(
                 Err(e) => return unread(e),
             };
             let now = ids.entries.get(&pid).cloned().unwrap_or_default();
-            let (shows, problem, added) = match step {
+            // By tracks, never entry ids: Music renumbers entries by itself
+            // and swaps the ids of a track's copies (§12 of `reorder-in-music.md`).
+            let (shows, problem) = match step {
                 Step::Append { track } => {
                     let last = now.last().copied();
-                    let shows = now.len() == before.len() + 1 && now.starts_with(&before) && last.is_some_and(|(_, t)| t == *track);
+                    let shows = now.len() == before.len() + 1 && same_tracks(&now[..before.len()], &before) && last.is_some_and(|(_, t)| t == *track);
                     let answered = answer.as_ref().ok().and_then(|a| answered_id(a, *ids.playlists.get(&pid)?));
+                    // The answer names an entry of that song: one of its
+                    // copies, as the ids may have swapped since.
+                    let named = answered.is_some_and(|a| now.iter().any(|(e, t)| *e == a && t == track));
                     let problem = if !shows {
                         Some(format!("The playlist has {} after one was added to its {}, or its new last entry is not that song.", count(now.len() as u64, "entry", "entries"), before.len()))
-                    } else if answer_error.is_none() && answered != last.map(|(e, _)| e) {
-                        Some(format!("Music answered entry {answered:?}, but the new last entry is {:?}.", last.map(|(e, _)| e)))
+                    } else if answer_error.is_none() && !named {
+                        Some(format!("Music answered entry {answered:?}, which is not an entry of the song added."))
                     } else {
                         answer_error.clone()
                     };
-                    (shows, problem, last.map(|(e, _)| e))
+                    (shows, problem)
                 }
-                Step::Remove { entry } => {
-                    let meant: Vec<(i64, u64)> = before.iter().copied().filter(|(e, _)| e != entry).collect();
-                    let shows = meant.len() + 1 == before.len() && now == meant;
+                Step::Remove { position, track } => {
+                    let at = *position as usize;
+                    let meant = tracks(&before).enumerate().filter(|(i, _)| *i != at).map(|(_, t)| t);
+                    let shows = entry_at(&before, *position, *track).is_some() && now.len() + 1 == before.len() && tracks(&now).eq(meant);
                     let problem = if shows { answer_error.clone() } else {
                         Some(format!("The playlist has {} after one of its {} was removed, or not exactly that entry went.", count(now.len() as u64, "entry", "entries"), before.len()))
                     };
-                    (shows, problem, None)
+                    (shows, problem)
                 }
                 _ => unreachable!("only Append and Remove reach here"),
             };
-            let applied = if shows { Some(true) } else if now == before { Some(false) } else { None };
+            let applied = if shows { Some(true) } else if same_tracks(&now, &before) { Some(false) } else { None };
             let found = format!("{} entries, {} before", now.len(), before.len());
             match problem {
                 Some(why) => ReadBack::failed(applied, why),
-                None => ReadBack { applied, found: Ok(found), next: Some((facts, ids, at)), added, made: None },
+                None => ReadBack { applied, found: Ok(found), next: Some((facts, ids, at)), made: None },
             }
         }
         Step::Rename { .. } | Step::MoveInto { .. } => {
@@ -2655,7 +2690,7 @@ fn send_events(
         // hard rule's baseline: a stale read is read again, and checked again.
         let aged = || env.now().saturating_duration_since(read_at) > crate::music_firewall::MAX_FACT_AGE;
         let base = if aged() { None } else {
-            match baseline(env.music(), step, target, &facts, &ids) {
+            match baseline(env.music(), step, &facts, &ids) {
                 Ok(base) => (!aged()).then_some(base),
                 Err(e) => return halt(sent, format!("Music's library could not be counted before the event: {}", e.full_message())),
             }
@@ -2736,8 +2771,8 @@ fn send_events(
 /// that edit is in turn what Redo undoes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Recorded {
-    /// Entries appended to `playlist` (their ids as `duplicate` answered),
-    /// which then held `entries`, (entry id, track) in order.
+    /// Entries appended to `playlist`, which then held `entries`, (entry id,
+    /// track) in order: `added` are the ids of its last entries in that read.
     Added { playlist: u64, added: Vec<i64>, entries: Vec<(i64, u64)> },
     /// Entries removed from `playlist`, in the playlist's order, which then
     /// held `entries`. Undo appends their tracks at the end (Q2).
@@ -2830,12 +2865,12 @@ impl Recorded {
                     .map(|(i, (_, track))| u32::try_from(tail + i).map(|position| Entry { position, track: *track }))
                     .collect::<Result<_, _>>()
                     .map_err(|_| "The playlist is too long.")?;
-                (MusicEdit::Remove { playlist: *playlist, entries: remove }, vec![left_with(*playlist, entries)?], Precondition::Entries(entries.clone()))
+                (MusicEdit::Remove { playlist: *playlist, entries: remove }, vec![left_with(*playlist, entries)?], Precondition::Tracks(tracks(entries).collect()))
             }
             Self::Removed { playlist, removed, entries } => (
                 MusicEdit::Append { playlist: *playlist, tracks: removed.iter().map(|(_, t)| *t).collect() },
                 vec![left_with(*playlist, entries)?],
-                Precondition::Entries(entries.clone()),
+                Precondition::Tracks(tracks(entries).collect()),
             ),
             Self::Renamed { id, from, to } => {
                 if listed(*id).is_none_or(|p| !same_name(&p.name, to)) {
@@ -2903,10 +2938,14 @@ impl Recorded {
     #[must_use]
     pub fn left_after(&self, done: &Self) -> Option<Self> {
         match (self, done) {
+            // The undo removed the added entries last first: the rest are
+            // the last entries it left, under the ids of its last read.
             (Self::Added { playlist, added, .. }, Self::Removed { removed, entries, .. }) => {
-                let gone: HashSet<i64> = removed.iter().map(|(e, _)| *e).collect();
-                let left: Vec<i64> = added.iter().copied().filter(|e| !gone.contains(e)).collect();
-                (!left.is_empty()).then(|| Self::Added { playlist: *playlist, added: left, entries: entries.clone() })
+                let left = added.len().saturating_sub(removed.len());
+                if left == 0 {
+                    return None;
+                }
+                Some(Self::Added { playlist: *playlist, added: last_ids(entries, left)?, entries: entries.clone() })
             }
             (Self::Removed { playlist, removed, .. }, Self::Added { added, entries, .. }) => {
                 let left = removed.get(added.len()..).unwrap_or_default().to_vec();
@@ -3005,7 +3044,12 @@ fn recorded(edit: &MusicEdit, expected: &[Expected], sending: &Sending<'_>, done
     };
     let folder = matches!(edit, MusicEdit::CreateFolder { .. } | MusicEdit::DeleteFolder { .. });
     Some(match edit {
-        MusicEdit::Append { playlist, .. } => Recorded::Added { playlist: *playlist, added: sending.progress.added.clone(), entries: sending.entries.clone()? },
+        MusicEdit::Append { playlist, .. } => {
+            // Each Append read back as meant left its track last, so they
+            // are the last entries, under the ids of the last read.
+            let entries = sending.entries.clone()?;
+            Recorded::Added { playlist: *playlist, added: last_ids(&entries, sending.progress.appended)?, entries }
+        }
         MusicEdit::Remove { playlist, .. } => {
             // Sent last first: the playlist's order is the reverse.
             let removed = sending.progress.removed.iter().rev().copied().collect();
