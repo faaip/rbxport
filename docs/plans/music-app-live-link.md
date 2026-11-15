@@ -1615,6 +1615,15 @@ Added to decision (a); the per-playlist switches stay.
 
 S5 for a Create no longer compares what its folder, or the top level, holds. It checks only that the folder is still where and what it was. Create and Delete read back by every playlist's persistent ID, read in bulk. Details and the safeguards kept are in `docs/plans/responsive-itunes-tree.md`, "Fixes after the first try".
 
+### 9.13a Requested: drag to reorder inside a Music playlist (the user, 2026-11-15)
+
+- **The request.** Drag tracks within an iTunes playlist to change their order, like Music.app. It should show at once, with the work done in the background through a queue of actions, so the window never waits for Music.
+- **Status:** wanted, not designed. It comes after the "just responsive" items 1–4 and needs an interview and its own plan, with the full review loop.
+- **What stands in the way** (to settle with the user before designing):
+  - **§4.3 dropped reordering:** Music has no supported reorder. The only known route removes and re-adds every entry out of order. Each re-added entry gets a new "date added to playlist", iCloud syncs it as one large edit, and a failure halfway leaves the playlist short. Undocumented routes (`move … to end of P`, Copy to Play Order) are unverified on Music 1.5.x and would need a read-only spike first.
+  - **S13, no queued edits:** a background queue replays intentions after the state they were made against may have changed (an iPhone edit, say). A queue would need each queued step to keep its own S5 precondition, built from the confirmed view (item 4, b2), and to stop visibly at the first mismatch, never retry. That relaxes S13 and is the user's call.
+  - **The hard rule still holds:** a reorder removes entries from a playlist, never tracks from the library, and each remove keeps the per-event read-back and the "removed track still resolves" check.
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.
