@@ -211,3 +211,70 @@ that stops waiting, takes effect.
     folder";
   - DeleteFolder's two-read child count, and Delete's exact set;
   - the library-count hard rule.
+
+## Proposal: "just responsive" (Opus, 2026-11-15) — awaiting the user's choice
+
+**The finding.** Almost every wait has one cause. Preconditions and inverses
+are built from the iTunesLibrary snapshot, which always lags, while Music's
+own read-back already holds the exact state. iTunesLibrary is a lagging copy
+of the same source, so for a precondition it adds only staleness. It is a
+useful second witness in three places only:
+- the emptiness checks before a delete;
+- the shrink detector;
+- the per-read baseline.
+
+**Ranked options.**
+
+1. **(d) Top level "not sent" made visible.** One review round.
+   - Creating at the top level while sending there is off says so before the
+     name is typed: "Send edits is off for the top level: this will only be
+     checked, not made in Music."
+   - It offers "Turn on for the top level", through the existing switch and
+     its question.
+   - A "Checked, not sent" note becomes a sticky warning.
+2. **(a) Narrow the refusals to what reads them.** Full review loop.
+   - An Undo or Redo of a playlist's Create or Delete is blocked only by the
+     object itself, or by a folder that is itself waiting. Undo of a folder's
+     Create still waits for its children.
+   - Move and folder Rename read the folder's identity, not its contents.
+   - The "two reads disagree about empty" check runs only for deletes.
+   - This fixes the double-⌘Z case, a Move next to a waiting sibling, and
+     Append after emptying a playlist.
+3. **(b) A confirmed view.** The biggest win; full review loop, in two stages.
+   - **The view:** the raw snapshot plus the read-backs Music confirmed (a
+     chain of states per object). It drives the tree, the open list,
+     `expected`, the target check, ticks, sending and `inverse`.
+   - **Raw stays raw** for the second witnesses: the delete emptiness checks,
+     the shrink detector, the baselines and the re-reads. A `Confirmed` type
+     keeps them apart.
+   - **The view is dropped** on an S5 mismatch, a hold, a suspension, a Music
+     relaunch, a read showing something else, after 2 minutes, and at
+     restart.
+   - **Result:** rename or drag into a just-made playlist, several batches,
+     repeated removes, rename twice, ⌘Z then ⇧⌘Z all work at once.
+   - **Staging:** b1, display and view only (one round); then b2, the
+     preconditions (full loop).
+   - **It reverses** "Display only: nothing here is a precondition". That is
+     the user's call.
+4. **(e) Speed and polish.** One review round each.
+   - Rebuild the drop index only when tracks change.
+   - Collapse the double read after each edit.
+   - Warm the Apple Event path at launch, so the first Create isn't ~1 s.
+   - Fix the "planned, not sent" log wording.
+   - Ignore key repeats while Undo runs.
+   - Clearer iPhone-conflict wording.
+5. **(c) Automatic wait-and-retry.** Not recommended. With a refreshed
+   `expected` it lets a conflict through (the S13 hazard); without one it adds
+   only delay.
+
+**Must not be dropped:**
+- S5's live read with exact equality;
+- the per-event read-back and the hard rule;
+- the journal, holds and suspension;
+- the one empty delete, with its checks;
+- DeleteFolder's two-read count and Delete's exact set;
+- a raw shrink detector;
+- no queued edits (S13);
+- S7 and S8.
+
+**The user's choice (2026-11-15):** build all four, in the order 1, 2, 3, 4 (4 in stages b1, then b2). Added by the user: a placeholder for a new playlist or folder must sit where Music.app puts it, sorted alphabetically among its siblings, not at the bottom.
