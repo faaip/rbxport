@@ -986,13 +986,31 @@ fn a_top_level_create_goes_ahead_whatever_itunes_library_lists_at_the_top() {
 }
 
 #[test]
-fn a_folder_check_still_sees_a_plain_playlist_made_in_it_since() {
-    // Every edit but a Create still checks what the folder holds.
-    let env = env();
-    let (_dir, journal) = journal();
+fn a_move_or_rename_reads_a_folder_by_identity_and_only_a_delete_counts_what_it_holds() {
+    // A playlist made in DJ since the window's read (one iTunesLibrary
+    // hasn't listed yet, say): a Move into DJ and a Rename of DJ go ahead,
+    // since what DJ holds is not what they change.
+    let made_since = |env: &TestEnv| env.music.playlists.borrow_mut().push(P { id: 202, pid: 0xF1, name: "New".into(), parent: Some(DJ), class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
+    for edit in [MusicEdit::Move { id: LOOSE, into: DJ }, MusicEdit::Rename { id: DJ, name: "Sets".into() }] {
+        let env = self::env();
+        let (_dir, journal) = self::journal();
+        let ask = request(&env, edit);
+        made_since(&env);
+        assert!(sound(&run(&env, &mut link(), &journal, &ask)));
+    }
+    // DJ renamed or moved since still refuses them.
+    let env = self::env();
+    let (_dir, journal) = self::journal();
     let ask = request(&env, MusicEdit::Move { id: LOOSE, into: DJ });
-    env.music.playlists.borrow_mut().push(P { id: 202, pid: 0xF1, name: "New".into(), parent: Some(DJ), class: USER_PLAYLIST, special: SPECIAL_NONE, smart: false, entries: vec![] });
-    assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("holds"));
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == DJ).unwrap().name = "Elsewhere".into();
+    assert!(refused(&run(&env, &mut link(), &journal, &ask)).contains("renamed or moved"));
+    // Deleting a folder still counts what it holds, by two reads.
+    let env = self::env();
+    let (_dir, journal) = self::journal();
+    let ask = confirmed(request(&env, MusicEdit::DeleteFolder { id: DJ }), 0);
+    made_since(&env);
+    let report = run(&env, &mut link(), &journal, &ask);
+    assert!(refused(&report).contains("disagree"), "{report:?}");
 }
 
 #[test]

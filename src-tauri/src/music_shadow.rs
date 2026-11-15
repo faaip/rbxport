@@ -188,10 +188,27 @@ pub struct Known {
     pub children: HashMap<u64, usize>,
     /// The entries of each playlist, hidden ones included, by persistent ID.
     pub entries: HashMap<u64, usize>,
-    /// Read a folder without what it holds: for a Create, which only adds
-    /// to it. Its kind, smart and genius flags are still read; its child
-    /// count is iTunesLibrary's, which nothing that adds relies on.
-    pub contents_unread: bool,
+    /// What the edit reads of the folders and playlists it touches.
+    pub reads: Reads,
+}
+
+/// What an edit reads of what it touches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reads {
+    /// What each holds: a folder's children, by two reads that must agree;
+    /// a playlist's entries. An Append or a Remove.
+    #[default]
+    Contents,
+    /// A folder by its identity, not what it holds: a Create, which only
+    /// adds to it, and a Move or Rename. Its kind, smart and genius flags
+    /// are still read; its child count is unknown, which no emptiness
+    /// check can pass on.
+    Identity,
+    /// What each holds, and a playlist Music reads as empty must be one
+    /// iTunesLibrary lists no entries in either. Only a delete relies on
+    /// emptiness; for any other edit iTunesLibrary, which lags, may still
+    /// list entries Music has removed.
+    Delete,
 }
 
 impl Known {
@@ -210,7 +227,7 @@ impl Known {
             .filter(|p| p.kind != crate::itunes_link::MusicPlaylistKind::Folder)
             .map(|p| (p.id, p.items.len()))
             .collect();
-        Self { ticked, children, entries, contents_unread: false }
+        Self { ticked, children, entries, reads: Reads::Contents }
     }
 }
 
@@ -253,9 +270,10 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             playlist.smart = boolean("smart", r.get(SMART, at())?)?;
             playlist.genius = boolean("genius", r.get(GENIUS, at())?)?;
         }
-        if class == FOLDER_PLAYLIST && known.contents_unread {
-            // A Create only adds to it: what it holds isn't read, so its
-            // count is unknown, never one an emptiness check could pass on.
+        if class == FOLDER_PLAYLIST && known.reads == Reads::Identity {
+            // A Create, Move or Rename reads it by identity: what it holds
+            // isn't read, so its count is unknown, never one an emptiness
+            // check could pass on.
             playlist.child_count = u64::MAX;
         } else if class == FOLDER_PLAYLIST {
             // Two reads must agree on what a folder holds, so a read that
@@ -286,7 +304,7 @@ pub fn read_facts(music: &dyn Music, playlists: &[u64], tracks: &[u64], known: &
             };
             // An empty count is what lets a playlist be deleted: iTunesLibrary
             // must not list entries in it.
-            if counted == 0 && known.entries.get(pid).copied().unwrap_or(0) > 0 {
+            if known.reads == Reads::Delete && counted == 0 && known.entries.get(pid).copied().unwrap_or(0) > 0 {
                 return Err(AppError::new(ErrorKind::Conflict, "Music's two reads disagree about whether this playlist is empty."));
             }
             playlist.track_count = u64::try_from(counted).unwrap_or(0);
@@ -790,7 +808,7 @@ mod tests {
     fn facts_come_from_reads_and_a_planned_change_is_probed_but_never_sent() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
         let ticked: HashSet<u64> = [HOUSE_PID, DJ_PID].into_iter().collect();
-        let known = Known { ticked, children: [(DJ_PID, 1)].into_iter().collect(), entries: HashMap::new(), contents_unread: false };
+        let known = Known { ticked, children: [(DJ_PID, 1)].into_iter().collect(), entries: HashMap::new(), ..Known::default() };
         let (facts, ids) = read_facts(&music, &[HOUSE_PID, DJ_PID], &[SONG_PID], &known).unwrap();
         assert_eq!(facts.library_source, SRC);
         assert_eq!(facts.library_playlist, LIB);
@@ -817,23 +835,28 @@ mod tests {
     fn a_folder_the_two_reads_disagree_about_is_refused() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
         let ticked: HashSet<u64> = [DJ_PID].into_iter().collect();
-        let known = Known { ticked: ticked.clone(), children: [(DJ_PID, 3)].into_iter().collect(), entries: HashMap::new(), contents_unread: false };
+        let known = Known { ticked: ticked.clone(), children: [(DJ_PID, 3)].into_iter().collect(), entries: HashMap::new(), ..Known::default() };
         assert!(read_facts(&music, &[DJ_PID], &[], &known).is_err());
-        let unknown = Known { ticked, children: HashMap::new(), entries: HashMap::new(), contents_unread: false };
+        let unknown = Known { ticked, children: HashMap::new(), entries: HashMap::new(), ..Known::default() };
         assert!(read_facts(&music, &[DJ_PID], &[], &unknown).is_err());
     }
 
     #[test]
     fn an_empty_playlist_reads_as_empty() {
         let music = Fake { sent: RefCell::new(Vec::new()) };
-        let known = Known { ticked: [EMPTY_PID].into_iter().collect(), children: HashMap::new(), entries: [(EMPTY_PID, 0)].into_iter().collect(), contents_unread: false };
+        let known = Known { ticked: [EMPTY_PID].into_iter().collect(), children: HashMap::new(), entries: [(EMPTY_PID, 0)].into_iter().collect(), ..Known::default() };
         let (facts, ids) = read_facts(&music, &[EMPTY_PID], &[], &known).unwrap();
         let empty = &facts.playlists[&EMPTY];
         assert_eq!((empty.track_count, empty.entries.len()), (0, 0));
         assert_eq!(ids.entries[&EMPTY_PID], vec![]);
-        // Counted empty by Apple Event, listed with entries by iTunesLibrary: refused.
-        let disagree = Known { entries: [(EMPTY_PID, 4)].into_iter().collect(), ..known };
+        // Counted empty by Apple Event, listed with entries by iTunesLibrary:
+        // refused for a delete, which relies on it being empty.
+        let disagree = Known { entries: [(EMPTY_PID, 4)].into_iter().collect(), reads: Reads::Delete, ..known };
         assert!(read_facts(&music, &[EMPTY_PID], &[], &disagree).is_err());
+        // Any other edit (an Append after removing every entry, say) reads
+        // Music's empty playlist: iTunesLibrary lags.
+        let (facts, _) = read_facts(&music, &[EMPTY_PID], &[], &Known { reads: Reads::Contents, ..disagree }).unwrap();
+        assert_eq!(facts.playlists[&EMPTY].track_count, 0);
     }
 
     #[test]

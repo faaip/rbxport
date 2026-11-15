@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use crate::itunes_link::{hex, read_export, Detail, LibraryExport, MusicPlaylist, MusicPlaylistKind};
 use crate::music_firewall::code::{CLOUD_STATUS, COMMENT, FOLDER_PLAYLIST, LIBRARY_PLAYLIST, PERSISTENT_ID, RATING, TRACK, USER_PLAYLIST};
 use crate::music_firewall::{build, check_change, check_read, AppleEvent, Context, Desc, Facts};
-use crate::music_shadow::{plan, read_facts, Ids, Known, Outcome, RealMusic};
+use crate::music_shadow::{plan, read_facts, Ids, Known, Outcome, Reads, RealMusic};
 
 /// The events the run sends.
 const STEPS: usize = 20;
@@ -305,7 +305,8 @@ impl Run {
     fn facts(&self, now: &LibraryExport) -> (Facts, Ids) {
         let inside = sandbox_playlists(&now.playlists, self.folder);
         let pids: Vec<u64> = now.playlists.iter().filter(|p| inside.contains(&p.id)).map(|p| p.id).collect();
-        let known = Known::from_playlists(&now.playlists, inside);
+        // The sandbox deletes for real: every check before a delete, on every step.
+        let known = Known { reads: Reads::Delete, ..Known::from_playlists(&now.playlists, inside) };
         let tracks: Vec<u64> = self.tracks().into_iter().collect();
         let (mut facts, ids) = read_facts(&self.music, &pids, &tracks, &known).expect("facts");
         facts.addable = [self.add_file.clone()].into_iter().collect();

@@ -196,7 +196,7 @@ that stops waiting, takes effect.
   waiting refuses New Playlist/Folder" above.
 - **A Create's precondition is its folder's identity:** live name and parent,
   class, smart, genius and ticked. What the folder holds isn't part of it.
-  `Known.contents_unread` sets the folder's child count to unknown.
+  `Known.reads` (`Reads::Identity`) sets the folder's child count to unknown.
 - **Create and Delete read back by every playlist's persistent ID and class,**
   read in bulk (`read_pids`), with `read_made` reading the new playlist's
   name, folder and class. About 460 per-playlist parent reads are gone from
@@ -278,3 +278,20 @@ useful second witness in three places only:
 - S7 and S8.
 
 **The user's choice (2026-11-15):** build all four, in the order 1, 2, 3, 4 (4 in stages b1, then b2). Added by the user: a placeholder for a new playlist or folder must sit where Music.app puts it, sorted alphabetically among its siblings, not at the bottom.
+
+## Item 2 as built (2026-11-15): narrower waits
+
+/simplify ran, then two Opus rounds (full loop): CHANGES NEEDED, then GREENLIGHT.
+
+- **The waits.** An edit, Undo or Redo waits only for what it reads.
+  - A Create, the Undo of a playlist's Create, and any Redo of a Create wait only for the object itself, or its folder itself, still waiting. That fixes the double ⌘Z case.
+  - A Move or Rename, and their Undos, wait the same way, so a Move next to a waiting sibling goes ahead.
+  - An Append, a Remove and a delete still wait for anything waiting on or in what they touch.
+  - The Undo of a folder's Create still waits for anything in or beside the folder, as planned. The review judged the "beside" part a cost with no benefit, since that Undo never reads its siblings: put to the user.
+- **What is read.** `Known.reads` (`Reads::{Contents, Identity, Delete}`) replaces `contents_unread`.
+  - A Create, Move or Rename reads its folders by identity: name, parent and kind, not what they hold.
+  - Only a delete counts a folder's children, and only a delete runs the "two reads disagree about whether this playlist is empty" check.
+  - The sandbox's real delete still runs every check (`Reads::Delete` on every step).
+- **A folder Rename** decides it is a folder from the class Music read, not from the folder tree, which is no longer read for it.
+- **Still open, for item 4 b2.** An Append right after emptying a playlist still meets that playlist's own waiting record, and a stale `expected` count.
+- **Deferred NIT.** One shared "what an edit reads" rule for `known_for` and the refusals; today it is written in each.

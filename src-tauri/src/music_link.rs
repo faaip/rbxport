@@ -23,7 +23,7 @@ use crate::music_firewall::code::{
     FOLDER_PLAYLIST, SPECIAL_FOLDER, SPECIAL_NONE, USER_PLAYLIST,
 };
 use crate::music_firewall::{build, check_change, AppleEvent, CheckedChange, Code, Context, Desc, Facts};
-use crate::music_shadow::{self, Ids, Known, LiveNode, Music, Outcome};
+use crate::music_shadow::{self, Ids, Known, LiveNode, Music, Outcome, Reads};
 
 /// Apple Music subscription playlists: listed among a folder's children,
 /// never written to.
@@ -1388,15 +1388,14 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     // moment ago that iTunesLibrary hasn't listed yet, and saves reading
     // every playlist's parent first. Its read-back still checks that exactly
     // one playlist was made, of that kind, with that name, in that folder.
-    let create = matches!(edit, MusicEdit::CreatePlaylist { .. } | MusicEdit::CreateFolder { .. });
-    let known = Known { contents_unread: create, ..Known::from_playlists(&snapshot.playlists, ticked.clone()) };
+    let known = known_for(edit, &snapshot, ticked);
     // The facts are as old as the start of the read behind them.
     let read_at = env.now();
     let (facts, ids) = match music_shadow::read_facts(env.music(), &edit.touched(), edit.tracks(), &known) {
         Ok(read) => read,
         Err(e) => return run.refuse("music read", e.full_message()),
     };
-    if let Err(changed) = compare(env.music(), &facts, &ids, &request.expected, known.contents_unread) {
+    if let Err(changed) = compare(env.music(), &facts, &ids, &request.expected, known.reads == Reads::Identity) {
         return changed.refuse(run, &request.purpose);
     }
     if let Err(reason) = undo_precondition(request, link, Some(&ids)) {
@@ -1415,7 +1414,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     }
 
     // 9–11. Events, chunk by chunk, journalled.
-    let steps = match steps(edit, &ids) {
+    let steps = match steps(edit, &facts, &ids) {
         Ok(steps) => steps,
         Err(reason) => return run.stale("music state", reason),
     };
@@ -1789,13 +1788,28 @@ fn listed(node: &LiveNode) -> bool {
         && !node.smart
 }
 
+/// What rbxport's own read tells the live read for `edit`. A Create, Move
+/// or Rename reads its folders by identity, not what they hold; only a
+/// delete counts what a folder holds, or relies on a playlist being empty.
+fn known_for(edit: &MusicEdit, snapshot: &MusicSnapshot, ticked: HashSet<u64>) -> Known {
+    use MusicEdit::{CreateFolder, CreatePlaylist, DeleteFolder, DeletePlaylist, Move, Rename};
+    Known {
+        reads: match edit {
+            CreatePlaylist { .. } | CreateFolder { .. } | Move { .. } | Rename { .. } => Reads::Identity,
+            DeletePlaylist { .. } | DeleteFolder { .. } => Reads::Delete,
+            MusicEdit::Append { .. } | MusicEdit::Remove { .. } => Reads::Contents,
+        },
+        ..Known::from_playlists(&snapshot.playlists, ticked)
+    }
+}
+
 /// Whether a folder's (or the top level's) live children are the ones the
 /// window showed, as [`listed`] counts them. An expected child Music has
 /// nowhere is also left out: iTunesLibrary can keep listing a playlist
 /// Music no longer has, and one deleted since does no harm.
 ///
-/// Any other child that came, went or moved away still fails. A Create
-/// skips this (`contents_unread`): it only adds, and its read-back checks
+/// Any other child that came, went or moved away still fails. A Create,
+/// Move or Rename skips this (`Reads::Identity`); a Create only adds, and its read-back checks
 /// that exactly one playlist was made; a retried request is caught by its id.
 fn same_children(tree: &[LiveNode], parent: Option<u64>, expected: &[u64]) -> bool {
     let counted: HashSet<u64> = tree.iter().filter(|n| listed(n)).map(|n| n.pid).collect();
@@ -1835,10 +1849,10 @@ impl Changed {
 const MOVED: &str = "It was renamed or moved in Music since you started";
 
 /// Music's live state against what the window showed (S5).
-/// With `contents_unread` (a Create), a folder's or the top level's
+/// With `identity` (`Reads::Identity`: a Create, Move or Rename), a folder's or the top level's
 /// children are not compared: only that the folder is still where and what
 /// it was.
-fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], contents_unread: bool) -> Result<(), Changed> {
+fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], identity: bool) -> Result<(), Changed> {
     let mut tree: Option<Vec<LiveNode>> = ids.tree.clone();
     let named = |pid: u64| -> Result<(String, Option<u64>), String> {
         let id = ids.playlists.get(&pid).ok_or("Music no longer has it")?;
@@ -1862,7 +1876,7 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], c
                 if !same_name(&live_name, name) || live_parent != *parent {
                     return Err(Changed { why: MOVED.into(), place: true });
                 }
-                if contents_unread {
+                if identity {
                     continue;
                 }
                 let nodes = tree.as_deref().ok_or("Music's folders were not read")?;
@@ -1870,7 +1884,7 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], c
                     return Err("What it holds changed in Music since you started".into());
                 }
             }
-            Expected::Top { .. } if contents_unread => {}
+            Expected::Top { .. } if identity => {}
             Expected::Top { children } => {
                 if tree.is_none() {
                     tree = Some(music_shadow::read_tree(music, facts).map_err(|e| e.full_message())?);
@@ -1900,7 +1914,7 @@ enum Step {
 /// The events an edit is, in the order they would be sent. A removal goes
 /// from the last entry backwards, so an edit stopped partway is the
 /// playlist's tail and comes back in order.
-fn steps(edit: &MusicEdit, ids: &Ids) -> Result<Vec<Step>, String> {
+fn steps(edit: &MusicEdit, facts: &Facts, ids: &Ids) -> Result<Vec<Step>, String> {
     let entries_of = |pid: u64| ids.entries.get(&pid).ok_or_else(|| "Music has no entries for it".to_owned());
     Ok(match edit {
         MusicEdit::Append { tracks, .. } => tracks.iter().map(|t| Step::Append { track: *t }).collect(),
@@ -1922,7 +1936,11 @@ fn steps(edit: &MusicEdit, ids: &Ids) -> Result<Vec<Step>, String> {
         }
         MusicEdit::CreatePlaylist { parent, name } => vec![Step::Make { class: USER_PLAYLIST, name: name.trim().to_owned(), parent: *parent }],
         MusicEdit::CreateFolder { parent, name } => vec![Step::Make { class: FOLDER_PLAYLIST, name: name.trim().to_owned(), parent: *parent }],
-        MusicEdit::Rename { name, id } => vec![Step::Rename { folder: ids.tree.as_ref().is_some_and(|t| t.iter().any(|n| n.pid == *id && n.class == FOLDER_PLAYLIST)), name: name.trim().to_owned() }],
+        // A folder by the class Music read for it just now.
+        MusicEdit::Rename { name, id } => {
+            let folder = ids.playlists.get(id).and_then(|i| facts.playlists.get(i)).is_some_and(|p| p.class == FOLDER_PLAYLIST);
+            vec![Step::Rename { folder, name: name.trim().to_owned() }]
+        }
         MusicEdit::Move { into, .. } => vec![Step::MoveInto { folder: *into }],
         MusicEdit::DeleteFolder { .. } => vec![Step::DeleteEmptyFolder],
     })
@@ -2002,7 +2020,7 @@ fn events(
                 Ok(read) => read,
                 Err(e) => return refused(next, e.full_message()),
             };
-            if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected, known.contents_unread) {
+            if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected, known.reads == Reads::Identity) {
                 return refused(next, format!("{} during the edit. Nothing more was checked.", reason.why));
             }
             (facts, ids, at)
@@ -2170,7 +2188,7 @@ fn read_again(
     let (facts, ids) = music_shadow::read_facts(env.music(), &request.edit.touched(), &step_tracks(Some(step)), known).map_err(|e| e.full_message())?;
     let same = match (state, target) {
         (Some(entries), Some(pid)) => ids.entries.get(&pid).is_some_and(|now| now == entries),
-        _ => compare(env.music(), &facts, &ids, &request.expected, known.contents_unread).is_ok(),
+        _ => compare(env.music(), &facts, &ids, &request.expected, known.reads == Reads::Identity).is_ok(),
     };
     if !same {
         let what = target.map_or_else(|| "Music".into(), quoted);
