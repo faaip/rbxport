@@ -94,11 +94,14 @@ Right-click the iTunes section and choose **Check Sending to Music…**.
 ## 5. Each edit kind, with Undo and Redo
 
 Do each step in "rbxport local". After each one, look in Music too. Undo is
-Edit › Undo (⌘Z) and Redo is Edit › Redo (⇧⌘Z). After **every** step,
-**wait until the iTunes section shows the change** before the next one. If an
-Undo says "Music hasn't shown that edit in rbxport yet. Try again in a
-moment.", wait a few seconds and press ⌘Z again; that is expected, not a
-finding.
+Edit › Undo (⌘Z) and Redo is Edit › Redo (⇧⌘Z).
+
+**Since 282b81e6 (the confirmed view):**
+- **Changes show at once:** a change shows in the iTunes section as soon as Music confirms it, in italics with a badge (new, renamed, moved, changed, deleted), and turns plain once Music's library shows it, about 8 s later.
+- **No need to wait:** the next step can follow at once.
+- **Undoing a just-made folder** (5.4) waits until Music's library lists it, with "Wait a moment: Music's library hasn't shown … yet."; press ⌘Z again a few seconds later. That is expected, not a finding.
+- **A new log line:** after each sent event, the log (`~/Library/Application Support/rbxport/logs/`) has a `music_speed` line "Music event sent and read back" with `answer_ms` (Music's own time) and `checked_ms` (rbxport's checks after it). Note them for 5.1 and 5.4.
+- **Not a finding:** the warning "Music's library still doesn't show …" with Reload is expected only if Music's library lags by more than 2 minutes. If it appears, say so.
 
 Undo history lives only while the app runs. After a restart, Redo is
 unavailable: make the item again instead.
