@@ -388,6 +388,17 @@ What I checked in `music_link.rs`:
 | R7 | §11: the window | one round |
 | R8 | the stage test (§14), by the user | n/a |
 
+**Build in four batches (the user's choice, 2026-11-15).** Nothing can send a reorder before R6, so the review loops are grouped. Each batch gets one full loop (tests and lint, /simplify, Opus review, up to 3 rounds to a GREENLIGHT), one commit per batch after the GREENLIGHT, and one rebuild by the user:
+
+| Batch | Phases | Why grouped |
+|---|---|---|
+| 1 | R1 alone | it changes the shipped Remove, which sends today |
+| 2 | R2 + R3 | the firewall arm and the pure planner; nothing sends |
+| 3 | R4 + R5 | pipeline and Undo, shadow-only (`reorder_passed` empty) |
+| 4 | R6 + R7 | the canary step switches sending on; its review also covers the whole feature end to end |
+
+**Until R6, ⌘Z of a Remove keeps today's behaviour** (re-add at the end, no `reorder_passed` needed). R5 builds the in-place inverse behind a switch that R6 turns on with the canary step, so no build in between refuses an Undo that works today.
+
 Each phase follows the repo's phase workflow (CLAUDE.md): tests and linter, /simplify, then an Opus review of the phase's goal, the plan section and the diff. The reviewer is asked to name safeguards whose cost exceeds their benefit.
 
 **R4's must-have tests:**
