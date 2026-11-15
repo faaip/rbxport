@@ -419,6 +419,8 @@ A full `id`/`persistent ID` read would then run every 20 events (the existing CH
 
 `settle` and `left_after` gain a Reordered case. A partial run records what was applied (the order it reached), so Undo goes back from there.
 
+**Undo of a Remove (stage 1 request, 2026-11-15).** Today ⌘Z after Remove from Playlist adds the song again at the end, by design (stage 1 step 5.8). The user asked for it to come back where it was. Once a positional move passes the spikes (1.1 or 1.2), Undo of a Remove can append and then move the new entry to its old position, as one history entry, with the same precondition and firewall as a reorder. Plan it with the reorder feature, not before.
+
 ### 3.7 Quit or restart mid-run
 
 **Nothing is kept across restarts. Nothing is resumed automatically.**
