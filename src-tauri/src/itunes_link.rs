@@ -333,6 +333,24 @@ pub(crate) fn refresh_now<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppRe
     Ok(())
 }
 
+/// Music's library read afresh for a USB sync (`music-to-usb.md` §3), or
+/// `None` when it can't be read now: the iTunes section is off, or the read
+/// failed. A sync then keeps the stick's Music playlists as they are.
+#[allow(dead_code, reason = "the sync takes it up in U2")]
+pub(crate) fn read_for_export<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<Arc<MusicSnapshot>> {
+    if !ACTIVE.load(Ordering::SeqCst) {
+        return None;
+    }
+    if let Err(e) = refresh_now(app) {
+        tracing::warn!(target: "music_link", "Music could not be read for a sync: {}", e.full_message());
+        return None;
+    }
+    let read = latest();
+    // Turned off meanwhile: `refresh_now` read nothing, and the read held
+    // may be the one before.
+    ACTIVE.load(Ordering::SeqCst).then_some(read).flatten()
+}
+
 /// [`refresh_now`] for an Undo: once it is its turn, no read if the last
 /// one already shows every change Music has announced.
 pub(crate) fn refresh_now_unless_current<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppResult<()> {

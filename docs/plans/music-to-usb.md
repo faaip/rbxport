@@ -63,7 +63,7 @@ the live link). It also uses §8a item 22 (USB export identity) and §8b R9
 
 ## 3. Reading a Music playlist for export (backend, read-only)
 
-**`music_export::plan(snapshot, library, picks)`**, a new pure module
+**`music_export::plan(snapshot, picks, collection)`** (and `plan_in` with the library), a new pure module
 (`src-tauri/src/music_export.rs`). `picks` are Music persistent IDs
 (playlists, and folders standing for everything under them), deduped: a
 playlist picked itself and through a ticked folder is planned once. For each
@@ -71,8 +71,9 @@ playlist, in Music's tree order:
 
 - **entries:** its items in Music's order. A track with a local file is
   *shown*. A track with no file (`snapshot.files` is `None`, or missing) is
-  *not downloaded*: listed by title, left out. Hidden entries are never
-  exported.
+  *not downloaded*: listed, left out. (These are the entries the window
+  calls hidden: cloud-only, DRM, not downloaded. The snapshot has no titles,
+  so U1 lists them by persistent ID; U4 reads their titles to show them.)
 - **matched:** each shown file mapped to a Collection track the way the
   iTunes view does it, `Library::row_for_path` on the folded path
   (`crates/rbl-index/src/folder.rs:206`). There is no `rb_file_id` fallback:
@@ -442,3 +443,8 @@ U2 and U3 can be one batch, as the reorder batches were.
   comes off unasked, more are kept; *Remove* stands only while still gone;
   the order of checks, keep and take-out; the test wording; the space check
   after the answers. No safeguard named as costing more than it protects.
+- **U1 as built: Opus review GREENLIGHT (one round).** `music_export::plan`
+  and `plan_in`, `itunes_link::read_for_export` (re-checks the section is on
+  after the read). A parent that isn't a folder counts as the top; a pick
+  under a parent loop is left out but stays in `pids` (U2 must not read it
+  as a drop). Not-downloaded entries are by persistent ID (titles in U4).
