@@ -301,3 +301,9 @@ The overlay is pruned physically, not masked, so clearing a hold never brings it
   - The `ItunesView` refusal goes once `expected` comes from the view.
   - Choose Playlists gets the unsorted library: harmless.
   - Tests still to add: an open view of an overlaid playlist (positions, a row from `RECENT_FILES`), and `count + notDownloaded` for a row with no known file.
+
+## The user's answers for b2 (2026-11-15)
+
+1. **⌘Z of a just-made playlist goes ahead at once,** before iTunesLibrary lists it. It keeps Music's live empty count (read twice), the firewall's empty-only rule, `link.created` and the exact read-back. A folder's undo keeps waiting for what is in it.
+2. **The "beside" wait on undoing a folder's Create is dropped.** It still waits for anything waiting inside the folder.
+3. **b2 adds the "late" warning with Reload.** When Music's library still hasn't shown a confirmed edit after 2 minutes, a line in the iTunes bar says so, with Reload.
