@@ -275,3 +275,29 @@ The overlay is pruned physically, not masked, so clearing a hold never brings it
 1. **⌘Z of a just-made playlist before iTunesLibrary lists it.** It would go ahead on Music's live empty count (read twice), the firewall's empty-only rule, the `link.created` record and the exact read-back, without iTunesLibrary as a second witness. Recommended: yes. A folder keeps waiting.
 2. **The "beside" wait on undoing a folder's Create.** Drop it?
 3. **The deferred "late" warning with Reload.** Build it in b2? An overlay that expires now visibly puts the old state back.
+
+## b1 as built (2026-11-15)
+
+/simplify ran, then one Opus round: GREENLIGHT, with NITs fixed.
+
+- **As designed.**
+  - `music_pending.rs` holds `Chain`, `Parts`, `Awaited`, `settle` and `Confirmed::of`.
+  - `itunes_link::confirmed()` caches the view by (raw generation, epoch), and `library_dto` and `open_view` draw from it.
+  - Every `expected` comes from the raw read, and a marked node has none. A list drawn as waiting refuses Remove with the wait message.
+  - `withPending` is gone. `musicOrder` places new, renamed and moved nodes, and the window draws badges from `node.waiting`.
+- **Different from the design.**
+  - **A deleted node still listed stays in the view,** marked Deleted. There are no ghosts; b2 takes it out of what an edit is checked against.
+  - **No `Awaited.process` yet** (b2).
+  - **An Append's state before is told from its own read-back** (its entries without those just added), not from `expected[0]`. A Remove's is from `expected[0]`, trusted only when its count adds up.
+  - **An edit whose state before can't be told draws nothing,** where the old code kept a count part.
+- **Fixed after the review.**
+  - An undone Create that is shown goes quietly.
+  - Expired records are pruned before a new one is added.
+  - Nothing is added after the section is turned off.
+  - The window says "Wait a moment…" for a node drawn as waiting.
+  - A source test keeps `Confirmed` to the drawing code.
+- **Open, for b2.**
+  - Skip inert records in `pending_dto`, with an info line at their expiry.
+  - The `ItunesView` refusal goes once `expected` comes from the view.
+  - Choose Playlists gets the unsorted library: harmless.
+  - Tests still to add: an open view of an overlaid playlist (positions, a row from `RECENT_FILES`), and `count + notDownloaded` for a row with no known file.

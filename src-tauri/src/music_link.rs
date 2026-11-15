@@ -3434,7 +3434,7 @@ pub mod app {
     //! calls. One edit at a time (S11); never under `edit_gate` (§8a item 19).
 
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -3466,6 +3466,33 @@ pub mod app {
     /// Edits Music confirmed that its library hasn't shown yet
     /// (`music_pending`). Taken alone: nothing else is locked under it.
     static PENDING: Mutex<Vec<crate::music_pending::Awaited>> = Mutex::new(Vec::new());
+    /// Bumped whenever PENDING changes, so the view drawn from it is made
+    /// again only then.
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+    /// Changes PENDING, a leaf: nothing is locked while it is held.
+    fn with_pending(change: impl FnOnce(&mut Vec<crate::music_pending::Awaited>)) {
+        let mut pending = PENDING.lock();
+        // Nothing waiting is the common case: no copy to compare against.
+        let before = (!pending.is_empty()).then(|| pending.clone());
+        change(&mut pending);
+        if before.map_or(!pending.is_empty(), |before| *pending != before) {
+            EPOCH.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// What Music confirmed that its library hasn't shown, with what has
+    /// waited too long let go, and its epoch.
+    pub(crate) fn overlay() -> (u64, Vec<crate::music_pending::Awaited>) {
+        with_pending(|pending| crate::music_pending::settle(pending, None, Instant::now()));
+        let pending = PENDING.lock();
+        (EPOCH.load(Ordering::SeqCst), pending.clone())
+    }
+
+    /// Lets go of everything waiting: the section is off, and it holds paths.
+    pub(crate) fn forget_pending() {
+        with_pending(Vec::clear);
+    }
     /// A read for a refused edit is running (macOS 11, 12).
     static CATCHING_UP: AtomicBool = AtomicBool::new(false);
     /// The re-read worker is running.
@@ -3619,49 +3646,10 @@ pub mod app {
     pub struct PendingDto {
         pub id: String,
         pub label: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub listed: Option<ListedDto>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub named: Option<FromTo>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub parent: Option<FromTo>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub count: Option<CountDto>,
-        pub gone: bool,
-    }
-
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct ListedDto {
-        /// The folder's node id, or empty for the top level.
-        pub parent: String,
-        pub name: String,
-        pub folder: bool,
-    }
-
-    #[derive(Debug, Clone, Serialize)]
-    pub struct FromTo {
-        pub from: String,
-        pub to: String,
-    }
-
-    #[derive(Debug, Clone, Serialize)]
-    pub struct CountDto {
-        pub before: u64,
-        pub after: u64,
     }
 
     fn pending_dto(a: &crate::music_pending::Awaited) -> PendingDto {
-        let p = &a.parts;
-        PendingDto {
-            id: node_id(a.object),
-            label: a.label.clone(),
-            listed: p.listed.as_ref().map(|l| ListedDto { parent: l.parent.map_or_else(String::new, node_id), name: l.name.clone(), folder: l.folder }),
-            named: p.named.as_ref().map(|(from, to)| FromTo { from: from.clone(), to: to.clone() }),
-            parent: p.parent.map(|(from, to)| FromTo { from: node_id(from), to: node_id(to) }),
-            count: p.count.map(|(before, after)| CountDto { before, after }),
-            gone: p.gone.is_some(),
-        }
+        PendingDto { id: node_id(a.object), label: a.label.clone() }
     }
 
     /// A hold, by node id.
@@ -3686,11 +3674,7 @@ pub mod app {
             suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
             journal: Journal::at(dir).path().to_string_lossy().into_owned(),
-            pending: {
-                let mut pending = PENDING.lock();
-                crate::music_pending::settle(&mut pending, None, Instant::now());
-                pending.iter().map(pending_dto).collect()
-            },
+            pending: overlay().1.iter().map(pending_dto).collect(),
         }
     }
 
@@ -3710,7 +3694,7 @@ pub mod app {
     /// Called in the order the reads were kept, under `itunes_link`'s
     /// JUDGING, and never holding SNAPSHOT.
     pub(crate) fn observe(before: Option<&MusicSnapshot>, after: &MusicSnapshot) {
-        crate::music_pending::settle(&mut PENDING.lock(), Some(after), Instant::now());
+        with_pending(|pending| crate::music_pending::settle(pending, Some(after), Instant::now()));
         let mut link = LINK.lock();
         let Some((dir, store)) = link.as_mut() else { return };
         let first = !BASELINED.swap(true, Ordering::SeqCst);
@@ -4139,11 +4123,24 @@ pub mod app {
             // Built before PENDING is locked, and the newest read taken only
             // after it is added: nothing is locked under PENDING, and a read
             // kept in between has either settled it or is the one taken.
-            let awaited = crate::music_pending::Awaited::of(applied, label_now(applied), Instant::now());
-            crate::music_pending::add(&mut PENDING.lock(), awaited);
+            // What a Remove left is told from the state S5 checked; the files
+            // of tracks the library read lacks, from the drop that added them.
+            let awaited = crate::music_pending::Awaited::of(applied, request.expected.first(), label_now(applied), Instant::now());
+            let missing = awaited.tracks_without_files(crate::itunes_link::latest().as_deref());
+            let awaited = awaited.with_files(crate::itunes_link::files_for(&missing));
+            // Not once the section is off: what it held is let go then.
+            // What waited too long goes first, so nothing stale is joined.
+            if crate::itunes_link::watching() {
+                with_pending(|pending| {
+                    crate::music_pending::settle(pending, None, Instant::now());
+                    crate::music_pending::add(pending, awaited);
+                });
+            }
             // A slow edit Music's library already shows waits for nothing.
             let read = crate::itunes_link::latest();
-            crate::music_pending::settle(&mut PENDING.lock(), read.as_deref(), Instant::now());
+            with_pending(|pending| crate::music_pending::settle(pending, read.as_deref(), Instant::now()));
+            // The window draws what Music confirmed from the library it reads.
+            crate::itunes_link::view_changed(app);
         }
         Ok(report)
     }

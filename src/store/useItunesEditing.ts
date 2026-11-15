@@ -20,6 +20,7 @@ import {
   appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, sendQuestion, topLevelOff, tracksToAppend,
   type EditNote, type NameWarning,
 } from "@/lib/itunesEdit";
+import { itunesLabel } from "@/lib/itunes";
 import type { Itunes } from "./useItunes";
 
 export interface ItunesEditing {
@@ -140,14 +141,23 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const expectedOf = useCallback((nodeId: string): MusicExpected | null => nodeOf(nodeId)?.expected ?? null, [nodeOf]);
   const nameOf = useCallback((nodeId: string) => nodeOf(nodeId)?.name ?? "", [nodeOf]);
 
-  /** One edit through the backend: asked about once when it must be, and reported. Resolves to whether it changed Music. */
-  const send = useCallback(async (edit: MusicEdit, expected: readonly (MusicExpected | null)[]): Promise<boolean> => {
+  /**
+   * One edit through the backend: asked about once when it must be, and
+   * reported. Resolves to whether it changed Music. `of`: the nodes its
+   * `expected` came from, for why one is missing.
+   */
+  const send = useCallback(async (edit: MusicEdit, expected: readonly (MusicExpected | null)[], of: readonly string[] = []): Promise<boolean> => {
     if (running.current) {
       refuse("Another iTunes edit is still running.");
       return false;
     }
     if (expected.some((e) => e === null)) {
-      refuse("That playlist changed in Music. Try again once it has been read.");
+      // Drawn as Music confirmed it, before Music's library shows it: no
+      // edit is sent from that, only once the library has it.
+      const waiting = of.map(nodeOf).find((n) => n?.waiting)?.waiting;
+      refuse(waiting
+        ? `Wait a moment: Music's library hasn't shown “${itunesLabel(waiting.label) ?? waiting.label}” yet.`
+        : "That playlist changed in Music. Try again once it has been read.");
       return false;
     }
     const shown = expected as MusicExpected[];
@@ -191,21 +201,21 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
         void runCheck();
       }
     }
-  }, [ask, refuse, report, runCheck, setLink]);
+  }, [ask, nodeOf, refuse, report, runCheck, setLink]);
 
   const rename = useCallback((node: TreeNode, name: string) => {
-    void send({ kind: "rename", id: musicHex(node.id), name }, [expectedOf(node.id)]);
+    void send({ kind: "rename", id: musicHex(node.id), name }, [expectedOf(node.id)], [node.id]);
   }, [expectedOf, send]);
 
   const remove = useCallback((node: TreeNode) => {
     const edit: MusicEdit = node.kind === "itunesFolder"
       ? { kind: "deleteFolder", id: musicHex(node.id) }
       : { kind: "deletePlaylist", id: musicHex(node.id) };
-    void send(edit, [expectedOf(node.id)]);
+    void send(edit, [expectedOf(node.id)], [node.id]);
   }, [expectedOf, send]);
 
   const moveTo = useCallback((node: TreeNode, folderId: string) => {
-    void send({ kind: "move", id: musicHex(node.id), into: musicHex(folderId) }, [expectedOf(node.id), expectedOf(folderId)]);
+    void send({ kind: "move", id: musicHex(node.id), into: musicHex(folderId) }, [expectedOf(node.id), expectedOf(folderId)], [node.id, folderId]);
   }, [expectedOf, send]);
 
   const append = useCallback((playlistId: string, ids: readonly string[]) => {
@@ -227,7 +237,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
           report(`Every track is already in ${name}.`);
           return;
         }
-        await send({ kind: "append", playlist: musicHex(playlistId), tracks }, [expectedOf(playlistId)]);
+        await send({ kind: "append", playlist: musicHex(playlistId), tracks }, [expectedOf(playlistId)], [playlistId]);
       } catch (e) {
         refuse(errorMessage(e));
       }
@@ -279,7 +289,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       if (name === null) return;
       // Taken after the name is typed, from the newest read.
       const expected = inFolder ? expectedOf(parent.id) : latest.current?.top ?? null;
-      await send(folder ? { kind: "createFolder", parent: at, name } : { kind: "createPlaylist", parent: at, name }, [expected]);
+      await send(folder ? { kind: "createFolder", parent: at, name } : { kind: "createPlaylist", parent: at, name }, [expected], [parent.id]);
     })();
   }, [askName, expectedOf, send, sendTop, untitled]);
 

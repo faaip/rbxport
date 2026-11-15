@@ -2290,8 +2290,20 @@ export interface MusicNode {
   count: number;
   /** Entries without one (Apple Music catalog, not downloaded), left out of the view. */
   notDownloaded: number;
-  /** What an edit of this node must still find in Music. Sent back as is. */
+  /** What an edit of this node must still find in Music. Sent back as is; null while it is drawn as waiting. */
   expected: MusicExpected | null;
+  /** Drawn as Music confirmed it, before Music's library shows it (docs/plans/confirmed-view.md). */
+  waiting?: MusicWaiting;
+  /** New, renamed or moved: to be placed by Music's own sort among its siblings. */
+  resort?: boolean;
+}
+
+/** What is waiting on a node, for its badge and tip. */
+export interface MusicWaiting {
+  badge: "new" | "renamed" | "moved" | "changed" | "deleted";
+  /** What Edit › Undo calls the edit. */
+  label: string;
+  renamedFrom?: string;
 }
 
 /** Music.app's library as the iTunes section reads it. */
@@ -2395,26 +2407,18 @@ export interface MusicLinkState {
   paused: boolean;
   journal: string;
   /**
-   * Edits Music confirmed that its library hasn't shown yet: drawn as
-   * waiting, never edited from (docs/plans/responsive-itunes-tree.md).
+   * Edits Music confirmed that its library hasn't shown yet, for the
+   * iTunes bar; the tree draws them from the library's own nodes
+   * (docs/plans/confirmed-view.md).
    */
   pending: MusicPending[];
 }
 
-/** One edit waiting for Music's library, by node id; each part as it was and is. */
+/** One object with an edit waiting for Music's library, by node id. */
 export interface MusicPending {
   id: string;
-  /** What Edit › Undo calls it. */
+  /** What Edit › Undo calls its newest edit. */
   label: string;
-  /** Made: the folder's node id, or empty for the top level. */
-  listed?: { parent: string; name: string; folder: boolean };
-  named?: { from: string; to: string };
-  /** Moved: folder node ids. */
-  parent?: { from: string; to: string };
-  /** Entries in Music, before and after. */
-  count?: { before: number; after: number };
-  /** Deleted (the undo of rbxport's own Create). */
-  gone: boolean;
 }
 
 /** The sandbox the version check runs in, for the person to confirm. */

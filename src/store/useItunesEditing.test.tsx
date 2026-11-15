@@ -247,3 +247,17 @@ describe("a new playlist at the top level", () => {
     expect(warned).toEqual([undefined, undefined, undefined]);
   });
 });
+
+describe("an edit of something drawn as waiting", () => {
+  it("is not sent, and says it waits for Music's library", async () => {
+    shownLibrary = {
+      ...libraryWith([]),
+      nodes: [{ ...node, expected: null, waiting: { badge: "renamed", label: "Rename “HOUSE” (iTunes)", renamedFrom: "House" } }],
+    } as unknown as ReturnType<typeof libraryWith>;
+    act(() => root.render(<Probe />));
+    act(() => editing.rename(node, "x"));
+    await settle();
+    expect(held.calls).toEqual([]);
+    expect(said.refused).toEqual(["Wait a moment: Music's library hasn't shown “Rename “HOUSE”” yet."]);
+  });
+});
