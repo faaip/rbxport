@@ -857,6 +857,12 @@ pub mod build {
         event(code::CORE, code::SET, Some(property(code::NAME, of)), vec![(code::DATA, Desc::Text(name.to_owned()))])
     }
 
+    /// `track i of P`, by its place in P's play order (1-based): what a range
+    /// move's boundary names, to probe before it is sent.
+    pub fn entry_at_index(playlist: i64, i: i64) -> Desc {
+        Desc::Object(Box::new(ObjectSpecifier { class: code::TRACK, form: code::FORM_INDEX, key: Desc::Int(i), container: user_playlist(playlist) }))
+    }
+
     /// `track i` of the current container: a range's boundary.
     fn boundary(i: i64) -> Desc {
         Desc::Object(Box::new(ObjectSpecifier {

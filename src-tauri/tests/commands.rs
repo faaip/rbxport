@@ -568,7 +568,7 @@ fn a_deleted_playlist_tree_can_be_undone_and_redone() {
     assert!(!s.has_node("Sets"));
     assert!(!s.has_node("Friday"));
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     // What is left to undo is the add before the delete (#499), then the
     // creations before it (#500).
     assert_eq!(undone.undo_label.as_deref(), Some("Add Tracks to Playlist"));
@@ -577,7 +577,7 @@ fn a_deleted_playlist_tree_can_be_undone_and_redone() {
     assert_eq!(s.node("Friday").id, playlist.id);
     assert_eq!(ids(&s.playlist_rows(&playlist.id)), [tracks[0].as_str(), tracks[1].as_str()]);
 
-    let redone = run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(redone.can_undo);
     assert!(!redone.can_redo);
     assert!(!s.has_node("Sets"));
@@ -617,20 +617,20 @@ fn a_folder_drop_replacement_is_one_undo_and_one_redo() {
     let after = tree_ids(&s);
     assert_eq!(after[after.iter().position(|(_, depth)| *depth == 1).unwrap()].0, made, "put first");
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some("Replace Playlist"));
     assert_eq!(undone.undo_label.as_deref(), Some("Rename Playlist"), "older history is kept");
     assert_eq!(tree_ids(&s), before, "the folder, its list and the order are back");
     assert_eq!(ids(&s.playlist_rows(&early.id)), [tracks[0].as_str(), tracks[1].as_str()]);
 
-    let redone = run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(redone.undo_label.as_deref(), Some("Replace Playlist"));
     assert_eq!(tree_ids(&s), after);
     assert_eq!(s.playlist_rows(&made).len(), 1);
 
     // Undo twice: the replacement, then the rename before it.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Early").id, early.id);
 }
 
@@ -669,7 +669,7 @@ fn a_folder_drop_replacement_undoes_after_newer_siblings() {
     run(commands::reload_library(s.handle(), s.state())).unwrap();
     let later = s.node("Later");
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some("Replace Playlist"));
     assert_eq!(undone.undo_label.as_deref(), Some("Rename Playlist"), "older history is reachable");
     assert_eq!(s.node("Warm Up").id, old.id);
@@ -678,13 +678,13 @@ fn a_folder_drop_replacement_undoes_after_newer_siblings() {
     assert!(s.tree().iter().any(|n| n.id == new_list), "the drop's new folder stays");
     assert!(s.tree().iter().any(|n| n.id == later.id), "the later playlist stays");
 
-    let redone = run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(redone.undo_label.as_deref(), Some("Replace Playlist"));
     assert!(s.tree().iter().any(|n| n.id == made));
     assert!(!s.tree().iter().any(|n| n.id == old.id));
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Playlist 0").id, playlist_id(0), "the rename before it undone too");
 }
 
@@ -712,13 +712,13 @@ fn a_folder_drop_replacement_refuses_undo_after_its_playlist_changed() {
     let tree_ids = |s: &Shell| s.tree().into_iter().map(|n| (n.id, n.name, n.depth)).collect::<Vec<_>>();
     let tree = tree_ids(&s);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert!(error.message.starts_with("Can't undo Replace Playlist:"), "{}", error.message);
     assert_eq!(tree_ids(&s), tree, "nothing written");
     assert_eq!(s.playlist_rows(&made).len(), 2);
     // #506: the refused entry is gone, so it does not block what is older.
-    assert_eq!(run(commands::undo_edit(s.handle(), s.state())).unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err().kind, ErrorKind::NotFound);
 }
 
 #[test]
@@ -733,9 +733,9 @@ fn library_history_names_and_reverses_each_supported_edit() {
         s.handle(), s.state(), playlist.id.clone(), "Saturday".into(),
     )).unwrap();
     assert_eq!(renamed.undo_label.as_deref(), Some("Rename Playlist"));
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Friday").id, playlist.id);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Saturday").id, playlist.id);
 
     let moved = run(commands::move_playlist(
@@ -743,7 +743,7 @@ fn library_history_names_and_reverses_each_supported_edit() {
     )).unwrap();
     assert_eq!(moved.undo_label.as_deref(), Some("Move Playlist"));
     assert_eq!(s.node("Saturday").depth, 2);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Saturday").depth, 1);
 
     let tracks = vec![track_id(1), track_id(2), track_id(3)];
@@ -756,26 +756,26 @@ fn library_history_names_and_reverses_each_supported_edit() {
     )).unwrap();
     assert_eq!(removed.undo_label.as_deref(), Some("Remove Tracks from Playlist"));
     assert_eq!(ids(&s.playlist_rows(&playlist.id)), [tracks[0].as_str(), tracks[2].as_str()]);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(ids(&s.playlist_rows(&playlist.id)), [tracks[0].as_str(), tracks[1].as_str(), tracks[2].as_str()]);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(ids(&s.playlist_rows(&playlist.id)), [tracks[0].as_str(), tracks[2].as_str()]);
 
     let track = track_id(7);
     let edited = run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 4)).unwrap();
     assert_eq!(edited.undo_label.as_deref(), Some("Track Edit"));
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track.clone())).unwrap().rating, 0);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track.clone())).unwrap().rating, 4);
 
     let field = run(details::set_track_field(
         s.handle(), s.state(), vec![track.clone()], "title".into(), "Seven".into(), None,
     )).unwrap();
     assert_eq!(field.undo_label.as_deref(), Some("Track Edit"));
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track.clone())).unwrap().title, "Track 007");
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track)).unwrap().title, "Seven");
 }
 
@@ -845,22 +845,22 @@ fn each_creation_is_one_undo_and_one_redo_that_restore_the_exact_tree() {
     let after_all = child_seqs(&s, ROOT);
     assert_eq!(history(&s).undo_label.as_deref(), Some("Create Intelligent Playlist"));
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some("Create Intelligent Playlist"));
     assert!(!s.has_node("Sevens"));
     assert!(child_seqs(&s, &folder.id).is_empty());
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some("Create Folder"));
     assert!(!s.has_node("Crates"));
     assert_eq!(child_seqs(&s, ROOT), after_playlist);
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some("Create Playlist"));
     assert_eq!(undone.undo_label.as_deref(), Some("Rename Playlist"), "the older history stays");
     assert!(!s.has_node("Opening"));
     assert_eq!(child_seqs(&s, ROOT), root, "the siblings have the Seq they had");
 
     for _ in 0..3 {
-        run(commands::redo_edit(s.handle(), s.state())).unwrap();
+        run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     }
     assert_eq!(child_seqs(&s, ROOT), after_all, "the same rows, in the same places");
     assert_eq!(s.node("Opening").id, made.id);
@@ -892,7 +892,7 @@ fn undo_of_a_creation_keeps_the_tracks_and_playlists_added_to_it_since() {
     run(commands::reload_library(s.handle(), s.state())).unwrap();
     let tree = s.tree().into_iter().map(|n| (n.id, n.depth)).collect::<Vec<_>>();
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -900,7 +900,7 @@ fn undo_of_a_creation_keeps_the_tracks_and_playlists_added_to_it_since() {
     );
     assert_eq!(ids(&s.playlist_rows(&playlist.id)), [track_id(3).as_str(), track_id(4).as_str()]);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -909,7 +909,7 @@ fn undo_of_a_creation_keeps_the_tracks_and_playlists_added_to_it_since() {
     assert_eq!(s.tree().into_iter().map(|n| (n.id, n.depth)).collect::<Vec<_>>(), tree, "nothing written");
     assert!(s.tree().iter().any(|n| n.id == inside));
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(!undone.can_undo, "only the refused entries left the history");
     assert_eq!(s.node("Playlist 0").id, playlist_id(0), "the older rename still undoes");
 }
@@ -922,7 +922,7 @@ fn undo_and_redo_of_a_creation_refuse_a_playlist_changed_since() {
     run(commands::create_playlist(s.handle(), s.state(), "Friday".into(), ROOT.into(), None)).unwrap();
     let playlist = s.node("Friday");
     other_program(&s).rename(&playlist.id, "Saturday").unwrap();
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.message, "Can't undo Create Playlist: the playlist has been renamed since. The newer change was kept.");
     assert_eq!(child_seqs(&s, ROOT).iter().filter(|(id, _)| *id == playlist.id).count(), 1, "kept");
 
@@ -930,9 +930,9 @@ fn undo_and_redo_of_a_creation_refuse_a_playlist_changed_since() {
     let folder = s.node("Crates");
     run(commands::create_playlist(s.handle(), s.state(), "Inside".into(), folder.id.clone(), None)).unwrap();
     let inside = s.node("Inside");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     other_program(&s).delete_playlist(&folder.id).unwrap();
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -956,10 +956,10 @@ fn a_rule_edit_and_playlist_artwork_undo_to_the_exact_previous_values() {
     assert_ne!(first, second);
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Edit Intelligent Playlist"));
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(playlist_column(&s, &smart.id, "SmartList"), first, "the exact rule text");
     assert_eq!(s.node("Sevens").id, smart.id, "the playlist stays: only the rule was undone");
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(playlist_column(&s, &smart.id, "SmartList"), second);
 
     let image = s._dir.path().join("cover-500.png");
@@ -970,16 +970,16 @@ fn a_rule_edit_and_playlist_artwork_undo_to_the_exact_previous_values() {
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Add Artwork"));
     let filed = s.location.share_root.join(after.trim_start_matches('/'));
     assert!(filed.is_file());
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(playlist_column(&s, &playlist_id(1), "ImagePath"), before, "the exact previous reference");
     assert!(filed.is_file(), "the copied image stays, as track artwork Undo leaves it");
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(playlist_column(&s, &playlist_id(1), "ImagePath").as_deref(), Some(after.as_str()));
 
     // Undo the artwork again, then the rule, after rekordbox changed the rule.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     other_program(&s).set_smart_list(&smart.id, "<NODE Id=\"1\" LogicalOperator=\"1\"/>").unwrap();
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -994,7 +994,7 @@ fn removing_from_collection_is_permanent_and_clears_history() {
     let track = track_id(5);
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 3)).unwrap();
     run(commands::remove_from_collection(s.handle(), s.state(), vec![track])).unwrap();
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::NotFound);
 }
 
@@ -1007,16 +1007,16 @@ fn an_import_ends_the_redo_branch_and_keeps_undo() {
     let track = track_id(7);
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 4)).unwrap();
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 5)).unwrap();
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(undone.can_redo);
 
     let audio = write_wav(&s._dir.path().join("Issue 427.wav"), 1);
     let report = run(commands::import_files(s.handle(), s.state(), vec![audio.display().to_string()])).unwrap();
     assert_eq!(report.imported, 1);
 
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::NotFound, "the import ended the redo branch");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track)).unwrap().rating, 0);
 }
 
@@ -1028,21 +1028,21 @@ fn a_cue_edit_ends_the_redo_branch_and_keeps_undo() {
     let track = track_id(7);
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 4)).unwrap();
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 5)).unwrap();
-    assert!(run(commands::undo_edit(s.handle(), s.state())).unwrap().can_redo);
+    assert!(run(commands::undo_edit(s.handle(), s.state(), None)).unwrap().can_redo);
 
     // Opening the library for a write that changes nothing is no edit.
     s.state().write(|_| Ok(())).unwrap();
-    let redone = run(commands::redo_edit(s.handle(), s.state())).expect("a write that changed nothing leaves Redo");
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).expect("a write that changed nothing leaves Redo");
     assert_eq!(run(details::track_details(s.state(), track.clone())).unwrap().rating, 5);
     assert!(!redone.can_redo);
-    assert!(run(commands::undo_edit(s.handle(), s.state())).unwrap().can_redo, "Redo offered again before the cue edit");
+    assert!(run(commands::undo_edit(s.handle(), s.state(), None)).unwrap().can_redo, "Redo offered again before the cue edit");
     run(cues::add_cue(s.handle(), s.state(), track.clone(), CueKind::Memory, 1_000)).unwrap();
 
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::NotFound, "the cue edit ended the redo branch");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(run(commands::track_cues(s.state(), track.clone())).unwrap().is_empty(), "the cue edit undoes first");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track)).unwrap().rating, 0);
 }
 
@@ -1056,7 +1056,7 @@ fn redo_refuses_a_rating_changed_by_another_program_and_keeps_the_rest() {
     let track = track_id(7);
     run(commands::rename_playlist(s.handle(), s.state(), playlist_id(0), "Renamed 506".into())).unwrap();
     run(commands::set_track_rating(s.handle(), s.state(), vec![track.clone()], 4)).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), track.clone())).unwrap().rating, 0);
 
     // Another program sets 2: written straight to the file, not through
@@ -1066,12 +1066,12 @@ fn redo_refuses_a_rating_changed_by_another_program_and_keeps_the_rest() {
     other.set_rating(&track, 2).unwrap();
     drop(other);
 
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't redo Track Edit: the track has changed since. The newer change was kept.");
     assert_eq!(run(details::track_details(s.state(), track)).unwrap().rating, 2, "the newer rating is kept");
-    assert_eq!(run(commands::redo_edit(s.handle(), s.state())).unwrap_err().kind, ErrorKind::NotFound);
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    assert_eq!(run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err().kind, ErrorKind::NotFound);
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(!undone.can_undo);
     assert_eq!(s.node("Playlist 0").id, playlist_id(0), "the unrelated rename still undoes");
 }
@@ -1142,23 +1142,23 @@ fn reload_tag_over_a_selection_is_one_undo_and_one_redo() {
     assert_eq!(history.undo_label.as_deref(), Some("Track Edit"));
     assert!(!history.can_redo);
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((tag_row(&s, &a), tag_row(&s, &b)), before, "one Undo puts back both tracks, ids included");
     assert!(undone.can_undo && undone.can_redo);
     // Redo must use the values captured at Reload Tag time, even when the
     // audio file's tags have changed since Undo.
     tag_wav(&tracks[0].0, &[(ItemKey::TrackTitle, "Changed after Undo")]);
     let audio_before_redo = std::fs::read(&tracks[0].0).unwrap();
-    let redone = run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((tag_row(&s, &a), tag_row(&s, &b)), after, "Redo writes the files' values again");
     assert_eq!(std::fs::read(&tracks[0].0).unwrap(), audio_before_redo, "Redo does not rewrite audio tags");
     assert!(!redone.can_redo);
 
     // The entries before it are still there, in order.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(tag_row(&s, &b).5, Some(0), "the rating undoes next");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(tag_row(&s, &a).0, "Reload 503 A", "then the typed title");
 
     // A reload that finds nothing new records nothing.
@@ -1190,24 +1190,24 @@ fn reload_tag_undo_and_redo_refuse_a_track_changed_since() {
     let mut other = other_program(&s);
     other.set_field(&b, rbl_db::write::TrackField::Title, "Newer title").unwrap();
     drop(other);
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Track Edit: the track has changed since. The newer change was kept.");
     assert_eq!(tag_row(&s, &a), reloaded_a, "nothing written to the other track either");
     assert_eq!(tag_row(&s, &b).0, "Newer title", "the newer change is kept");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(tag_row(&s, &a).5, Some(0), "the rating before it still undoes");
 
     // Redo the other way round: both titles typed over, reload again,
     // undo, then a newer change to the first track.
     run(details::set_track_field(s.handle(), s.state(), vec![a.clone()], "title".into(), "Typed A".into(), None)).unwrap();
     run(commands::reload_tags(s.handle(), s.state(), vec![a.clone(), b.clone()])).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((tag_row(&s, &a).0.as_str(), tag_row(&s, &b).0.as_str()), ("Typed A", "Newer title"));
     let mut other = other_program(&s);
     other.set_field(&a, rbl_db::write::TrackField::Title, "Other A").unwrap();
     drop(other);
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't redo Track Edit: the track has changed since. The newer change was kept.");
     assert_eq!(tag_row(&s, &a).0, "Other A", "the newer change is kept");
@@ -1257,15 +1257,15 @@ fn an_add_sent_in_slices_is_one_undo_and_one_redo() {
     let history = commands::current_history(&s.state());
     assert_eq!(history.undo_label.as_deref(), Some("Add Tracks to Playlist"));
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(order(&s), before, "both slices undone at once");
     assert_eq!(undone.undo_label.as_deref(), Some("Add Tracks to Playlist"), "the earlier add is its own entry");
     assert_eq!(undone.redo_label.as_deref(), Some("Add Tracks to Playlist"));
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(order(&s), after);
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(order(&s).is_empty());
 }
 
@@ -1280,9 +1280,9 @@ fn undo_of_an_add_with_duplicates_leaves_the_tracks_already_there() {
     let before = order(&s);
     run(commands::add_tracks_to_playlist(s.handle(), s.state(), list.clone(), vec![track_id(2), track_id(1)], Some(true), None)).unwrap();
     assert_eq!(order(&s).len(), 4);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(order(&s), before);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(ids(&s.playlist_rows(&list)), [track_id(1), track_id(2), track_id(2), track_id(1)]);
 
     // Without duplicates the same tracks add nothing, and nothing is recorded.
@@ -1337,11 +1337,11 @@ fn a_reorder_is_one_undo_and_one_redo() {
     assert_eq!(ids(&s.playlist_rows(&list)), [track_id(3), track_id(1), track_id(2)]);
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Reorder Playlist"));
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     let rows = s.playlist_rows(&list);
     assert_eq!(ids(&rows), tracks.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(rows.iter().map(|r| r.track_no).collect::<Vec<_>>(), [1, 2, 3]);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(ids(&s.playlist_rows(&list)), [track_id(3), track_id(1), track_id(2)]);
 }
 
@@ -1363,15 +1363,15 @@ fn undo_of_an_add_or_reorder_refuses_a_playlist_changed_since() {
         other.add_tracks(&list, &[track]).unwrap();
     };
     outside(track_id(3));
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Reorder Playlist: the playlist's tracks have changed since. The newer change was kept.");
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.message, "Can't undo Add Tracks to Playlist: the playlist's tracks have changed since. The newer change was kept.");
     run(commands::reload_library(s.handle(), s.state())).unwrap();
     assert_eq!(ids(&s.playlist_rows(&list)), [track_id(2), track_id(1), track_id(3)], "the newer track is kept");
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Playlist 0").id, playlist_id(0), "the unrelated rename still undoes");
 }
 
@@ -1465,7 +1465,7 @@ fn an_xml_import_that_replaces_lists_is_one_undo_and_one_redo() {
     let after = (membership_rows(&s, &a), membership_rows(&s, &b), membership_rows(&s, &same));
     assert_eq!(after.2, before.2, "an unchanged list is not rewritten");
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some(REPLACE_501));
     assert_eq!(undone.undo_label.as_deref(), Some("Remove Tracks from Playlist"), "older history is kept");
     assert_eq!((membership_rows(&s, &a), membership_rows(&s, &b), membership_rows(&s, &same)), before);
@@ -1474,17 +1474,17 @@ fn an_xml_import_that_replaces_lists_is_one_undo_and_one_redo() {
     assert_eq!(ids(&s.playlist_rows(&new)), [four.as_str()], "the new list stays");
     assert!(run(details::track_details(s.state(), four.clone())).is_ok(), "the imported track stays");
 
-    let redone = run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(redone.undo_label.as_deref(), Some(REPLACE_501));
     assert!(!redone.can_redo);
     assert_eq!((membership_rows(&s, &a), membership_rows(&s, &b), membership_rows(&s, &same)), after);
     assert_eq!(ids(&s.playlist_rows(&a)), [two.as_str(), four.as_str(), one.as_str()]);
 
     // Undo three times: the replacement, the removal, the rename.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(ids(&s.playlist_rows(&b)), [three.as_str(), one.as_str()]);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Playlist 0").id, playlist_id(0));
 }
 
@@ -1529,12 +1529,12 @@ fn an_itunes_import_that_replaces_a_list_is_one_undo_and_one_redo() {
     assert_eq!(ids(&s.playlist_rows(&list)), [beta.as_str()]);
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some(REPLACE_501));
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(!undone.can_undo, "the first import is not in the history");
     assert_eq!(membership_rows(&s, &list), before);
     assert_eq!(ids(&s.playlist_rows(&list)), [alpha.as_str(), beta.as_str()]);
 
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(ids(&s.playlist_rows(&list)), [beta.as_str()]);
 }
 
@@ -1568,7 +1568,7 @@ fn undo_of_an_xml_replacement_changed_since_is_refused_and_keeps_the_newer_chang
     let newer = membership_rows(&s, &list);
     assert_eq!(newer.len(), 2);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -1578,7 +1578,7 @@ fn undo_of_an_xml_replacement_changed_since_is_refused_and_keeps_the_newer_chang
     let history = commands::current_history(&s.state());
     assert_eq!(history.undo_label.as_deref(), Some("Rename Playlist"), "the older entry stays");
     assert!(!history.can_redo);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Playlist 0").id, playlist_id(0));
 }
 
@@ -1886,18 +1886,18 @@ fn remove_from_tag_list_and_clear_tag_list_are_one_undo_each() {
     assert!(tagged().is_empty());
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Clear Tag List"));
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.undo_label.as_deref(), Some("Remove from Tag List"));
     assert_eq!(undone.redo_label.as_deref(), Some("Clear Tag List"));
     assert_eq!(tagged(), [t3.clone(), t4.clone()]);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(tagged(), [t3.clone(), t1.clone(), t4.clone(), t2.clone()], "back in their places");
     assert_eq!(tag_list_row_ids(&s), full, "the same rows at the same numbers");
 
-    let redone = run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    let redone = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(redone.undo_label.as_deref(), Some("Remove from Tag List"));
     assert_eq!(tagged(), [t3.clone(), t4.clone()]);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(tagged().is_empty());
 
     // Each removal, clear, Undo and Redo told the Tag List alone, as the
@@ -1906,7 +1906,7 @@ fn remove_from_tag_list_and_clear_tag_list_are_one_undo_each() {
     assert!(s.changes.lock().unwrap().is_empty(), "nothing told every list to refetch");
 
     // Taking off a track not on the list records nothing.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     run(commands::remove_from_tag_list(s.handle(), s.state(), vec![track_id(9)])).unwrap();
     let history = commands::current_history(&s.state());
     assert_eq!(history.undo_label.as_deref(), Some("Remove from Tag List"));
@@ -1927,11 +1927,11 @@ fn undo_of_a_tag_list_removal_refuses_a_tag_added_since_and_keeps_the_rest() {
     drop(other);
     let newer = tag_list_row_ids(&s);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Remove from Tag List: the Tag List has changed since. The newer change was kept.");
     assert_eq!(tag_list_row_ids(&s), newer, "nothing written");
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(s.node("Playlist 0").id, playlist_id(0), "the unrelated rename still undoes");
 }
 
@@ -1969,12 +1969,12 @@ fn remove_from_history_is_one_undo_that_restores_the_plays_and_not_the_counts() 
     let (after, counted) = history_plays(&s, &session);
     assert_eq!(counted, counts, "Remove from History leaves DJ Play Count");
 
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(undone.redo_label.as_deref(), Some("Remove from History"));
     assert_eq!(listed(), order, "back in their places");
     assert_eq!(history_plays(&s, &session), (before, counts.clone()), "the same plays at the same numbers; counts as they were");
 
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(history_plays(&s, &session), (after, counts));
     assert_eq!(listed(), [track_id(0), track_id(2), track_id(4)]);
 }
@@ -1990,7 +1990,7 @@ fn undo_of_a_history_removal_refuses_a_play_added_since() {
     drop(other);
     let newer = history_plays(&s, &session);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Remove from History: the history has changed since. The newer change was kept.");
     assert_eq!(history_plays(&s, &session), newer, "the newer play and every count are kept");
@@ -2105,7 +2105,7 @@ fn the_information_panel_reads_and_writes_a_multiple_selection() {
     assert!(!selection.mixed.iter().any(|f| f == "genre" || f == "rating"));
 
     // One undo takes the rating back from all three, and leaves the genre.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     for track in &tracks {
         let record = run(details::track_details(s.state(), track.clone())).unwrap();
         assert_eq!((record.genre.as_str(), record.rating), ("Techno", 0), "{track}");
@@ -2135,7 +2135,7 @@ fn an_edit_over_a_selection_with_a_removed_track_writes_the_rest_as_one_step() {
         assert_eq!(record.genre, "Techno", "{track}");
     }
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     for track in [track_id(2), track_id(4)] {
         let record = run(details::track_details(s.state(), track.clone())).unwrap();
         assert_eq!(record.genre, "", "{track} undone");
@@ -2601,20 +2601,20 @@ fn undo_and_redo_of_a_key_edit_restore_the_files_tag_with_the_library() {
     assert_eq!((key_of(&s, &id), file_key(&audio)), ("Fm".into(), Some("Fm".into())));
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Track Edit"));
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((key_of(&s, &id), file_key(&audio)), ("Gm".into(), Some("Am".into())));
     assert_eq!(std::fs::read(&audio).unwrap(), original, "the tag is as it was");
 
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((key_of(&s, &id), file_key(&audio)), ("Fm".into(), Some("Fm".into())));
 
     // Back past the key edit to the library-only one: the file stays.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     let restored = file_identity(&audio);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(key_of(&s, &id), imported);
     assert_eq!(file_identity(&audio), restored, "Undo of an edit that wrote no tag writes none");
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(file_identity(&audio), restored, "nor does its Redo");
 }
 
@@ -2630,12 +2630,12 @@ fn undo_of_a_key_written_into_a_file_without_one_takes_the_key_out_again() {
     run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Dbm".into(), Some(true))).unwrap();
     assert_eq!(file_key(&audio), Some("Dbm".into()));
 
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(key_of(&s, &id), "");
     assert_eq!(file_key(&audio), None);
     assert_eq!(std::fs::read(&audio).unwrap(), original);
 
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((key_of(&s, &id), file_key(&audio)), ("Dbm".into(), Some("Dbm".into())));
 }
 
@@ -2651,9 +2651,9 @@ fn a_key_edit_that_wrote_no_file_undoes_in_the_library_only() {
     let before = file_identity(&audio);
 
     run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Am".into(), Some(true))).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(key_of(&s, &id), "");
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(key_of(&s, &id), "Am");
     assert_eq!(file_identity(&audio), before);
 }
@@ -2672,7 +2672,7 @@ fn undo_of_a_key_edit_is_refused_when_the_files_tag_changed_since() {
     rbl_db::key_tag::write_key(&audio, "Gm").unwrap();
     let retagged = file_identity(&audio);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -2683,7 +2683,7 @@ fn undo_of_a_key_edit_is_refused_when_the_files_tag_changed_since() {
     let history = commands::current_history(&s.state());
     assert_eq!(history.undo_label.as_deref(), Some("Track Edit"), "the rating edit is still there");
     assert!(!history.can_redo);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(run(details::track_details(s.state(), id)).unwrap().rating, 0);
 }
 
@@ -2695,17 +2695,17 @@ fn redo_of_a_key_edit_is_refused_when_the_library_key_changed_since() {
     let (audio, _, id) = tagged_mp3(&s, "issue-507 Library.mp3", Some("Am"));
     s.state().write(|w| { w.ensure_detected_key("Fm")?; w.ensure_detected_key("Gm") }).unwrap();
     run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     let undone = file_identity(&audio);
 
     set_key_elsewhere(&s, &id, "Gm");
 
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't redo Track Edit: the track has changed since. The newer change was kept.");
     assert_eq!(key_of(&s, &id), "Gm");
     assert_eq!(file_identity(&audio), undone, "the file is not written");
-    assert_eq!(run(commands::redo_edit(s.handle(), s.state())).unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err().kind, ErrorKind::NotFound);
 }
 
 /// #507: a file that cannot be written back (made read-only since) fails
@@ -2736,7 +2736,7 @@ fn a_failed_tag_write_undoes_nothing_and_keeps_the_entry() {
     // first; the first one's, locked, then fails, and the second has to be
     // put back.
     std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o444)).unwrap();
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_ne!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -2747,7 +2747,7 @@ fn a_failed_tag_write_undoes_nothing_and_keeps_the_entry() {
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Track Edit"), "the entry stays");
 
     std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!((file_key(&first), file_key(&locked)), (Some("Am".into()), Some("Am".into())));
     assert_eq!((key_of(&s, &first_id), key_of(&s, &locked_id)), imported);
 }
@@ -2763,7 +2763,7 @@ fn undo_of_a_key_edit_whose_file_is_gone_is_refused() {
     run(details::set_track_field(s.handle(), s.state(), vec![id.clone()], "key".into(), "Fm".into(), Some(true))).unwrap();
     std::fs::remove_file(&audio).unwrap();
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Track Edit: “issue-507 Gone.mp3” is no longer there. The newer change was kept.");
     assert_eq!(key_of(&s, &id), "Fm");
@@ -3027,7 +3027,7 @@ fn undo_of_a_relocate_refuses_a_track_pointed_elsewhere_since_and_keeps_the_rest
     drop(other);
     let newer = file_link(&s, &track);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(
         error.message,
@@ -3640,13 +3640,13 @@ fn a_my_tag_panel_tick_tags_the_whole_selection_as_one_step() {
     assert_eq!(run(details::selection_my_tags(s.state(), tracks.clone())).unwrap(), vec![MY_TAG_PEAK.to_owned()]);
 
     // One undo takes it off both, and leaves track 1's Warm-up alone.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert!(run(details::selection_my_tags(s.state(), tracks.clone())).unwrap().is_empty());
     assert_eq!(
         run(details::selection_my_tags(s.state(), vec![track_id(1)])).unwrap(),
         vec![MY_TAG_WARM_UP.to_owned()]
     );
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
 
     // Unticking a shared tag removes it from both tracks, without replacing
     // track 1's unrelated Warm-up. The saved memberships survive a reload.
@@ -3681,7 +3681,7 @@ fn a_my_tag_panel_tick_tags_the_whole_selection_as_one_step() {
     // that could name it.
     run(details::delete_my_tag(s.handle(), s.state(), MY_TAG_PEAK.to_owned(), None)).unwrap();
     assert!(run(details::selection_my_tags(s.state(), tracks)).unwrap().is_empty());
-    assert!(run(commands::undo_edit(s.handle(), s.state())).is_err());
+    assert!(run(commands::undo_edit(s.handle(), s.state(), None)).is_err());
 }
 
 /// Add "My Tag" to the "Comments" on (#605): a tick rewrites each selected
@@ -3710,10 +3710,10 @@ fn my_tag_comments_follow_ticks_renames_deletes_and_the_setting_with_undo() {
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Warm-up / Peak */"));
 
     // Undo puts the tag and the comment back together; Redo writes both.
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Warm-up */"));
     assert_eq!(run(details::selection_my_tags(s.state(), vec![track_id(1)])).unwrap(), vec![MY_TAG_WARM_UP.to_owned()]);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Warm-up / Peak */"));
 
     // A comment written outside the history since refuses the Undo of the
@@ -3723,9 +3723,9 @@ fn my_tag_comments_follow_ticks_renames_deletes_and_the_setting_with_undo() {
     other.set_comment(&track_id(2), "typed since").unwrap();
     drop(other);
     run(commands::reload_library(s.handle(), s.state())).unwrap();
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Warm-up */"));
-    let refused = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let refused = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(refused.kind, ErrorKind::Conflict);
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Warm-up */"));
     assert_eq!(comment(&track_id(2)).as_deref(), Some("typed since"));
@@ -3748,11 +3748,11 @@ fn my_tag_comments_follow_ticks_renames_deletes_and_the_setting_with_undo() {
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Peak / Opener */"));
     assert_eq!(comment(&track_id(2)).as_deref(), Some("typed since /* Opener */"));
     assert_ne!(comment(&track_id(3)), untouched);
-    run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(comment(&track_id(1)).as_deref(), Some("Bandcamp /* Opener / Peak */"));
     assert_eq!(comment(&track_id(2)).as_deref(), Some("typed since"));
     assert_eq!(comment(&track_id(3)), untouched);
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
 
     // A delete takes the tag out of the selected tracks' comments.
     run(details::delete_my_tag(s.handle(), s.state(), MY_TAG_PEAK.to_owned(), Some(vec![track_id(1)]))).unwrap();
@@ -3988,10 +3988,10 @@ fn sort_items_orders_a_folder_as_one_undo_step() {
     // Already in order: nothing new to undo.
     let again = run(commands::sort_playlist_items(s.handle(), s.state(), folder.id.clone(), Some("en".into()))).unwrap();
     assert_eq!(again.undo_label.as_deref(), Some("Sort Items"));
-    let undone = run(commands::undo_edit(s.handle(), s.state())).unwrap();
+    let undone = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(children(&s), ["delta", "Bravo", "alpha", "Écho", "echo"], "one undo puts the whole order back");
     assert_eq!(undone.undo_label.as_deref(), Some("Create Playlist"), "the second sort recorded nothing: next are the creations (#500)");
-    run(commands::redo_edit(s.handle(), s.state())).unwrap();
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap();
     assert_eq!(children(&s), ["alpha", "Bravo", "delta", "echo", "Écho"]);
 
     // A playlist is not a folder.
@@ -4019,11 +4019,11 @@ fn live_cue_rows(s: &Shell, track: &str) -> Vec<Vec<rusqlite::types::Value>> {
 }
 
 fn undo(s: &Shell) -> rbxport_lib::dto::EditHistoryDto {
-    run(commands::undo_edit(s.handle(), s.state())).unwrap()
+    run(commands::undo_edit(s.handle(), s.state(), None)).unwrap()
 }
 
 fn redo(s: &Shell) -> rbxport_lib::dto::EditHistoryDto {
-    run(commands::redo_edit(s.handle(), s.state())).unwrap()
+    run(commands::redo_edit(s.handle(), s.state(), None)).unwrap()
 }
 
 /// What a write from outside the history is: rekordbox with RBXport open,
@@ -4134,7 +4134,7 @@ fn undo_of_a_cue_changed_since_is_refused_and_keeps_the_newer_change() {
     external(&s).move_cue(&hot, 33_000).unwrap();
     let newer = live_cue_rows(&s, &track);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Move Cue: the track's cues have changed since. The newer change was kept.");
     assert_eq!(live_cue_rows(&s, &track), newer, "nothing written");
@@ -4145,7 +4145,7 @@ fn undo_of_a_cue_changed_since_is_refused_and_keeps_the_newer_change() {
     let history = commands::current_history(&s.state());
     assert_eq!(history.undo_label.as_deref(), Some("Set Hot Cue"));
     assert!(!history.can_redo);
-    assert!(run(commands::undo_edit(s.handle(), s.state())).is_err());
+    assert!(run(commands::undo_edit(s.handle(), s.state(), None)).is_err());
     assert_eq!(live_cue_rows(&s, &track), newer);
     assert_eq!(undo(&s).undo_label, None);
     assert_eq!(run(details::track_details(s.state(), rated)).unwrap().rating, 0);
@@ -4179,7 +4179,7 @@ fn undo_of_a_delete_is_refused_when_the_pad_was_set_again() {
     external(&s).add_cue(&track, 2, 7_000).unwrap(); // Hot Cue B, over LINK or in rekordbox
     let newer = live_cue_rows(&s, &track);
 
-    let error = run(commands::undo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::undo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't undo Delete Cue: Hot Cue B has been set since. The newer change was kept.");
     assert_eq!(live_cue_rows(&s, &track), newer);
@@ -4197,7 +4197,7 @@ fn redo_of_a_cue_is_refused_when_the_pad_was_set_since() {
     undo(&s);
     external(&s).add_cue(&track, 1, 5_000).unwrap();
 
-    let error = run(commands::redo_edit(s.handle(), s.state())).unwrap_err();
+    let error = run(commands::redo_edit(s.handle(), s.state(), None)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Conflict);
     assert_eq!(error.message, "Can't redo Set Hot Cue: Hot Cue A has been set since. The newer change was kept.");
     let cues = run(commands::track_cues(s.state(), track)).unwrap();

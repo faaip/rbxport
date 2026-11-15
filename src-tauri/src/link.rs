@@ -1175,7 +1175,7 @@ mod history_tests {
         assert!(source.edit(&rbl_link::Edit::Rating { track, stars: 5 }));
         assert_eq!(rating(&state), 5);
 
-        let error = run(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap_err();
+        let error = run(crate::commands::undo_edit(app.handle().clone(), app.state(), None)).unwrap_err();
         assert_eq!(error.kind, crate::error::ErrorKind::Conflict);
         assert_eq!(error.message, "Can't undo Track Edit: the track has changed since. The newer change was kept.");
         assert_eq!(rating(&state), 5, "the player's rating is kept");
@@ -1183,14 +1183,14 @@ mod history_tests {
         assert_eq!(menu["undoLabel"], "Rename Playlist", "only the conflicting entry left");
         assert_eq!(menu["canRedo"], false, "nothing refused goes to Redo");
 
-        run(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap();
+        run(crate::commands::undo_edit(app.handle().clone(), app.state(), None)).unwrap();
         assert_eq!(name(&state), original, "the unrelated rename still undoes");
         assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 0, "no Redo yet for LINK to end");
 
         // With the rename undone there is a Redo; a player's rating ends it.
         assert!(source.edit(&rbl_link::Edit::Rating { track, stars: 2 }));
         assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let error = run(crate::commands::redo_edit(app.handle().clone(), app.state())).unwrap_err();
+        let error = run(crate::commands::redo_edit(app.handle().clone(), app.state(), None)).unwrap_err();
         assert_eq!(error.kind, crate::error::ErrorKind::NotFound);
         assert_eq!(name(&state), original);
     }

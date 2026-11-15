@@ -41,6 +41,10 @@ pub const CHUNK: usize = 20;
 /// Facts older than this end the chunk and are read again, well inside the
 /// firewall's `MAX_FACT_AGE`.
 pub const FRESH: Duration = Duration::from_secs(5);
+
+/// A reorder (or its undo) that needs more range moves than this asks
+/// first (`reorder-in-music.md` §1); appends never count.
+pub const REORDER_ASK_ABOVE: usize = 10;
 /// How recent the session's Music backup must be (S7).
 pub const BACKUP_WITHIN: Duration = Duration::from_secs(24 * 3600);
 /// How many request ids the link store remembers, to refuse a repeat.
@@ -104,6 +108,24 @@ pub enum MusicEdit {
         #[serde(with = "hex_id")]
         id: u64,
     },
+    /// Every entry of a playlist in a new order, from the window:
+    /// `order[k]` is the entry (by its place in Music's full order now) that
+    /// ends up at place k (`reorder-in-music.md` §2).
+    Reorder {
+        #[serde(with = "hex_id")]
+        playlist: u64,
+        order: Vec<Entry>,
+    },
+    /// rbxport's own, for Undo and Redo only: `add` appended, then the
+    /// playlist moved into the track sequence `target`. It never removes.
+    Arrange {
+        #[serde(with = "hex_id")]
+        playlist: u64,
+        #[serde(with = "hex_list")]
+        target: Vec<u64>,
+        #[serde(with = "hex_list")]
+        add: Vec<u64>,
+    },
 }
 
 impl MusicEdit {
@@ -111,7 +133,7 @@ impl MusicEdit {
     /// new one goes in (None for the top level).
     fn target(&self) -> Option<u64> {
         match self {
-            Self::Append { playlist, .. } | Self::Remove { playlist, .. } => Some(*playlist),
+            Self::Append { playlist, .. } | Self::Remove { playlist, .. } | Self::Reorder { playlist, .. } | Self::Arrange { playlist, .. } => Some(*playlist),
             Self::CreatePlaylist { parent, .. } | Self::CreateFolder { parent, .. } => *parent,
             Self::Rename { id, .. } | Self::Move { id, .. } | Self::DeletePlaylist { id } | Self::DeleteFolder { id } => Some(*id),
         }
@@ -127,7 +149,7 @@ impl MusicEdit {
 
     fn tracks(&self) -> &[u64] {
         match self {
-            Self::Append { tracks, .. } => tracks,
+            Self::Append { tracks, .. } | Self::Arrange { add: tracks, .. } => tracks,
             _ => &[],
         }
     }
@@ -143,6 +165,9 @@ impl MusicEdit {
             Self::Move { id, into } => format!("move {} into {}", name(*id), name(*into)),
             Self::DeletePlaylist { id } => format!("delete the playlist {} ({SONGS_STAY})", name(*id)),
             Self::DeleteFolder { id } => format!("delete folder {}", name(*id)),
+            Self::Reorder { playlist, .. } => format!("reorder {}", name(*playlist)),
+            Self::Arrange { playlist, add, .. } if add.is_empty() => format!("put {} back in order", name(*playlist)),
+            Self::Arrange { playlist, add, .. } => format!("put {} back in {}", count(add.len() as u64, "song", "songs"), name(*playlist)),
         }
     }
 }
@@ -457,6 +482,11 @@ pub struct LinkStore {
     /// The canary's sandbox, once the person confirmed it.
     #[serde(default)]
     pub canary: Option<CanarySetup>,
+    /// The versions a reorder may be sent with (`reorder-in-music.md` §10):
+    /// empty until the canary's range step passes on one, and a reorder
+    /// Music answered in another order than planned takes its version off.
+    #[serde(default)]
+    pub reorder_passed: Vec<MusicVersion>,
 }
 
 /// The sandbox the version check runs in (§9.13 P4b-2 item 3).
@@ -586,6 +616,12 @@ impl LinkStore {
         if after.canary != before.canary {
             self.canary.clone_from(&after.canary);
         }
+        self.reorder_passed.retain(|v| !before.reorder_passed.contains(v) || after.reorder_passed.contains(v));
+        for version in after.reorder_passed.iter().filter(|v| !before.reorder_passed.contains(v)) {
+            if !self.reorder_passed.contains(version) {
+                self.reorder_passed.push(version.clone());
+            }
+        }
     }
 }
 
@@ -639,6 +675,9 @@ pub enum JournalLine {
         state: Vec<PlaylistState>,
         /// Every check run so far, failed ones too (step 2 in shadow).
         checks: Vec<Check>,
+        /// A reorder's plan: the base order is `state[0].entries`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<ReorderPlan>,
     },
     /// An edit refused before its events, after the version and library
     /// gate: what was checked, and why it stopped.
@@ -698,6 +737,10 @@ pub enum JournalLine {
         /// checked to still be there after (§9.13 item 3.8).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         removed_in_library: Option<bool>,
+        /// For a range move, whether both its ends were library tracks, and
+        /// so were checked to still be there after.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_in_library: Option<bool>,
     },
     /// The version check ran (§9.13 P4b-2 item 3).
     Canary {
@@ -728,7 +771,51 @@ pub enum JournalLine {
         /// it back at the next start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version_off: Option<MusicVersion>,
+        /// A reorder answered in another order than planned took this
+        /// version off the reorder list (§10).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reorder_off: Option<MusicVersion>,
     },
+}
+
+impl JournalLine {
+    /// An edit's begin line, once it is checked and its send decision made.
+    fn begin(request: &EditRequest, mode: Mode, not_sent: Option<&NotSent>, report: &Report, state: Vec<PlaylistState>, arranged: Option<&Arrangement>) -> Self {
+        Self::Begin {
+            v: JOURNAL_VERSION,
+            request: request.request.clone(),
+            mode,
+            sends: not_sent.is_none(),
+            not_sent: not_sent.map(|n| n.reason.clone()),
+            checks: report.checks.clone(),
+            at: rbl_core::time::now(),
+            what: report.what.clone(),
+            edit: request.edit.clone(),
+            expected: request.expected.clone(),
+            state,
+            plan: arranged.map(ReorderPlan::of),
+        }
+    }
+}
+
+/// A reorder's plan, for the journal (§7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReorderPlan {
+    #[serde(with = "hex_list")]
+    pub target: Vec<u64>,
+    #[serde(with = "hex_list")]
+    pub add: Vec<u64>,
+    /// Each range move, 1-based `[i, j]` as sent.
+    pub moves: Vec<[u32; 2]>,
+}
+
+impl ReorderPlan {
+    fn of(arranged: &Arrangement) -> Self {
+        let one_based = |i: usize| u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let moves = arranged.moves.iter().map(|m| [one_based(m.first), one_based(m.last)]).collect();
+        Self { target: arranged.target.clone(), add: arranged.add.clone(), moves }
+    }
 }
 
 /// How an edit's events ended.
@@ -739,8 +826,9 @@ pub enum EndOutcome {
     Completed,
     /// Stopped before event `at` (1-based), for `reason`, with nothing sent.
     Refused { at: usize, reason: String },
-    /// A clean stop before event `at`, after sending the ones before it,
-    /// each read back as meant (§9.13 item 4b).
+    /// A clean stop: the events before `at` were sent, each read back as
+    /// meant, and event `at` was not sent, or was sent and changed nothing
+    /// (a range move Music refused or ignored) (§9.13 item 4b).
     Stopped { at: usize, reason: String },
     /// Event `at` was sent and Music's state after it is not the one meant,
     /// or unknown (§9.13 item 4c).
@@ -865,10 +953,22 @@ impl Journal {
         let mut open: Vec<Unchecked> = Vec::new();
         let mut ended: Vec<Unchecked> = Vec::new();
         let mut versions_off: Vec<MusicVersion> = Vec::new();
+        let mut reorder_off: Vec<MusicVersion> = Vec::new();
+        let off = |list: &mut Vec<MusicVersion>, v: &Option<MusicVersion>| {
+            if let Some(v) = v.as_ref().filter(|v| !list.contains(v)) {
+                list.push(v.clone());
+            }
+        };
         for line in self.lines()? {
             match &line {
-                JournalLine::End { version_off: Some(v), .. } if !versions_off.contains(v) => versions_off.push(v.clone()),
-                JournalLine::Canary { version, passed: true, .. } => versions_off.retain(|v| v != version),
+                JournalLine::End { version_off, reorder_off: off_reorder, .. } => {
+                    off(&mut versions_off, version_off);
+                    off(&mut reorder_off, off_reorder);
+                }
+                JournalLine::Canary { version, passed: true, .. } => {
+                    versions_off.retain(|v| v != version);
+                    reorder_off.retain(|v| v != version);
+                }
                 _ => {}
             }
             match line {
@@ -889,7 +989,7 @@ impl Journal {
             }
         }
         ended.extend(open);
-        Ok(JournalState { unchecked: ended, versions_off })
+        Ok(JournalState { unchecked: ended, versions_off, reorder_off })
     }
 
     /// Every line, a torn one from a crash mid-write left out (only ever the
@@ -923,6 +1023,8 @@ pub struct JournalState {
     pub unchecked: Vec<Unchecked>,
     /// Versions a hard-rule trip took off that no later canary passed.
     pub versions_off: Vec<MusicVersion>,
+    /// Versions a reorder off its plan took off the reorder list, likewise.
+    pub reorder_off: Vec<MusicVersion>,
 }
 
 /// A sending edit the person has yet to check in Music.
@@ -1400,7 +1502,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
 
     // 3. Target (S2), from rbxport's read; Music confirms it below.
     let ticked = link.ticked(&snapshot);
-    if let Err(reason) = check_target(edit, &request.expected, &snapshot, &ticked) {
+    if let Err(reason) = check_target(edit, &request.expected, &snapshot, &ticked, &request.purpose) {
         return run.stale("target", reason);
     }
     // The one delete ever sent: undoing what rbxport's own sent Create made.
@@ -1418,11 +1520,10 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     }
 
     // 5. S8, from what the window showed.
-    let shown_total = match request.expected.first() {
-        Some(Expected::Playlist { count, .. }) => *count,
-        _ => 0,
+    let shown = match shown_count(edit, &request.expected, &snapshot) {
+        Ok(shown) => shown,
+        Err(reason) => return run.refuse("plan", reason),
     };
-    let shown = s8_count(edit, shown_total);
     if let Some(needed) = needs_confirmation(edit, shown) {
         if request.confirmed.as_ref().is_none_or(|c| c.count != needed) {
             run.report.verdict = Verdict::NeedsConfirmation { count: needed, text: confirmation_text(edit, needed, &name) };
@@ -1461,50 +1562,44 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     }
     run.pass("music state", "Music holds what rbxport showed");
 
-    // 8. S8 again, on the fresh read.
+    // 8. S8 again, on the fresh read: a reorder planned from S5's own read.
+    let arranged = match edit.target().and_then(|pid| ids.entries.get(&pid)).map(|live| arrangement(edit, &tracks(live).collect::<Vec<_>>())) {
+        Some(Err(reason)) => return run.stale("music state", reason),
+        Some(Ok(arranged)) => arranged,
+        None => None,
+    };
     let live_total = edit.target().and_then(|pid| ids.playlists.get(&pid)).and_then(|id| facts.playlists.get(id)).map_or(0, |p| p.track_count);
-    let live = s8_count(edit, live_total);
+    let live = arranged.as_ref().map_or_else(|| s8_count(edit, live_total), |a| moves_to_ask(a.moves.len()));
     if needs_confirmation(edit, live).is_some_and(|needed| request.confirmed.as_ref().is_none_or(|c| needed > c.count)) {
         return run.stale("count", "More would change than you confirmed. Try again.");
     }
 
     // 9–11. Events, chunk by chunk, journalled.
-    let steps = match steps(edit, &facts, &ids) {
+    let steps = match steps(edit, &facts, &ids, arranged.as_ref()) {
         Ok(steps) => steps,
         Err(reason) => return run.stale("music state", reason),
     };
     let may_delete = match may_delete(request, &steps) { Ok(may) => may, Err(reason) => return run.stale("precondition", reason) };
     // The send decision (§9.13 item 1), once, here. An undo is sent or
     // refused: in shadow it would change nothing.
-    let not_sent = not_sent(edit, link, &snapshot, env.version().as_ref(), gate.is_ok(), &request.purpose, &name);
+    let reorders = arranged.as_ref().is_some_and(|a| !a.moves.is_empty());
+    let not_sent = not_sent(edit, link, &snapshot, env.version().as_ref(), gate.is_ok(), &request.purpose, reorders, &name);
     if let (Purpose::Undo(_), Some(why)) = (&request.purpose, &not_sent) { return run.refuse("undo", format!("Not sent: {}.", why.reason)) }
     link.remember(&request.request);
-    let begin = JournalLine::Begin {
-        v: JOURNAL_VERSION,
-        request: request.request.clone(),
-        mode: link.mode,
-        sends: not_sent.is_none(),
-        not_sent: not_sent.as_ref().map(|n| n.reason.clone()),
-        checks: run.report.checks.clone(),
-        at: rbl_core::time::now(),
-        what: run.report.what.clone(),
-        edit: edit.clone(),
-        expected: request.expected.clone(),
-        state: PlaylistState::of(&edit.touched(), &names, &ids),
-    };
+    let begin = JournalLine::begin(request, link.mode, not_sent.as_ref(), &run.report, PlaylistState::of(&edit.touched(), &names, &ids), arranged.as_ref());
     if let Err(e) = run.journal.write(&begin) {
         return run.refuse("journal", e.full_message());
     }
     let first = (facts, ids, read_at);
-    let (outcome, applied, version_off) = match &not_sent {
+    let (outcome, applied, version_off, reorder_off) = match &not_sent {
         None => {
             let plain = |id: u64| names.get(&id).map_or_else(|| hex(id), |p| p.name.clone());
-            let mut sending = Sending { link, plain: &plain, quoted: &name, may_delete, progress: Progress::default(), entries: None, made: None, version_off: None };
+            let mut sending = Sending::new(link, &plain, &name, may_delete);
             let outcome = send_events(env, &mut run, request, &mut sending, known, &steps, first);
             let applied = recorded(edit, &request.expected, &sending, outcome.sent(steps.len()));
-            (outcome, applied, sending.version_off.take())
+            (outcome, applied, sending.version_off.take(), sending.reorder_off.take())
         }
-        Some(_) => (events(env, &mut run, request, &known, &steps, first), None, None),
+        Some(_) => (events(env, &mut run, request, &known, &steps, first), None, None, None),
     };
     run.report.applied = applied;
     let end = JournalLine::End {
@@ -1514,6 +1609,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         ms: ms_since(env, start),
         reads: env.reads(),
         version_off,
+        reorder_off,
     };
     // The end line says it all from here: no separate refusal line.
     run.journalled = false;
@@ -1665,6 +1761,8 @@ fn canary_edit(edit: &MusicEdit, link: &LinkStore) -> bool {
 
 /// Why an edit runs in shadow instead of being sent (§9.13 item 1), or None
 /// when it is sent. Mode (i) was checked first: a read-only link refuses.
+/// `reorders` when it sends range moves.
+#[allow(clippy::too_many_arguments, reason = "the one send decision, from everything it rests on")]
 fn not_sent(
     edit: &MusicEdit,
     link: &LinkStore,
@@ -1672,6 +1770,7 @@ fn not_sent(
     version: Option<&MusicVersion>,
     gate_passed: bool,
     purpose: &Purpose,
+    reorders: bool,
     name: &dyn Fn(u64) -> String,
 ) -> Option<NotSent> {
     // (ii) The only delete ever sent undoes rbxport's own recorded Create
@@ -1702,6 +1801,11 @@ fn not_sent(
             Some(v) => return check_first(format!("check first: Music {} on macOS {} has not passed the check on the sandbox playlist", v.music, v.os)),
             None => return Some(NotSent::because("check first: Music's version could not be read")),
         }
+        // A range move needs its own pass of the check (§10): a reorder, or
+        // an undo that moves entries.
+        if reorders && !version.is_some_and(|v| link.reorder_passed.contains(v)) {
+            return check_first("check first: the check now covers reordering".into());
+        }
     }
     // (v) The library check passed.
     if !gate_passed {
@@ -1714,7 +1818,7 @@ fn not_sent(
 
 /// The kind each edit acts on, and the state it must carry, checked against
 /// rbxport's own read before Music is asked anything.
-fn check_target(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapshot, ticked: &HashSet<u64>) -> Result<(), String> {
+fn check_target(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapshot, ticked: &HashSet<u64>, purpose: &Purpose) -> Result<(), String> {
     let kind = |id: u64| snapshot.playlists.iter().find(|p| p.id == id).map(|p| p.kind);
     let ticked_as = |id: u64, want: MusicPlaylistKind| -> Result<(), String> {
         match kind(id) {
@@ -1771,6 +1875,19 @@ fn check_target(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapsho
         }
         MusicEdit::DeletePlaylist { id } => ticked_as(*id, MusicPlaylistKind::Playlist)?,
         MusicEdit::DeleteFolder { id } => ticked_as(*id, MusicPlaylistKind::Folder)?,
+        MusicEdit::Reorder { playlist, order } => {
+            ticked_as(*playlist, MusicPlaylistKind::Playlist)?;
+            check_reorder(*playlist, order, expected, snapshot, purpose)?;
+        }
+        MusicEdit::Arrange { playlist, target, .. } => {
+            if !matches!(purpose, Purpose::Undo(_)) {
+                return Err("Only Undo and Redo put a playlist back in an order.".into());
+            }
+            ticked_as(*playlist, MusicPlaylistKind::Playlist)?;
+            if target.is_empty() {
+                return Err("Nothing to put back.".into());
+            }
+        }
     }
     // The state the window showed: one per touched object, in order, of
     // the right kind; a Create's is its parent's.
@@ -1793,6 +1910,77 @@ fn check_target(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapsho
     Ok(())
 }
 
+/// A reorder from the window names every entry of the playlist once, in
+/// another order of tracks, and (from the window) is one lift-and-insert
+/// of the order shown; the playlist holds no entry rbxport doesn't show
+/// (`reorder-in-music.md` §2).
+fn check_reorder(playlist: u64, order: &[Entry], expected: &[Expected], snapshot: &MusicSnapshot, purpose: &Purpose) -> Result<(), String> {
+    let p = snapshot.playlists.iter().find(|p| p.id == playlist).ok_or("Music no longer has it.")?;
+    let hidden = p.items.iter().filter(|t| !matches!(snapshot.files.get(t), Some(Some(_)))).count();
+    if hidden > 0 {
+        return Err(format!(
+            "{} has {} rbxport doesn't show (not downloaded, or Apple Music songs not in your library), so it can't be reordered here. Reorder it in Music.",
+            p.name,
+            count(hidden as u64, "song", "songs"),
+        ));
+    }
+    let shown = match expected.first() {
+        Some(Expected::Playlist { count, .. }) => *count,
+        _ => return Err("The edit did not say what it was shown. Try again.".into()),
+    };
+    let perm: Vec<usize> = order.iter().map(|e| e.position as usize).collect();
+    if order.is_empty() || perm.len() as u64 != shown || !crate::music_reorder::is_permutation(&perm) {
+        return Err("The reorder did not name every entry of the playlist once. Try again.".into());
+    }
+    if order.iter().map(|e| e.track).eq(p.items.iter().copied()) {
+        return Err("Nothing to reorder.".into());
+    }
+    if *purpose == Purpose::Window && !crate::music_reorder::lift_and_insert(&perm) {
+        return Err("Show the playlist in Music's order and drag again.".into());
+    }
+    Ok(())
+}
+
+/// What a Reorder or an Arrange does to a playlist holding the tracks
+/// `live`: the tracks it appends, then its range moves, simulated to the
+/// end, which must be the order meant; anything else is refused here,
+/// before Begin (`reorder-in-music.md` §5).
+struct Arrangement {
+    add: Vec<u64>,
+    moves: Vec<RangeMove>,
+    target: Vec<u64>,
+}
+
+use crate::music_reorder::RangeMove;
+
+fn arrangement(edit: &MusicEdit, live: &[u64]) -> Result<Option<Arrangement>, String> {
+    let (start, target, add, perm) = match edit {
+        MusicEdit::Reorder { order, .. } => {
+            if !order.iter().all(|e| live.get(e.position as usize) == Some(&e.track)) {
+                return Err("A track is no longer where it was in Music.".into());
+            }
+            let perm = order.iter().map(|e| e.position as usize).collect();
+            (live.to_vec(), order.iter().map(|e| e.track).collect::<Vec<_>>(), Vec::new(), perm)
+        }
+        MusicEdit::Arrange { target, add, .. } => {
+            let start: Vec<u64> = live.iter().chain(add).copied().collect();
+            let changed = || concat!("It changed in Music since that edit, ", elsewhere!(), ", so it can't be undone.").to_owned();
+            let perm = crate::music_reorder::permutation(&start, target).ok_or_else(changed)?;
+            (start, target.clone(), add.clone(), perm)
+        }
+        _ => return Ok(None),
+    };
+    let moves = crate::music_reorder::plan(&perm).ok_or("rbxport could not plan the reorder.")?;
+    let mut seq = start;
+    for m in &moves {
+        crate::music_reorder::apply(&mut seq, *m);
+    }
+    if seq != target {
+        return Err("rbxport's plan for the reorder does not reach the order meant, so nothing was sent.".into());
+    }
+    Ok(Some(Arrangement { add, moves, target }))
+}
+
 /// The count S8 judges for an edit of a playlist of `total` entries: once
 /// from what the window showed, once from Music's fresh read.
 fn s8_count(edit: &MusicEdit, total: u64) -> u64 {
@@ -1808,9 +1996,34 @@ fn s8_count(edit: &MusicEdit, total: u64) -> u64 {
 fn needs_confirmation(edit: &MusicEdit, count: u64) -> Option<u64> {
     match edit {
         MusicEdit::DeletePlaylist { .. } | MusicEdit::DeleteFolder { .. } => Some(count),
-        MusicEdit::Remove { .. } if count > 0 => Some(count),
+        MusicEdit::Remove { .. } | MusicEdit::Reorder { .. } | MusicEdit::Arrange { .. } if count > 0 => Some(count),
         _ => None,
     }
+}
+
+/// Step 5's count from what the window showed: S8's for a Remove or a
+/// delete; a reorder's range moves, planned from the confirmed view. S5
+/// then reads that same order live (count and order hash), so the plan from
+/// it, step 8's, is this one.
+fn shown_count(edit: &MusicEdit, expected: &[Expected], snapshot: &MusicSnapshot) -> Result<u64, String> {
+    let items = edit.target().and_then(|pid| snapshot.playlists.iter().find(|p| p.id == pid)).map(|p| p.items.as_slice()).unwrap_or_default();
+    let (total, order) = match expected.first() {
+        Some(Expected::Playlist { count, order, .. }) => (*count, order.as_str()),
+        _ => (0, ""),
+    };
+    // The view must show what the edit was asked against first: it lags
+    // Music while an Undo's own edit is still on its way (S5 reads it live).
+    let reorders = matches!(edit, MusicEdit::Reorder { .. } | MusicEdit::Arrange { .. });
+    if reorders && (items.len() as u64 != total || order_hash(items.iter().copied()) != order) {
+        return Err("Music's library doesn't show the playlist as that edit left it. Try again in a moment, or take the edit out if the playlist changed since.".into());
+    }
+    let plan = arrangement(edit, items)?;
+    Ok(plan.map_or_else(|| s8_count(edit, total), |arranged| moves_to_ask(arranged.moves.len())))
+}
+
+/// The moves a reorder asks about first: more than [`REORDER_ASK_ABOVE`].
+fn moves_to_ask(moves: usize) -> u64 {
+    if moves > REORDER_ASK_ABOVE { moves as u64 } else { 0 }
 }
 
 fn confirmation_text(edit: &MusicEdit, n: u64, name: &dyn Fn(u64) -> String) -> String {
@@ -1831,6 +2044,8 @@ fn confirmation_text(edit: &MusicEdit, n: u64, name: &dyn Fn(u64) -> String) -> 
             count(n, "song", "songs"),
             name(*playlist),
         ),
+        MusicEdit::Reorder { playlist, .. } => format!("Reorder {} in Music in {n} steps? Your iPhone may show it in a mixed order for a moment.", name(*playlist)),
+        MusicEdit::Arrange { playlist, .. } => format!("Put {} back in order in Music in {n} steps? Your iPhone may show it in a mixed order for a moment.", name(*playlist)),
         _ => String::new(),
     }
 }
@@ -1854,7 +2069,7 @@ fn known_for(edit: &MusicEdit, snapshot: &MusicSnapshot, ticked: HashSet<u64>) -
         reads: match edit {
             CreatePlaylist { .. } | CreateFolder { .. } | Move { .. } | Rename { .. } => Reads::Identity,
             DeletePlaylist { .. } | DeleteFolder { .. } => Reads::Delete,
-            MusicEdit::Append { .. } | MusicEdit::Remove { .. } => Reads::Contents,
+            MusicEdit::Append { .. } | MusicEdit::Remove { .. } | MusicEdit::Reorder { .. } | MusicEdit::Arrange { .. } => Reads::Contents,
         },
         ..Known::from_playlists(&snapshot.playlists, ticked)
     }
@@ -1969,6 +2184,9 @@ enum Step {
     /// id is good only for the read it came from, so it is looked up in the
     /// facts of this very event (§12 of `reorder-in-music.md`).
     Remove { position: u32, track: u64 },
+    /// `move (tracks first+1 thru last+1 of P) to end of P`, 0-based. Its
+    /// read-back expects the order before it with that move applied.
+    MoveRange(RangeMove),
     DeleteEmptyPlaylist,
     Make { class: Code, name: String, parent: Option<u64> },
     Rename { folder: bool, name: String },
@@ -1979,7 +2197,8 @@ enum Step {
 /// The events an edit is, in the order they would be sent. A removal goes
 /// from the last entry backwards, so an edit stopped partway is the
 /// playlist's tail and comes back in order.
-fn steps(edit: &MusicEdit, facts: &Facts, ids: &Ids) -> Result<Vec<Step>, String> {
+/// `arranged` is a Reorder's or an Arrange's, planned from these facts.
+fn steps(edit: &MusicEdit, facts: &Facts, ids: &Ids, arranged: Option<&Arrangement>) -> Result<Vec<Step>, String> {
     let entries_of = |pid: u64| ids.entries.get(&pid).ok_or_else(|| "Music has no entries for it".to_owned());
     Ok(match edit {
         MusicEdit::Append { tracks, .. } => tracks.iter().map(|t| Step::Append { track: *t }).collect(),
@@ -2006,7 +2225,20 @@ fn steps(edit: &MusicEdit, facts: &Facts, ids: &Ids) -> Result<Vec<Step>, String
         }
         MusicEdit::Move { into, .. } => vec![Step::MoveInto { folder: *into }],
         MusicEdit::DeleteFolder { .. } => vec![Step::DeleteEmptyFolder],
+        MusicEdit::Reorder { .. } | MusicEdit::Arrange { .. } => arrangement_steps(arranged.ok_or("Nothing to reorder.")?),
     })
+}
+
+/// An arrangement's events: its appends, then its range moves.
+fn arrangement_steps(arranged: &Arrangement) -> Vec<Step> {
+    let appends = arranged.add.iter().map(|track| Step::Append { track: *track });
+    appends.chain(arranged.moves.iter().copied().map(Step::MoveRange)).collect()
+}
+
+/// A range move's 1-based `(i, j)`, as it is sent and probed.
+fn one_based(m: RangeMove) -> (i64, i64) {
+    let at = |i: usize| i64::try_from(i).map_or(i64::MAX, |i| i + 1);
+    (at(m.first), at(m.last))
 }
 
 /// The tracks a chunk starting at `from` would need the ids of.
@@ -2052,6 +2284,10 @@ fn build_event(step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> Op
     Some(match step {
         Step::Append { track } => build::append(facts.library_playlist, *ids.tracks.get(track)?, target_id()?),
         Step::Remove { position, track } => build::remove_entry(target_id()?, entry_id_at(ids, target?, *position, *track)?),
+        Step::MoveRange(m) => {
+            let (i, j) = one_based(*m);
+            build::move_range(target_id()?, i, j)
+        }
         Step::DeleteEmptyPlaylist => build::delete_empty_playlist(target_id()?),
         Step::Make { class, name, parent } => build::make(*class, name, match parent {
             Some(p) => Some(*ids.playlists.get(p)?),
@@ -2139,9 +2375,12 @@ fn events(
                 return refused(next, "Music no longer has something this edit names.".into());
             };
             let (started_at, reads_before) = (env.now(), env.reads());
-            let planned = music_shadow::plan_probing(env.music(), &facts, &ids, &what, &event, &mut seen);
+            let depends = !applied.is_empty() && matches!(step, Step::Remove { .. } | Step::DeleteEmptyPlaylist | Step::Append { .. } | Step::MoveRange(_));
+            // A range move after one not sent would name other tracks by
+            // index: its boundaries are probed only when nothing comes before.
+            let ends = if depends { Vec::new() } else { boundaries(step, &ids, target) };
+            let planned = music_shadow::plan_probing(env.music(), &facts, &ids, &what, &event, &mut seen, &ends);
             let (ms, reads) = (ms_since(env, started_at), env.reads() - reads_before);
-            let depends = !applied.is_empty() && matches!(step, Step::Remove { .. } | Step::DeleteEmptyPlaylist | Step::Append { .. });
             let outcome = if planned.check.is_err() || planned.probes.iter().any(|p| p.outcome() == Outcome::Mismatch) {
                 EventOutcome::Mismatch
             } else if depends {
@@ -2226,9 +2465,38 @@ struct Sending<'a> {
     made: Option<u64>,
     /// The version a hard-rule trip took off, for the end line.
     version_off: Option<MusicVersion>,
+    /// The version an order-only mismatch took off the reorder list.
+    reorder_off: Option<MusicVersion>,
 }
 
-impl Sending<'_> {
+impl<'a> Sending<'a> {
+    fn new(link: &'a mut LinkStore, plain: &'a dyn Fn(u64) -> String, quoted: &'a dyn Fn(u64) -> String, may_delete: Option<u64>) -> Self {
+        Self { link, plain, quoted, may_delete, progress: Progress::default(), entries: None, made: None, version_off: None, reorder_off: None }
+    }
+
+    /// A range move read back in another order than planned: recorded as
+    /// what the edit left, and this version off the reorder list (§6).
+    fn stop_out_of_order(&mut self, env: &dyn Env, step: &Step, target: Option<u64>, before: &Ids, back: &ReadBack, off: OffPlan) -> String {
+        // A move that changed nothing adds no state: the record ends at the
+        // last one that did.
+        if off == OffPlan::OtherOrder {
+            self.verified(step, target, before, back);
+        }
+        if let Some(version) = env.version() {
+            self.link.reorder_passed.retain(|v| *v != version);
+            self.reorder_off = Some(version);
+            if let Err(e) = env.persist(self.link) {
+                tracing::error!(target: "music_link", "a reorder's version could not be taken off: {e}");
+            }
+        }
+        let what = target.map_or_else(|| "the playlist".into(), self.plain);
+        match off {
+            OffPlan::Refused => format!("Music refused to reorder {what}, and nothing changed. Run Check Sending to Music before reordering again."),
+            OffPlan::Ignored => format!("Music did not reorder {what}, and nothing changed. Run Check Sending to Music before reordering again."),
+            OffPlan::OtherOrder => format!("{what} is in another order than planned. Nothing was lost. Run Check Sending to Music, then Undo puts it back."),
+        }
+    }
+
     /// Records an event read back as meant: the target's count for the
     /// shrink detector, and what a Create made, which joins the ticks and
     /// the send set at once and is recorded for undo. Answers the target's
@@ -2250,12 +2518,17 @@ impl Sending<'_> {
         let was = before.entries.get(&pid);
         let progress = &mut self.progress;
         if progress.playlist.is_none() {
-            *progress = Progress { playlist: Some(pid), before: was.map_or(0, Vec::len) as u64, ..Progress::default() };
+            let order: Vec<u64> = was.map(|w| tracks(w).collect()).unwrap_or_default();
+            let states = vec![(order.len() as u64, order_hash(order.iter().copied()))];
+            *progress = Progress { playlist: Some(pid), before: order.len() as u64, order, states, ..Progress::default() };
         }
         progress.after = entries.len() as u64;
+        progress.states.push((entries.len() as u64, order_hash(tracks(&entries))));
         match step {
             Step::Append { .. } => progress.appended += 1,
-            Step::Remove { position, track } => progress.removed.extend(was.and_then(|w| entry_at(w, *position, *track))),
+            Step::Remove { position, track } => {
+                progress.removed.extend(was.and_then(|w| entry_at(w, *position, *track)).map(|(entry, track)| Removal { entry, position: *position, track }));
+            }
             _ => {}
         }
         // The shrink baseline follows the edit, so a start after it is not
@@ -2301,8 +2574,13 @@ struct Progress {
     after: u64,
     /// How many Appends were read back as meant: the target's last entries.
     appended: usize,
-    /// (entry id, track) of each entry removed, in the order sent.
-    removed: Vec<(i64, u64)>,
+    /// Each entry removed, in the order sent.
+    removed: Vec<Removal>,
+    /// The target's tracks before the first event.
+    order: Vec<u64>,
+    /// (count, order hash) of each state the target was read back in,
+    /// the one before the first event first.
+    states: Vec<(u64, String)>,
 }
 
 impl Progress {
@@ -2317,11 +2595,15 @@ struct Baseline {
     library: u64,
     /// A Remove's track, when the library held it: it must still after.
     removed: Option<u64>,
+    /// A range move's ends (its first and last tracks), and those of them
+    /// the library held: those must still be there after.
+    ends: usize,
+    moved: Vec<u64>,
     /// Every playlist's persistent ID, before a Create or a delete.
     pids: Option<HashSet<u64>>,
 }
 
-fn baseline(music: &dyn Music, step: &Step, facts: &Facts, ids: &Ids) -> AppResult<Baseline> {
+fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> AppResult<Baseline> {
     let library = music_shadow::read_library_count(music, facts)?;
     let removed = match step {
         // An entry that was never a library track (an Apple Music song not
@@ -2329,6 +2611,19 @@ fn baseline(music: &dyn Music, step: &Step, facts: &Facts, ids: &Ids) -> AppResu
         Step::Remove { track, .. } if music_shadow::in_library(music, facts, *track)? => Some(*track),
         _ => None,
     };
+    // A range move: its two ends, each a library track (2 reads), must
+    // still be in the library after (`reorder-in-music.md` §5).
+    let (mut ends, mut moved) = (0, Vec::new());
+    if let (Step::MoveRange(m), Some(entries)) = (step, target.and_then(|t| ids.entries.get(&t))) {
+        let mut tracks: Vec<u64> = [m.first, m.last].iter().filter_map(|i| entries.get(*i).map(|(_, t)| *t)).collect();
+        tracks.dedup();
+        ends = tracks.len();
+        for track in tracks {
+            if music_shadow::in_library(music, facts, track)? {
+                moved.push(track);
+            }
+        }
+    }
     let pids = match (step, &ids.tree) {
         (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, Some(tree)) => Some(tree.iter().map(|n| n.pid).collect()),
         (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, None) => {
@@ -2336,7 +2631,7 @@ fn baseline(music: &dyn Music, step: &Step, facts: &Facts, ids: &Ids) -> AppResu
         }
         _ => None,
     };
-    Ok(Baseline { library, removed, pids })
+    Ok(Baseline { library, removed, ends, moved, pids })
 }
 
 /// The hard rule across one sent event (§9.13 item 3.8): the library lost
@@ -2366,6 +2661,13 @@ fn hard_rule(music: &dyn Music, facts: &Facts, base: &Baseline, title: &str) -> 
         Some(Err(e)) => return unread(e),
         Some(Ok(true)) | None => {}
     }
+    for track in &base.moved {
+        match music_shadow::in_library(music, facts, *track) {
+            Ok(true) => {}
+            Ok(false) => return HardRule::Broken { why: "A song is no longer in your library after it was moved within a playlist.".into(), version_off: true },
+            Err(e) => return unread(e),
+        }
+    }
     if after < base.library {
         return HardRule::Broken {
             why: format!("Your library has {} after the event.", count(base.library - after, "track fewer", "tracks fewer")),
@@ -2386,18 +2688,37 @@ struct ReadBack {
     next: Option<(Facts, Ids, Instant)>,
     /// What a Create made.
     made: Option<u64>,
+    /// A range move that did not go as planned but lost nothing: a clean
+    /// stop, with this read as what the edit left (§6).
+    off_plan: Option<OffPlan>,
+}
+
+/// How a range move went otherwise than planned, losing nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffPlan {
+    /// The same entries, in another order than planned.
+    OtherOrder,
+    /// Answered as done, and nothing changed.
+    Ignored,
+    /// Music answered it with an error, and nothing changed.
+    Refused,
 }
 
 impl ReadBack {
     fn failed(applied: Option<bool>, why: String) -> Self {
-        Self { applied, found: Err(why), next: None, made: None }
+        Self { applied, found: Err(why), next: None, made: None, off_plan: None }
+    }
+
+    /// As meant: the read is the next event's facts.
+    fn meant(applied: Option<bool>, found: String, next: (Facts, Ids, Instant)) -> Self {
+        Self { applied, found: Ok(found), next: Some(next), made: None, off_plan: None }
     }
 
     /// A single-event edit's read-back: as meant only when Music `shows` the
     /// edit and answered it without an error.
     fn settle(shows: bool, applied: Option<bool>, found: String, answer_error: Option<String>, made: Option<u64>) -> Self {
         match (shows, answer_error) {
-            (true, None) => Self { applied, found: Ok(found), next: None, made },
+            (true, None) => Self { applied, found: Ok(found), next: None, made, off_plan: None },
             (true, Some(why)) => Self::failed(applied, why),
             (false, _) => Self::failed(applied, format!("Music shows {found}, not the edit.")),
         }
@@ -2500,9 +2821,10 @@ fn read_back(
             let found = format!("{} entries, {} before", now.len(), before.len());
             match problem {
                 Some(why) => ReadBack::failed(applied, why),
-                None => ReadBack { applied, found: Ok(found), next: Some((facts, ids, at)), made: None },
+                None => ReadBack::meant(applied, found, (facts, ids, at)),
             }
         }
+        Step::MoveRange(m) => read_back_move(env, *m, target, ids, answer, answer_error, known),
         Step::Rename { .. } | Step::MoveInto { .. } => {
             let Some(id) = target.and_then(|t| ids.playlists.get(&t)) else { return ReadBack::failed(None, "The edit names no playlist.".into()) };
             let (name, parent) = match music_shadow::read_name_and_parent(music, facts, *id) {
@@ -2569,6 +2891,51 @@ fn read_back(
     }
 }
 
+/// A range move's read-back (§5): the same entries, in the order before
+/// it with the move applied. Music's answer is logged, never trusted: it
+/// answered positional moves as done that it had sent to the end (spikes
+/// R2–R4).
+fn read_back_move(env: &dyn Env, m: RangeMove, target: Option<u64>, ids: &Ids, answer: &AppResult<Desc>, answer_error: Option<String>, known: &Known) -> ReadBack {
+    let music = env.music();
+    let unread = |e: AppError| ReadBack::failed(None, format!("Music could not be read back: {}", e.full_message()));
+    // The order before, as the last read-back proved it, with this move.
+    let Some(pid) = target else { return ReadBack::failed(None, "The edit names no playlist.".into()) };
+    let before: Vec<u64> = ids.entries.get(&pid).map(|e| tracks(e).collect()).unwrap_or_default();
+    let mut meant = before.clone();
+    crate::music_reorder::apply(&mut meant, m);
+    let at = env.now();
+    let (facts, ids) = match music_shadow::read_facts(music, &[pid], &[], known) {
+        Ok(read) => read,
+        Err(e) => return unread(e),
+    };
+    let now: Vec<u64> = ids.entries.get(&pid).map(|e| tracks(e).collect()).unwrap_or_default();
+    let same_entries = crate::music_reorder::permutation(&before, &now).is_some();
+    let applied = if now == meant { Some(true) } else if now == before { Some(false) } else { None };
+    let found = format!("{} entries, order {}", now.len(), order_hash(now.iter().copied()));
+    // Music answered with an error (not a timeout: then it may still
+    // be working) and the playlist is exactly as before: it did
+    // nothing, and a move is a permutation even if it did later.
+    let refused = answer.as_ref().err().is_some_and(crate::music_sender::answered_with_error) && now == before;
+    match (now == meant, same_entries, answer_error) {
+        (_, _, Some(why)) if refused => ReadBack {
+            off_plan: Some(OffPlan::Refused),
+            found: Err(format!("{found}: {why}; the playlist is unchanged")),
+            ..ReadBack::meant(applied, String::new(), (facts, ids, at))
+        },
+        (_, _, Some(why)) => ReadBack::failed(applied, why),
+        (true, _, None) => ReadBack::meant(applied, format!("{found}, as planned"), (facts, ids, at)),
+        (false, true, None) => ReadBack {
+            off_plan: Some(if now == before { OffPlan::Ignored } else { OffPlan::OtherOrder }),
+            found: Err(format!("{found}: the same entries in another order than planned")),
+            ..ReadBack::meant(applied, String::new(), (facts, ids, at))
+        },
+        (false, false, None) => {
+            let why = format!("The playlist has {} after a move within it, {} before, or not the same songs.", count(now.len() as u64, "entry", "entries"), before.len());
+            ReadBack::failed(applied, why)
+        }
+    }
+}
+
 /// Holds every playlist the edit touched (a Create at the top touches none:
 /// the suspension covers it), suspends sending, and saves both at once
 /// (§9.13 item 4c). A hard-rule trip also takes this Music version off the
@@ -2585,6 +2952,19 @@ fn hold_and_suspend(env: &dyn Env, sending: &mut Sending<'_>, edit: &MusicEdit, 
     if let Err(e) = env.persist(link) {
         tracing::error!(target: "music_link", "a hold could not be saved: {e}");
     }
+}
+
+/// A range move's two ends, `track i of P` and `track j of P` (1-based), to
+/// probe beside what the event names (§5). They are never `seen`: after a
+/// move the same index names another track.
+fn boundaries(step: &Step, ids: &Ids, target: Option<u64>) -> Vec<Desc> {
+    let (Step::MoveRange(m), Some(id)) = (step, target.and_then(|t| ids.playlists.get(&t))) else { return Vec::new() };
+    let (i, j) = one_based(*m);
+    let mut ends = vec![build::entry_at_index(*id, i)];
+    if j != i {
+        ends.push(build::entry_at_index(*id, j));
+    }
+    ends
 }
 
 /// How a sending edit's planned event checked out, and why it may not be
@@ -2672,7 +3052,7 @@ fn send_events(
             return halt(sent, "Music no longer has something this edit names.".into());
         };
         let (started_at, reads_before) = (env.now(), env.reads());
-        let planned = music_shadow::plan_probing(env.music(), &facts, &ids, &what, &event, &mut seen);
+        let planned = music_shadow::plan_probing(env.music(), &facts, &ids, &what, &event, &mut seen, &boundaries(step, &ids, target));
         let (outcome, refusal) = judge(&planned);
         let event_n = sent + 1;
         let tracks: Vec<String> = planned.probes.iter().filter_map(|p| p.title().map(str::to_owned)).collect();
@@ -2700,7 +3080,7 @@ fn send_events(
         // hard rule's baseline: a stale read is read again, and checked again.
         let aged = || env.now().saturating_duration_since(read_at) > crate::music_firewall::MAX_FACT_AGE;
         let base = if aged() { None } else {
-            match baseline(env.music(), step, &facts, &ids) {
+            match baseline(env.music(), step, target, &facts, &ids) {
                 Ok(base) => (!aged()).then_some(base),
                 Err(e) => return halt(sent, format!("Music's library could not be counted before the event: {}", e.full_message())),
             }
@@ -2748,8 +3128,22 @@ fn send_events(
             at: rbl_core::time::now(),
             ms: ms_since(env, sent_at),
             removed_in_library: matches!(step, Step::Remove { .. }).then_some(base.removed.is_some()),
+            moved_in_library: matches!(step, Step::MoveRange(_)).then_some(base.moved.len() == base.ends),
         };
         let journalled = run.journal.write(&line);
+        // The same entries in another order than planned: nothing can be
+        // lost, so a clean stop with what Music shows recorded, and the
+        // canary must pass range moves again (§6).
+        if let (HardRule::Kept, Some(off)) = (&rule, back.off_plan) {
+            let mut reason = sending.stop_out_of_order(env, step, target, &ids, &back, off);
+            let done = if off == OffPlan::OtherOrder { sent } else { sent - 1 };
+            env.sent(done, total, sending.progress.expectation(env.now()));
+            if let Err(e) = journalled {
+                reason = format!("{reason} {}", e.full_message());
+            }
+            // A move that changed nothing is not among those done.
+            return EndOutcome::Stopped { at: done + 1, reason };
+        }
         let failed = match (rule, &back.found) {
             (HardRule::Broken { why, version_off }, _) => {
                 let newest = env.newest_backup().map_or_else(String::new, |set| format!(" The newest Music backup is {set}."));
@@ -2785,8 +3179,17 @@ pub enum Recorded {
     /// track) in order: `added` are the ids of its last entries in that read.
     Added { playlist: u64, added: Vec<i64>, entries: Vec<(i64, u64)> },
     /// Entries removed from `playlist`, in the playlist's order, which then
-    /// held `entries`. Undo appends their tracks at the end (Q2).
-    Removed { playlist: u64, removed: Vec<(i64, u64)>, entries: Vec<(i64, u64)> },
+    /// held `entries`; `before` is its whole track sequence before. Undo
+    /// appends their tracks at the end (Q2), or, once
+    /// [`UNDO_REMOVE_IN_PLACE`] is on, puts them back where they were.
+    Removed { playlist: u64, before: Vec<u64>, removed: Vec<Removal>, entries: Vec<(i64, u64)> },
+    /// `playlist` put in another order: `before` its tracks before, then
+    /// it held `entries`; `states` (count, order hash) of every state read
+    /// back as meant, oldest first, for the confirmed view.
+    Reordered { playlist: u64, before: Vec<u64>, entries: Vec<(i64, u64)>, states: Vec<(u64, String)> },
+    /// Tracks put back in `playlist` (an Undo of a Remove): appended, then
+    /// moved, to `inserted` (their places in `entries`, ascending).
+    Restored { playlist: u64, before: Vec<u64>, inserted: Vec<u32>, entries: Vec<(i64, u64)>, states: Vec<(u64, String)> },
     Renamed { id: u64, from: String, to: String },
     /// A playlist moved from one folder into another. A move from the top
     /// level is not recorded: moving back to the top is not undoable yet.
@@ -2796,6 +3199,20 @@ pub enum Recorded {
     /// An undone Create: undoing this makes it again.
     Deleted { id: u64, parent: Option<u64>, name: String, folder: bool },
 }
+
+/// One entry a Remove took out: its id when read, its place in the
+/// playlist's sequence before the Remove (exact: a Remove goes last first),
+/// and its track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Removal {
+    pub entry: i64,
+    pub position: u32,
+    pub track: u64,
+}
+
+/// Whether ⌘Z of a Remove puts the songs back where they were (plan §8),
+/// rather than at the end. Off until the canary checks range moves (R6).
+pub const UNDO_REMOVE_IN_PLACE: bool = false;
 
 /// Why an inverse cannot be built: from a fresh read, Music no longer shows
 /// what the edit left (renamed, moved or deleted since).
@@ -2811,7 +3228,7 @@ impl Recorded {
             }
         };
         match self {
-            Self::Added { playlist, .. } | Self::Removed { playlist, .. } => swap(playlist),
+            Self::Added { playlist, .. } | Self::Removed { playlist, .. } | Self::Reordered { playlist, .. } | Self::Restored { playlist, .. } => swap(playlist),
             Self::Renamed { id, .. } => swap(id),
             Self::Moved { id, from, to } => {
                 swap(id);
@@ -2842,6 +3259,8 @@ impl Recorded {
         match self {
             Self::Added { playlist, .. } => format!("Add to {} (iTunes)", name(*playlist)),
             Self::Removed { playlist, .. } => format!("Remove from {} (iTunes)", name(*playlist)),
+            Self::Reordered { playlist, .. } => format!("Reorder {} (iTunes)", name(*playlist)),
+            Self::Restored { playlist, .. } => format!("Put Back in {} (iTunes)", name(*playlist)),
             Self::Renamed { from, .. } => format!("Rename {from} (iTunes)"),
             Self::Moved { id, .. } => format!("Move {} (iTunes)", name(*id)),
             Self::Created { name, folder: true, .. } | Self::Deleted { name, folder: true, .. } => format!("New Folder {name} (iTunes)"),
@@ -2852,6 +3271,11 @@ impl Recorded {
     /// The edit that undoes this one, with the state Music must hold for it
     /// (§9.3), or why it must wait for iTunesLibrary to show the edit.
     pub fn inverse(&self, snapshot: &MusicSnapshot) -> Result<EditRequest, String> {
+        self.inverse_with(snapshot, UNDO_REMOVE_IN_PLACE)
+    }
+
+    /// [`Self::inverse`], with a Remove undone in place or at the end.
+    fn inverse_with(&self, snapshot: &MusicSnapshot, in_place: bool) -> Result<EditRequest, String> {
         let listed = |id: u64| snapshot.playlists.iter().find(|p| p.id == id);
         let shown = |id: u64| Expected::of(snapshot, Some(id)).ok_or_else(|| NOT_SHOWN_YET.to_owned());
         // What was left after the edit, whatever iTunesLibrary shows yet:
@@ -2877,11 +3301,28 @@ impl Recorded {
                     .map_err(|_| "The playlist is too long.")?;
                 (MusicEdit::Remove { playlist: *playlist, entries: remove }, vec![left_with(*playlist, entries)?], Precondition::Tracks(tracks(entries).collect()))
             }
-            Self::Removed { playlist, removed, entries } => (
-                MusicEdit::Append { playlist: *playlist, tracks: removed.iter().map(|(_, t)| *t).collect() },
+            Self::Removed { playlist, before, removed, entries } => {
+                let add: Vec<u64> = removed.iter().map(|r| r.track).collect();
+                let edit = if in_place {
+                    MusicEdit::Arrange { playlist: *playlist, target: before.clone(), add }
+                } else {
+                    MusicEdit::Append { playlist: *playlist, tracks: add }
+                };
+                (edit, vec![left_with(*playlist, entries)?], Precondition::Tracks(tracks(entries).collect()))
+            }
+            Self::Reordered { playlist, before, entries, .. } => (
+                MusicEdit::Arrange { playlist: *playlist, target: before.clone(), add: Vec::new() },
                 vec![left_with(*playlist, entries)?],
                 Precondition::Tracks(tracks(entries).collect()),
             ),
+            Self::Restored { playlist, inserted, entries, .. } => {
+                let remove = inserted
+                    .iter()
+                    .map(|&position| entries.get(position as usize).map(|(_, track)| Entry { position, track: *track }))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("The entries put back are not where they were.")?;
+                (MusicEdit::Remove { playlist: *playlist, entries: remove }, vec![left_with(*playlist, entries)?], Precondition::Tracks(tracks(entries).collect()))
+            }
             Self::Renamed { id, from, to } => {
                 if listed(*id).is_none_or(|p| !same_name(&p.name, to)) {
                     return Err(NOT_SHOWN_YET.into());
@@ -2934,7 +3375,7 @@ impl Recorded {
     pub fn not_shown_yet(&self, snapshot: &MusicSnapshot) -> bool {
         let listed = |id: u64| snapshot.playlists.iter().find(|p| p.id == id);
         match self {
-            Self::Added { playlist, .. } | Self::Removed { playlist, .. } => listed(*playlist).is_none(),
+            Self::Added { playlist, .. } | Self::Removed { playlist, .. } | Self::Reordered { playlist, .. } | Self::Restored { playlist, .. } => listed(*playlist).is_none(),
             Self::Renamed { id, from, .. } => listed(*id).is_some_and(|p| same_name(&p.name, from)),
             Self::Moved { id, from, .. } => listed(*id).is_some_and(|p| p.parent == Some(*from)),
             Self::Created { id, .. } => listed(*id).is_none(),
@@ -2957,9 +3398,25 @@ impl Recorded {
                 }
                 Some(Self::Added { playlist: *playlist, added: last_ids(entries, left)?, entries: entries.clone() })
             }
-            (Self::Removed { playlist, removed, .. }, Self::Added { added, entries, .. }) => {
+            (Self::Removed { playlist, before, removed, .. }, Self::Added { added, entries, .. }) => {
                 let left = removed.get(added.len()..).unwrap_or_default().to_vec();
-                (!left.is_empty()).then(|| Self::Removed { playlist: *playlist, removed: left, entries: entries.clone() })
+                (!left.is_empty()).then(|| Self::Removed { playlist: *playlist, before: before.clone(), removed: left, entries: entries.clone() })
+            }
+            // Put back partway: what was not appended yet is still out, and
+            // the order is not yet the one before.
+            (Self::Removed { playlist, before, removed, .. }, Self::Restored { inserted, entries, .. }) => {
+                let left = removed.get(inserted.len()..).unwrap_or_default().to_vec();
+                (!tracks(entries).eq(before.iter().copied())).then(|| Self::Removed { playlist: *playlist, before: before.clone(), removed: left, entries: entries.clone() })
+            }
+            (Self::Reordered { playlist, before, .. }, Self::Reordered { entries, states, .. }) => {
+                (!tracks(entries).eq(before.iter().copied())).then(|| Self::Reordered { playlist: *playlist, before: before.clone(), entries: entries.clone(), states: states.clone() })
+            }
+            // Its Remove stopped partway: it went last first, so the rest
+            // keep their places.
+            (Self::Restored { playlist, before, inserted, states, .. }, Self::Removed { removed, entries, .. }) => {
+                let gone: HashSet<u32> = removed.iter().map(|r| r.position).collect();
+                let left: Vec<u32> = inserted.iter().copied().filter(|p| !gone.contains(p)).collect();
+                (!left.is_empty()).then(|| Self::Restored { playlist: *playlist, before: before.clone(), inserted: left, entries: entries.clone(), states: states.clone() })
             }
             _ => None,
         }
@@ -3016,6 +3473,9 @@ pub(crate) fn settle(history: &mut crate::state::EditHistory, undo: bool, entry:
             finished(history, done);
             Err(Unsettled::Gone(format!("stopped after {n} of {total}: {reason} The {n} sent are in Music, each checked.")))
         }
+        // Stopped with nothing done (Music refused or ignored its first
+        // move): it stays, to run again.
+        (Verdict::Stopped { reason, .. }, None) => Err(Unsettled::Kept(reason.clone())),
         (Verdict::Refused { reason }, _) if !report.stale => Err(Unsettled::Kept(reason.clone())),
         (Verdict::Refused { reason }, _) => {
             history.take_music(undo, entry.seq);
@@ -3025,6 +3485,8 @@ pub(crate) fn settle(history: &mut crate::state::EditHistory, undo: bool, entry:
             history.take_music(undo, entry.seq);
             Err(Unsettled::Gone(format!("{reason} What it touched is on hold until you check it in Music.")))
         }
+        // More than [`REORDER_ASK_ABOVE`] moves: asked first, and kept.
+        (Verdict::NeedsConfirmation { count, text }, _) => Err(Unsettled::Ask { count: *count, text: text.clone() }),
         _ => {
             history.take_music(undo, entry.seq);
             Err(Unsettled::Gone("Music's answer was not the one meant.".into()))
@@ -3041,6 +3503,9 @@ pub(crate) enum Unsettled {
     Kept(String),
     /// It is off its stack (or what it did not reach is), for this reason.
     Gone(String),
+    /// It needs `count` range moves: the window asks with `text`, then
+    /// runs it again confirmed. It stays on its stack.
+    Ask { count: u64, text: String },
 }
 
 /// What the sent events of `edit` did, `done` of them read back as meant.
@@ -3063,7 +3528,28 @@ fn recorded(edit: &MusicEdit, expected: &[Expected], sending: &Sending<'_>, done
         MusicEdit::Remove { playlist, .. } => {
             // Sent last first: the playlist's order is the reverse.
             let removed = sending.progress.removed.iter().rev().copied().collect();
-            Recorded::Removed { playlist: *playlist, removed, entries: sending.entries.clone()? }
+            Recorded::Removed { playlist: *playlist, before: sending.progress.order.clone(), removed, entries: sending.entries.clone()? }
+        }
+        MusicEdit::Reorder { playlist, .. } | MusicEdit::Arrange { playlist, .. } => {
+            let progress = &sending.progress;
+            let (before, entries, states) = (progress.order.clone(), sending.entries.clone()?, progress.states.clone());
+            let now: Vec<u64> = tracks(&entries).collect();
+            if progress.appended == 0 {
+                // Music refused its only move: nothing to undo.
+                return (now != before).then_some(Recorded::Reordered { playlist: *playlist, before, entries, states });
+            }
+            // Where the appended songs are now, from the last read itself,
+            // not from the plan: a move Music made otherwise would point the
+            // record at other songs. Copies of a track are matched in order,
+            // as the plan matched them.
+            let appended = match edit {
+                MusicEdit::Arrange { add, .. } => add.get(..progress.appended)?,
+                _ => return None,
+            };
+            let start: Vec<u64> = before.iter().chain(appended).copied().collect();
+            let from = crate::music_reorder::permutation(&start, &now)?;
+            let inserted = from.iter().enumerate().filter(|(_, i)| **i >= before.len()).map(|(k, _)| u32::try_from(k).ok()).collect::<Option<_>>()?;
+            Recorded::Restored { playlist: *playlist, before, inserted, entries, states }
         }
         MusicEdit::Rename { id, name } => Recorded::Renamed { id: *id, from: old_name, to: name.trim().to_owned() },
         MusicEdit::Move { id, into } => Recorded::Moved { id: *id, from: old_parent?, to: *into },
@@ -3310,10 +3796,15 @@ pub fn merge_reread(open: &mut Vec<Reread>, applied: &Recorded, at: Instant) {
             }
             open.push(Reread { playlist: *playlist, added, copies, at, passes: 0 });
         }
+        // Put back: its appended entries are read again, as an Append's.
+        Recorded::Restored { playlist, inserted, entries, .. } => {
+            let added: Vec<i64> = inserted.iter().filter_map(|p| entries.get(*p as usize).map(|(e, _)| *e)).collect();
+            merge_reread(open, &Recorded::Added { playlist: *playlist, added, entries: entries.clone() }, at);
+        }
         Recorded::Removed { playlist, removed, .. } => {
             for reread in open.iter_mut().filter(|r| r.playlist == *playlist) {
-                reread.added.retain(|(e, _)| !removed.iter().any(|(r, _)| r == e));
-                for (_, track) in removed {
+                reread.added.retain(|(e, _)| !removed.iter().any(|r| r.entry == *e));
+                for track in removed.iter().map(|r| &r.track) {
                     if let Some(n) = reread.copies.get_mut(track) {
                         *n = n.saturating_sub(1);
                     }
@@ -3961,6 +4452,7 @@ pub mod app {
             Ok(state) => {
                 // A version a hard-rule trip took off stays off, saved or not.
                 store.passed.0.retain(|v| !state.versions_off.contains(v));
+                store.reorder_passed.retain(|v| !state.reorder_off.contains(v));
                 for edit in state.unchecked {
                     tracing::warn!(target: "music_link", request = edit.request, cut_off = edit.cut_off, "an edit was not checked in Music; its playlists are held");
                     let reason = if edit.cut_off { "An edit was cut off before it finished." } else { "An edit's outcome in Music was not the one meant: see the log." };
@@ -4096,7 +4588,7 @@ pub mod app {
                 .with_detail(e.full_message())
         })?;
         for (request, _) in open {
-            let end = JournalLine::End { request, outcome: EndOutcome::CutOff, ended_at: rbl_core::time::now(), ms: 0, reads: 0, version_off: None };
+            let end = JournalLine::End { request, outcome: EndOutcome::CutOff, ended_at: rbl_core::time::now(), ms: 0, reads: 0, version_off: None, reorder_off: None };
             journal.write(&end)?;
         }
         journal.write(&JournalLine::Checked { at: rbl_core::time::now() })?;
@@ -4329,7 +4821,7 @@ pub mod app {
             // kept in between has either settled it or is the one taken.
             // What a Remove left is told from the state S5 checked; the files
             // of tracks the library read lacks, from the drop that added them.
-            let awaited = crate::music_pending::Awaited::of(applied, request.expected.first(), label_now(applied), Instant::now());
+            let awaited = crate::music_pending::Awaited::of(applied, label_now(applied), Instant::now());
             let missing = awaited.tracks_without_files(crate::itunes_link::latest().as_deref());
             let awaited = awaited.with_files(crate::itunes_link::files_for(&missing));
             // Not once the section is off: what it held is let go then.
@@ -4409,9 +4901,18 @@ pub mod app {
         /// Refused, and still the next step: why, for the window to offer
         /// Take Out.
         Kept(String),
+        /// Not run: it needs `count` range moves, asked about first with
+        /// `text`. Still the next step.
+        Ask { count: u64, text: String },
     }
 
-    pub(crate) fn step_music<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, undo: bool, entry: &crate::state::MusicEntry) -> AppResult<Stepped> {
+    pub(crate) fn step_music<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        undo: bool,
+        entry: &crate::state::MusicEntry,
+        confirmed: Option<u64>,
+    ) -> AppResult<Stepped> {
         let _one = EDITING.try_lock().ok_or_else(busy)?;
         let verb = if undo { "undo" } else { "redo" };
         // Another Undo or Redo may have run it while this one waited.
@@ -4439,9 +4940,16 @@ pub mod app {
             return Err(AppError::new(ErrorKind::Conflict, why));
         }
         crate::itunes_link::snapshot()?;
-        let (_, confirmed, snapshot) = crate::itunes_link::confirmed().ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music's library has not been read."))?;
-        let ran = match entry.record.inverse(confirmed.view()) {
-            Ok(request) => Ok(run_one(app, crate::music_backup::root(&state.backup_destination()), &request)?),
+        let (_, view, snapshot) = crate::itunes_link::confirmed().ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music's library has not been read."))?;
+        let ran = match entry.record.inverse(view.view()) {
+            Ok(mut request) => {
+                // The count the person agreed to when asked (a reorder's
+                // moves); an S8 count the inverse confirms itself stays.
+                if request.confirmed.is_none() {
+                    request.confirmed = confirmed.map(|count| super::Confirmation { count });
+                }
+                Ok(run_one(app, crate::music_backup::root(&state.backup_destination()), &request)?)
+            }
             Err(why) => Err(why),
         };
         let may_pass = !crate::itunes_link::watching() || (entry.at.elapsed() < super::EXPECT_FOR && entry.record.not_shown_yet(&snapshot));
@@ -4450,6 +4958,7 @@ pub mod app {
         match super::settle(&mut state.edit_history.lock(), undo, entry, ran) {
             Ok(note) => Ok(Stepped::Done(note)),
             Err(super::Unsettled::Kept(reason)) => Ok(Stepped::Kept(why(reason))),
+            Err(super::Unsettled::Ask { count, text }) => Ok(Stepped::Ask { count, text }),
             Err(super::Unsettled::Gone(reason)) => Err(AppError::new(ErrorKind::Conflict, why(reason))),
         }
     }

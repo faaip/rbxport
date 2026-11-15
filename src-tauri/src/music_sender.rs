@@ -281,11 +281,22 @@ mod native {
             let text = reply.paramDescriptorForKeyword(os(ERROR_TEXT)).and_then(|t| t.stringValue()).map(|s| s.to_string());
             // errAENoSuchObject: what was named does not exist.
             let kind = if number.int32Value() == -1728 { ErrorKind::NotFound } else { ErrorKind::Conflict };
-            return Err(AppError::new(kind, format!("Music refused a {what}."))
+            return Err(AppError::new(kind, format!("{} {what}.", super::REFUSED))
                 .with_detail(format!("error {}{}", number.int32Value(), text.map(|t| format!(": {t}")).unwrap_or_default())));
         }
         Ok(reply.paramDescriptorForKeyword(os(DIRECT)).map_or(Desc::Null, |d| decode(&d)))
     }
+}
+
+/// How an error Music answered begins: Music handled the event and said
+/// no. A send that failed or timed out is worded otherwise, as Music may
+/// still be working on it.
+pub(crate) const REFUSED: &str = "Music refused a";
+
+/// Whether `e` is Music's own answer to an event, not a failed or timed-out
+/// send.
+pub fn answered_with_error(e: &crate::error::AppError) -> bool {
+    e.message.starts_with(REFUSED)
 }
 
 #[cfg(not(target_os = "macos"))]

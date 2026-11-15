@@ -745,6 +745,7 @@ pub fn run() {
             itunes_link::itunes_watch,
             music_link::app::itunes_backup,
             itunes_link::itunes_view_entries,
+            itunes_link::itunes_view_order,
             itunes_link::itunes_match_tracks,
             music_link::app::itunes_link_open,
             music_link::app::itunes_link_state,

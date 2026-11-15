@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::itunes_link::{MusicPlaylist, MusicPlaylistKind, MusicSnapshot};
 use crate::music_firewall::MusicProcess;
-use crate::music_link::{order_hash, same_name, Expected, MusicEdit, Recorded};
+use crate::music_link::{order_hash, same_name, MusicEdit, Recorded};
 
 /// How long an edit may wait for the library before it is let go, with a
 /// line in the log: the shrink detector's window.
@@ -60,6 +60,11 @@ impl<T> Chain<T> {
         Self { states: vec![before, after], seen: 0 }
     }
 
+    /// Through every one of `states`, oldest first: None for fewer than two.
+    fn through(states: Vec<T>) -> Option<Self> {
+        (states.len() >= 2).then_some(Self { states, seen: 0 })
+    }
+
     fn last(&self) -> &T {
         &self.states[self.states.len() - 1]
     }
@@ -78,12 +83,13 @@ impl<T> Chain<T> {
         matches!(self.judge(raw, same), Judged::Waiting(_)) && !same(self.last(), raw)
     }
 
-    /// Goes on from the last state when `before` is it; otherwise starts again.
-    fn then(&mut self, before: T, after: T, same: impl Fn(&T, &T) -> bool) {
-        if same(self.last(), &before) {
-            self.states.push(after);
+    /// Goes on through a newer chain's states from the last state when the
+    /// newer one starts there; otherwise starts again with them.
+    fn then(&mut self, newer: Self, same: impl Fn(&T, &T) -> bool) {
+        if same(self.last(), &newer.states[0]) {
+            self.states.extend(newer.states.into_iter().skip(1));
         } else {
-            *self = Self::new(before, after);
+            *self = newer;
         }
     }
 }
@@ -155,14 +161,8 @@ pub struct Awaited {
 
 impl Parts {
     /// What a sent edit Music read back as meant changed, and its object.
-    /// `before` is the playlist's state the edit was checked against (S5),
-    /// which a Remove's read-back can't give: its removed entries' places.
-    fn of(recorded: &Recorded, before: Option<&Expected>) -> (u64, Self) {
+    fn of(recorded: &Recorded) -> (u64, Self) {
         let none = Self::default();
-        let shape_before = |count_now: usize, more: usize| match before {
-            Some(Expected::Playlist { count, order, .. }) if *count == (count_now + more) as u64 => Some(Shape { count: *count, order: order.clone() }),
-            _ => None,
-        };
         let entries_part = |playlist: u64, entries: &[(i64, u64)], before: Option<Shape>| {
             let after = Shape::of(entries.iter().map(|(_, t)| t));
             let rows = Some(Rows { entries: entries.to_vec(), files: Vec::new() });
@@ -181,7 +181,14 @@ impl Parts {
                 let before = (kept.len() + added.len() == entries.len()).then(|| Shape::of(kept.iter()));
                 entries_part(*playlist, entries, before)
             }
-            Recorded::Removed { playlist, removed, entries } => entries_part(*playlist, entries, shape_before(entries.len(), removed.len())),
+            Recorded::Removed { playlist, before, entries, .. } => entries_part(*playlist, entries, Some(Shape::of(before.iter()))),
+            // Through every state Music read back (§9): one halfway is no
+            // other state.
+            Recorded::Reordered { playlist, states, entries, .. } | Recorded::Restored { playlist, states, entries, .. } => {
+                let shapes = states.iter().map(|(count, order)| Shape { count: *count, order: order.clone() }).collect();
+                let rows = Some(Rows { entries: entries.clone(), files: Vec::new() });
+                (*playlist, Self { entries: Chain::through(shapes), rows, ..none })
+            }
             Recorded::Renamed { id, from, to } => (*id, Self { named: Some(Chain::new(from.clone(), to.clone())), ..none }),
             Recorded::Moved { id, from, to } => (*id, Self { parent: Some(Chain::new(Some(*from), Some(*to))), ..none }),
             Recorded::Created { id, parent, name, folder } | Recorded::Deleted { id, parent, name, folder } => {
@@ -200,13 +207,13 @@ impl Parts {
 
     /// Takes a newer edit's parts on the same object.
     fn then(&mut self, newer: Self) {
+        // Every state of the newer chain is kept: a reorder's middle states
+        // are ones a lagging library read may show.
         fn join<T>(old: &mut Option<Chain<T>>, new: Option<Chain<T>>, same: impl Fn(&T, &T) -> bool) {
             let Some(new) = new else { return };
-            let mut states = new.states.into_iter();
-            let (Some(before), Some(after)) = (states.next(), states.next()) else { return };
             match old {
-                Some(chain) => chain.then(before, after, same),
-                None => *old = Some(Chain::new(before, after)),
+                Some(chain) => chain.then(new, same),
+                None => *old = Some(new),
             }
         }
         join(&mut self.exists, newer.exists, eq);
@@ -235,11 +242,10 @@ impl Parts {
 }
 
 impl Awaited {
-    /// What a sent edit that Music read back as meant leaves waiting, given
-    /// the state it was checked against (S5).
+    /// What a sent edit that Music read back as meant leaves waiting.
     #[must_use]
-    pub fn of(recorded: &Recorded, before: Option<&Expected>, label: String, at: Instant) -> Self {
-        let (object, parts) = Parts::of(recorded, before);
+    pub fn of(recorded: &Recorded, label: String, at: Instant) -> Self {
+        let (object, parts) = Parts::of(recorded);
         Self { object, label, at, process: None, parts }
     }
 
@@ -371,7 +377,7 @@ pub fn settle(pending: &mut Vec<Awaited>, read: Option<&MusicSnapshot>, now: Ins
 #[must_use]
 pub fn object_of(recorded: &Recorded) -> u64 {
     match recorded {
-        Recorded::Added { playlist, .. } | Recorded::Removed { playlist, .. } => *playlist,
+        Recorded::Added { playlist, .. } | Recorded::Removed { playlist, .. } | Recorded::Reordered { playlist, .. } | Recorded::Restored { playlist, .. } => *playlist,
         Recorded::Renamed { id, .. } | Recorded::Moved { id, .. } | Recorded::Created { id, .. } | Recorded::Deleted { id, .. } => *id,
     }
 }
@@ -621,8 +627,8 @@ mod tests {
     fn each_edit_waits_while_the_library_shows_the_state_before_it() {
         let now = Instant::now();
         let mut pending = Vec::new();
-        add(&mut pending, Awaited::of(&created(Some(DJ)), None, "New Playlist".into(), now));
-        add(&mut pending, Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![7, 8], entries: vec![(1, 1), (7, 2), (8, 3)] }, None, "Add".into(), now));
+        add(&mut pending, Awaited::of(&created(Some(DJ)), "New Playlist".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![7, 8], entries: vec![(1, 1), (7, 2), (8, 3)] }, "Add".into(), now));
         let before = read(&[(DJ, None, "DJ", 0), (HOUSE, Some(DJ), "HOUSE", 1)]);
         settle(&mut pending, Some(&before), now);
         assert_eq!(pending.len(), 2, "still the state before");
@@ -636,14 +642,14 @@ mod tests {
     #[test]
     fn something_else_in_the_library_wins_and_a_long_wait_lets_go() {
         let now = Instant::now();
-        let mut pending = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "A".into(), to: "B".into() }, None, "Rename".into(), now)];
+        let mut pending = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "A".into(), to: "B".into() }, "Rename".into(), now)];
         // Renamed again on the phone: neither before nor after; let go.
         settle(&mut pending, Some(&read(&[(HOUSE, None, "C", 0)])), now);
         assert_eq!(pending, []);
-        let mut pending = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: NEW }, None, "Move".into(), now)];
+        let mut pending = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: NEW }, "Move".into(), now)];
         settle(&mut pending, None, now + WAIT_FOR);
         assert_eq!(pending, []);
-        let mut pending = vec![Awaited::of(&Recorded::Deleted { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, None, "Undo".into(), now)];
+        let mut pending = vec![Awaited::of(&Recorded::Deleted { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, "Undo".into(), now)];
         settle(&mut pending, Some(&read(&[(NEW, Some(DJ), "x", 0)])), now);
         assert_eq!(pending.len(), 1, "still listed: waiting");
         settle(&mut pending, Some(&read(&[])), now);
@@ -653,9 +659,9 @@ mod tests {
     #[test]
     fn only_a_delete_or_a_folders_undo_waits_for_the_library() {
         let now = Instant::now();
-        let made = vec![Awaited::of(&created(Some(DJ)), None, "New Playlist stage1 A".into(), now)];
-        let appended = vec![Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![(9, 1)] }, None, "Add".into(), now)];
-        let moved = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: 0x77 }, None, "Move".into(), now)];
+        let made = vec![Awaited::of(&created(Some(DJ)), "New Playlist stage1 A".into(), now)];
+        let appended = vec![Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![(9, 1)] }, "Add".into(), now)];
+        let moved = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: 0x77 }, "Move".into(), now)];
         // Checked against the confirmed view, which S5 reads live: no wait.
         for (pending, edit) in [
             (&made, MusicEdit::Rename { id: NEW, name: "x".into() }),
@@ -679,14 +685,14 @@ mod tests {
         assert!(refusal_for_edit(&made, &MusicEdit::DeleteFolder { id: DJ }, now).is_some(), "something waits in it");
         // A folder's undo waits for the folder and what waits in it, not beside it.
         let folder = Recorded::Created { id: 0x66, parent: Some(DJ), name: "F".into(), folder: true };
-        assert!(refusal_for_step(&[Awaited::of(&folder, None, "New Folder".into(), now)], &folder, None, now).is_some());
-        let inside = vec![Awaited::of(&Recorded::Created { id: 0xC, parent: Some(0x66), name: "C".into(), folder: false }, None, "New C".into(), now)];
+        assert!(refusal_for_step(&[Awaited::of(&folder, "New Folder".into(), now)], &folder, None, now).is_some());
+        let inside = vec![Awaited::of(&Recorded::Created { id: 0xC, parent: Some(0x66), name: "C".into(), folder: false }, "New C".into(), now)];
         assert!(refusal_for_step(&inside, &folder, None, now).is_some());
-        let beside = vec![Awaited::of(&Recorded::Created { id: 0xB, parent: Some(DJ), name: "B".into(), folder: true }, None, "New B".into(), now)];
+        let beside = vec![Awaited::of(&Recorded::Created { id: 0xB, parent: Some(DJ), name: "B".into(), folder: true }, "New B".into(), now)];
         assert!(refusal_for_step(&beside, &folder, None, now).is_none());
         // A just-made playlist the library lists with entries Music has
         // since removed: its undo waits, as the two reads would disagree.
-        let made_one = vec![Awaited::of(&created(Some(DJ)), None, "New".into(), now)];
+        let made_one = vec![Awaited::of(&created(Some(DJ)), "New".into(), now)];
         let stale = read(&[(NEW, Some(DJ), "stage1 A", 2)]);
         assert!(refusal_for_step(&made_one, &created(Some(DJ)), Some(&stale), now).is_some());
         assert!(refusal_for_step(&made_one, &created(Some(DJ)), Some(&read(&[(NEW, Some(DJ), "stage1 A", 0)])), now).is_none());
@@ -700,17 +706,17 @@ mod tests {
         let one = MusicProcess { pid: 7, launched_ms: 1 };
         let again = MusicProcess { pid: 7, launched_ms: 2 };
         let mut pending = vec![
-            Awaited::of(&created(Some(DJ)), None, "New".into(), now).in_process(Some(one)),
-            Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename".into(), now).in_process(Some(one)),
+            Awaited::of(&created(Some(DJ)), "New".into(), now).in_process(Some(one)),
+            Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, "Rename".into(), now).in_process(Some(one)),
         ];
         prune(&mut pending, &|id| id == HOUSE, false, Some(one));
         assert_eq!(pending.iter().map(|a| a.object).collect::<Vec<_>>(), [NEW]);
         prune(&mut pending, &|_| false, false, Some(again));
         assert_eq!(pending, [], "Music was relaunched");
-        let mut pending = vec![Awaited::of(&created(Some(DJ)), None, "New".into(), now)];
+        let mut pending = vec![Awaited::of(&created(Some(DJ)), "New".into(), now)];
         prune(&mut pending, &|_| false, true, None);
         assert_eq!(pending, [], "suspended");
-        let mut pending = vec![Awaited::of(&created(Some(DJ)), None, "New".into(), now)];
+        let mut pending = vec![Awaited::of(&created(Some(DJ)), "New".into(), now)];
         forget(&mut pending, &[NEW]);
         assert_eq!(pending, []);
     }
@@ -719,11 +725,11 @@ mod tests {
     fn what_still_waits_after_the_wait_is_late_unless_it_applies_nothing() {
         let now = Instant::now();
         let raw = read(&[(HOUSE, None, "a", 0)]);
-        let mut pending = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename “a”".into(), now)];
+        let mut pending = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, "Rename “a”".into(), now)];
         assert_eq!(settle(&mut pending, Some(&raw), now + WAIT_FOR), vec!["Rename “a”".to_owned()]);
         // Renamed and renamed back, the library still at the start: nothing late.
-        let mut round = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename".into(), now)];
-        add(&mut round, Awaited::of(&Recorded::Renamed { id: HOUSE, from: "b".into(), to: "a".into() }, None, "Rename back".into(), now));
+        let mut round = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, "Rename".into(), now)];
+        add(&mut round, Awaited::of(&Recorded::Renamed { id: HOUSE, from: "b".into(), to: "a".into() }, "Rename back".into(), now));
         assert_eq!(settle(&mut round, Some(&raw), now + WAIT_FOR), Vec::<String>::new());
         assert_eq!(round, []);
     }
@@ -732,23 +738,43 @@ mod tests {
     fn states_come_from_what_music_read_back_and_what_s5_checked() {
         let now = Instant::now();
         let shape = |tracks: &[u64]| Shape::of(tracks.iter());
-        // A Remove's state before is what S5 checked; one of another count is not trusted.
-        let was = Expected::Playlist { id: HOUSE, name: "HOUSE".into(), parent: None, count: 3, order: order_hash([1, 2, 3]) };
-        let removed = Recorded::Removed { playlist: HOUSE, removed: vec![(4, 1), (5, 2)], entries: vec![(6, 3)] };
-        let chain = Awaited::of(&removed, Some(&was), "Remove".into(), now).parts.entries.unwrap();
+        // A Remove's state before is the sequence it recorded.
+        let removal = |entry, position, track| crate::music_link::Removal { entry, position, track };
+        let removed = Recorded::Removed { playlist: HOUSE, before: vec![1, 2, 3], removed: vec![removal(4, 0, 1), removal(5, 1, 2)], entries: vec![(6, 3)] };
+        let chain = Awaited::of(&removed, "Remove".into(), now).parts.entries.unwrap();
         assert_eq!(chain.states, vec![shape(&[1, 2, 3]), shape(&[3])]);
-        let other = Expected::Playlist { id: HOUSE, name: "HOUSE".into(), parent: None, count: 9, order: "x".into() };
-        assert!(Awaited::of(&removed, Some(&other), "Remove".into(), now).parts.entries.is_none());
         // An Append's is what it holds without the entries just added.
-        let added = Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![(1, 3), (9, 4)] }, None, "Add".into(), now);
+        let added = Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![(1, 3), (9, 4)] }, "Add".into(), now);
         assert_eq!(added.parts.entries.unwrap().states, vec![shape(&[3]), shape(&[3, 4])]);
         assert_eq!(added.parts.rows.unwrap().entries, vec![(1, 3), (9, 4)]);
     }
 
     #[test]
+    fn a_reorder_chained_onto_an_earlier_edit_keeps_its_middle_states() {
+        let now = Instant::now();
+        let shape = |tracks: &[u64]| Shape::of(tracks.iter());
+        let state = |tracks: &[u64]| (tracks.len() as u64, order_hash(tracks.iter().copied()));
+        let mut pending = Vec::new();
+        add(&mut pending, Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![(1, 1), (2, 2), (9, 3)] }, "Add".into(), now));
+        let reordered = Recorded::Reordered {
+            playlist: HOUSE,
+            before: vec![1, 2, 3],
+            entries: vec![(4, 3), (5, 1), (6, 2)],
+            states: vec![state(&[1, 2, 3]), state(&[2, 3, 1]), state(&[3, 1, 2])],
+        };
+        add(&mut pending, Awaited::of(&reordered, "Reorder".into(), now));
+        let chain = pending[0].parts.entries.clone().unwrap();
+        assert_eq!(chain.states, vec![shape(&[1, 2]), shape(&[1, 2, 3]), shape(&[2, 3, 1]), shape(&[3, 1, 2])]);
+        // A read halfway through the reorder is waiting, not something else.
+        assert_eq!(chain.judge(&shape(&[2, 3, 1]), eq), Judged::Waiting(2));
+        assert_eq!(chain.judge(&shape(&[1, 2]), eq), Judged::Waiting(0));
+        assert_eq!(chain.judge(&shape(&[3, 2, 1]), eq), Judged::Other, "an order it never passed through");
+    }
+
+    #[test]
     fn a_chain_waits_at_any_earlier_state_and_a_read_going_backwards_is_something_else() {
         let mut chain = Chain::new("A".to_owned(), "B".to_owned());
-        chain.then("B".into(), "C".into(), same_str);
+        chain.then(Chain::new("B".into(), "C".into()), same_str);
         assert_eq!(chain.judge(&"A".into(), same_str), Judged::Waiting(0));
         assert_eq!(chain.judge(&"B".into(), same_str), Judged::Waiting(1));
         assert_eq!(chain.judge(&"C".into(), same_str), Judged::Shown);
@@ -756,11 +782,11 @@ mod tests {
         chain.seen = 1;
         assert_eq!(chain.judge(&"A".into(), same_str), Judged::Other, "the library went backwards");
         // Not from where it stands: it starts again.
-        chain.then("Q".into(), "R".into(), same_str);
+        chain.then(Chain::new("Q".into(), "R".into()), same_str);
         assert_eq!(chain.states, vec!["Q".to_owned(), "R".to_owned()]);
         // A round trip waiting at its start applies nothing.
         let mut back = Chain::new("A".to_owned(), "B".to_owned());
-        back.then("B".into(), "A".into(), same_str);
+        back.then(Chain::new("B".into(), "A".into()), same_str);
         assert!(!back.applies(&"A".into(), same_str));
         assert!(back.applies(&"B".into(), same_str) || back.judge(&"B".into(), same_str) == Judged::Waiting(1));
     }
@@ -790,14 +816,14 @@ mod tests {
         assert!(Arc::ptr_eq(Confirmed::of(&raw, &[], now).view(), &raw));
         let mut pending = Vec::new();
         // A folder made in DJ, and a playlist made in it: drawn in order.
-        add(&mut pending, Awaited::of(&Recorded::Created { id: 0xF2, parent: Some(DJ), name: "Sets".into(), folder: true }, None, "New Folder".into(), now));
-        add(&mut pending, Awaited::of(&Recorded::Created { id: NEW, parent: Some(0xF2), name: "Opener".into(), folder: false }, None, "New Playlist".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Created { id: 0xF2, parent: Some(DJ), name: "Sets".into(), folder: true }, "New Folder".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Created { id: NEW, parent: Some(0xF2), name: "Opener".into(), folder: false }, "New Playlist".into(), now));
         // Songs added to HOUSE, one Music has a file for only through the drop.
-        let appended = Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![30], entries: vec![(10, 1), (20, 2), (30, 7)] }, None, "Add".into(), now)
+        let appended = Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![30], entries: vec![(10, 1), (20, 2), (30, 7)] }, "Add".into(), now)
             .with_files(vec![(7, PathBuf::from("/m/7.mp3"))]);
         assert_eq!(appended.tracks_without_files(Some(&raw)), vec![7]);
         add(&mut pending, appended);
-        add(&mut pending, Awaited::of(&Recorded::Renamed { id: DJ, from: "DJ".into(), to: "DJs".into() }, None, "Rename".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Renamed { id: DJ, from: "DJ".into(), to: "DJs".into() }, "Rename".into(), now));
         let confirmed = Confirmed::of(&raw, &pending, now);
         let view = confirmed.view();
         let find = |id| view.playlists.iter().find(|p| p.id == id).unwrap();
@@ -834,36 +860,36 @@ mod tests {
         let now = Instant::now();
         let raw = library();
         // HOUSE changed on the phone meanwhile: neither before nor after.
-        let mut pending = vec![Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![30], entries: vec![(10, 5), (30, 7)] }, None, "Add".into(), now)];
+        let mut pending = vec![Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![30], entries: vec![(10, 5), (30, 7)] }, "Add".into(), now)];
         // A playlist made in a folder the raw read doesn't list.
-        add(&mut pending, Awaited::of(&Recorded::Created { id: NEW, parent: Some(0x99), name: "Lost".into(), folder: false }, None, "New".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Created { id: NEW, parent: Some(0x99), name: "Lost".into(), folder: false }, "New".into(), now));
         let confirmed = Confirmed::of(&raw, &pending, now);
         assert!(Arc::ptr_eq(confirmed.view(), &raw));
         assert!(confirmed.marks().is_empty());
         // Past the wait, nothing is drawn either.
-        let late = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "HOUSE".into(), to: "x".into() }, None, "Rename".into(), now)];
+        let late = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "HOUSE".into(), to: "x".into() }, "Rename".into(), now)];
         assert!(Confirmed::of(&raw, &late, now + WAIT_FOR).marks().is_empty());
         // An undone Create still listed is drawn as deleted, where it is.
-        let undone = vec![Awaited::of(&Recorded::Deleted { id: HOUSE, parent: Some(DJ), name: "HOUSE".into(), folder: false }, None, "Undo".into(), now)];
+        let undone = vec![Awaited::of(&Recorded::Deleted { id: HOUSE, parent: Some(DJ), name: "HOUSE".into(), folder: false }, "Undo".into(), now)];
         assert_eq!(Confirmed::of(&raw, &undone, now).marks()[&HOUSE].badge, Badge::Deleted);
         // Made then undone, never listed: nothing drawn.
-        let mut both = vec![Awaited::of(&Recorded::Created { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, None, "New".into(), now)];
-        add(&mut both, Awaited::of(&Recorded::Deleted { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, None, "Undo".into(), now));
+        let mut both = vec![Awaited::of(&Recorded::Created { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, "New".into(), now)];
+        add(&mut both, Awaited::of(&Recorded::Deleted { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, "Undo".into(), now));
         assert!(Confirmed::of(&raw, &both, now).marks().is_empty());
     }
 
     #[test]
     fn an_undone_create_shown_goes_quietly_and_a_playlist_that_vanished_is_something_else() {
         let now = Instant::now();
-        let mut undone = Awaited::of(&Recorded::Deleted { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, None, "Undo".into(), now);
+        let mut undone = Awaited::of(&Recorded::Deleted { id: NEW, parent: Some(DJ), name: "x".into(), folder: false }, "Undo".into(), now);
         assert!(undone.judge(&read(&[])), "shown as meant");
         assert!(undone.parts.is_empty());
-        let mut renamed = Awaited::of(&Recorded::Renamed { id: HOUSE, from: "A".into(), to: "B".into() }, None, "Rename".into(), now);
+        let mut renamed = Awaited::of(&Recorded::Renamed { id: HOUSE, from: "A".into(), to: "B".into() }, "Rename".into(), now);
         assert!(!renamed.judge(&read(&[])), "gone from Music: something else");
         // The rest of what Music read back, each as its part.
-        let moved = Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: NEW }, None, "Move".into(), now);
+        let moved = Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: NEW }, "Move".into(), now);
         assert_eq!(moved.parts.parent.unwrap().states, vec![Some(DJ), Some(NEW)]);
-        let made = Awaited::of(&Recorded::Created { id: NEW, parent: None, name: "F".into(), folder: true }, None, "New".into(), now);
+        let made = Awaited::of(&Recorded::Created { id: NEW, parent: None, name: "F".into(), folder: true }, "New".into(), now);
         assert_eq!(made.parts.exists.unwrap().states, vec![false, true]);
         assert_eq!(made.parts.made, Some(Made { parent: None, name: "F".into(), folder: true }));
     }

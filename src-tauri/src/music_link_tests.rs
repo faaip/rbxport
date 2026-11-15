@@ -1,8 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::cast_possible_wrap, clippy::cast_possible_truncation, reason = "test fixtures with small numbers")]
 
 use super::*;
+use crate::music_link::Removal;
 use crate::music_firewall::code::{
-    ARTIST, CLASS, CLOUD_STATUS, COUNT, DATA, DELETE, DUPLICATE, FORM_ID, FORM_INDEX, FORM_TEST, GENIUS, GET, ID, LIBRARY_PLAYLIST, MAKE,
+    ARTIST, CLASS, CLOUD_STATUS, COUNT, DATA, DELETE, DUPLICATE, FORM_ID, FORM_INDEX, FORM_RANGE, FORM_TEST, GENIUS, GET, ID, LIBRARY_PLAYLIST, MAKE,
     MOVE, NAME, NEW, PERSISTENT_ID, PLAYLIST, PROPERTIES, PROPERTY, SET, SMART, SOURCE, SPECIAL_KIND, TO, TRACK,
 };
 use crate::music_firewall::{CheckedRead, Desc, MusicProcess, ObjectSpecifier};
@@ -75,6 +76,18 @@ enum Fault {
     /// Music quits and opens again right after the change: the read-back
     /// goes to a process that is gone.
     Relaunch,
+    /// A range move lands reversed.
+    Reversed,
+    /// A range move is answered and does nothing.
+    Ignored,
+    /// A range move moves only its first entry.
+    Single,
+    /// A range move drops its last entry.
+    DropsEntry,
+    /// A range move deletes its first track from the library too.
+    MoveDeletesLibraryTrack,
+    /// The event is refused with an error, and nothing changes.
+    Refuses,
 }
 
 /// A Music library in memory, answering the reads rbxport sends the way
@@ -227,7 +240,9 @@ impl Fake {
                 items: p.entries.iter().map(|(_, t)| *t).collect(),
             })
             .collect();
-        MusicSnapshot { playlists, files: HashMap::new() }
+        // Every track has a file here, unless a test says otherwise.
+        let files = self.playlists.borrow().iter().flat_map(|p| p.entries.iter().map(|(_, t)| (*t, Some(PathBuf::from(format!("/m/{t:X}.mp3")))))).collect();
+        MusicSnapshot { playlists, files }
     }
 
     fn answer(&self, event: &AppleEvent) -> AppResult<Desc> {
@@ -283,26 +298,7 @@ impl Fake {
                     other => panic!("every user playlist {other:?}"),
                 })
             }
-            (TRACK, FORM_TEST) => {
-                let wanted = whose_text(of);
-                let Desc::Typed { fields, .. } = &of.key else { panic!() };
-                let by_artist = matches!(&fields[1].1, Desc::Object(p) if p.key == Desc::Type(ARTIST));
-                let tracks = self.tracks.borrow();
-                let matching: Vec<&T> = tracks.iter().filter(|t| if by_artist { t.artist == wanted } else { hex(t.pid) == wanted }).collect();
-                let found: Vec<Desc> = matching
-                    .iter()
-                    .map(|t| match property {
-                        PERSISTENT_ID => hexed(t.pid),
-                        NAME => Desc::Text(format!("track {:X}", t.pid)),
-                        _ => Desc::Int(t.id),
-                    })
-                    .collect();
-                // As Music may: "no such object" for a `whose` that matches none.
-                if found.is_empty() {
-                    return Err(not_found());
-                }
-                list(found)
-            }
+            (TRACK, FORM_TEST) => self.tracks_whose(of, property),
             (TRACK, FORM_INDEX) => {
                 let Desc::Int(id) = spec(&of.container).key else { panic!() };
                 if property == ID && self.swap_copies.get() {
@@ -311,6 +307,9 @@ impl Fake {
                 let p = self.playlist(id).ok_or_else(not_found)?;
                 if p.entries.is_empty() {
                     return Err(not_found());
+                }
+                if let Desc::Int(k) = of.key {
+                    return entry_at_place(&p, k, property);
                 }
                 if property == ID {
                     self.facts_reads.set(self.facts_reads.get() + 1);
@@ -388,6 +387,41 @@ impl Fake {
     }
 }
 
+impl Fake {
+    /// `every track of library playlist whose persistent ID (or artist) is …`.
+    fn tracks_whose(&self, of: &ObjectSpecifier, property: Code) -> AppResult<Desc> {
+        let wanted = whose_text(of);
+        let Desc::Typed { fields, .. } = &of.key else { panic!() };
+        let by_artist = matches!(&fields[1].1, Desc::Object(p) if p.key == Desc::Type(ARTIST));
+        let tracks = self.tracks.borrow();
+        let found: Vec<Desc> = tracks
+            .iter()
+            .filter(|t| if by_artist { t.artist == wanted } else { hex(t.pid) == wanted })
+            .map(|t| match property {
+                PERSISTENT_ID => Desc::Text(hex(t.pid)),
+                NAME => Desc::Text(format!("track {:X}", t.pid)),
+                _ => Desc::Int(t.id),
+            })
+            .collect();
+        // As Music may: "no such object" for a `whose` that matches none.
+        if found.is_empty() {
+            return Err(not_found());
+        }
+        Ok(Desc::List(found))
+    }
+}
+
+/// `track k of P`: one entry, by its place in play order.
+fn entry_at_place(p: &P, k: i64, property: Code) -> AppResult<Desc> {
+    let (_, pid) = usize::try_from(k - 1).ok().and_then(|at| p.entries.get(at).copied()).ok_or_else(not_found)?;
+    match property {
+        PERSISTENT_ID => Ok(Desc::Text(hex(pid))),
+        CLASS => Ok(Desc::Type(*b"cFlT")),
+        NAME => Ok(Desc::Text(format!("track {pid:X}"))),
+        other => panic!("track {other:?}"),
+    }
+}
+
 fn id_of(desc: &Desc) -> i64 {
     match spec(desc).key {
         Desc::Int(id) => id,
@@ -448,6 +482,9 @@ impl Fake {
         if fault == Some(Fault::Timeout { applied: false }) {
             return Err(timeout());
         }
+        if fault == Some(Fault::Refuses) {
+            return Err(AppError::new(ErrorKind::Conflict, format!("{} change.", crate::music_sender::REFUSED)).with_detail("error -1708"));
+        }
         let answer = self.change(event, fault)?;
         if fault == Some(Fault::Relaunch) {
             self.process.set(MusicProcess { pid: 8, launched_ms: 8 });
@@ -465,7 +502,7 @@ impl Fake {
             self.tracks.borrow_mut().retain(|t| t.pid != track_pid(97));
         }
         match fault {
-            Some(Fault::ErrorAfter) => Err(AppError::new(ErrorKind::Conflict, "Music refused a change.").with_detail("error -10000")),
+            Some(Fault::ErrorAfter) => Err(AppError::new(ErrorKind::Conflict, format!("{} change.", crate::music_sender::REFUSED)).with_detail("error -10000")),
             Some(Fault::Timeout { .. }) => Err(timeout()),
             _ => Ok(answer),
         }
@@ -535,6 +572,40 @@ impl Fake {
                 let Some(Desc::Text(name)) = param(DATA) else { panic!() };
                 let id = if fault == Some(Fault::RenameOther) { 102 } else { id_of(&spec(direct.as_ref().unwrap()).container) };
                 self.playlists.borrow_mut().iter_mut().find(|p| p.id == id).ok_or_else(not_found)?.name = name;
+                Ok(Desc::Null)
+            }
+            MOVE if matches!(&direct, Some(Desc::Object(spec)) if spec.form == FORM_RANGE) => {
+                let range = direct.unwrap();
+                let spec = spec(&range);
+                let Desc::Typed { fields, .. } = &spec.key else { panic!() };
+                let bound = |d: &Desc| match self::spec(d).key {
+                    Desc::Int(i) => usize::try_from(i - 1).unwrap(),
+                    ref other => panic!("{other:?}"),
+                };
+                let (first, last) = (bound(&fields[0].1), bound(&fields[1].1));
+                let id = id_of(&spec.container);
+                let mut all = self.playlists.borrow_mut();
+                let p = all.iter_mut().find(|p| p.id == id).ok_or_else(not_found)?;
+                if fault == Some(Fault::Ignored) {
+                    return Ok(Desc::Null);
+                }
+                let last = if fault == Some(Fault::Single) { first } else { last };
+                let mut moved: Vec<(i64, u64)> = p.entries.drain(first..=last).collect();
+                if fault == Some(Fault::Reversed) {
+                    moved.reverse();
+                }
+                if fault == Some(Fault::DropsEntry) {
+                    moved.pop();
+                }
+                if fault == Some(Fault::MoveDeletesLibraryTrack) {
+                    let gone = moved[0].1;
+                    self.tracks.borrow_mut().retain(|t| t.pid != gone);
+                }
+                // Moved entries get new ids (spike R1).
+                for (entry, _) in &mut moved {
+                    *entry = self.new_id();
+                }
+                p.entries.extend(moved);
                 Ok(Desc::Null)
             }
             MOVE => {
@@ -1114,7 +1185,7 @@ fn a_shadow_begin_with_no_end_leaves_nothing_indeterminate() {
 }
 
 fn end(request: &str) -> JournalLine {
-    JournalLine::End { request: request.into(), outcome: EndOutcome::Completed, ended_at: String::new(), ms: 0, reads: 0, version_off: None }
+    JournalLine::End { request: request.into(), outcome: EndOutcome::Completed, ended_at: String::new(), ms: 0, reads: 0, version_off: None, reorder_off: None }
 }
 
 fn begin(env: &TestEnv, request: &str, sends: bool) -> JournalLine {
@@ -1130,6 +1201,7 @@ fn begin(env: &TestEnv, request: &str, sends: bool) -> JournalLine {
         expected: vec![Expected::of(&env.snapshot, Some(HOUSE)).unwrap()],
         state: vec![],
         checks: vec![],
+        plan: None,
     }
 }
 
@@ -1542,7 +1614,7 @@ fn entries_of(env: &TestEnv, id: i64) -> Vec<u64> {
 fn not_sent_for(store: &LinkStore, edit: &MusicEdit) -> Option<String> {
     let env = self::env();
     let version = env.version.clone();
-    not_sent(edit, store, &env.snapshot, version.as_ref(), true, &Purpose::Window, &|id| hex(id)).map(|n| n.reason)
+    not_sent(edit, store, &env.snapshot, version.as_ref(), true, &Purpose::Window, false, &|id| hex(id)).map(|n| n.reason)
 }
 
 #[test]
@@ -1584,7 +1656,7 @@ fn the_send_decision_table() {
     // (iv) The version, (v) the library, (vi) the suspension.
     let env = self::env();
     let edit = append(HOUSE);
-    let decide = |store: &LinkStore, version: Option<MusicVersion>, gate: bool| not_sent(&edit, store, &env.snapshot, version.as_ref(), gate, &Purpose::Window, &|id| hex(id)).map(|n| n.reason);
+    let decide = |store: &LinkStore, version: Option<MusicVersion>, gate: bool| not_sent(&edit, store, &env.snapshot, version.as_ref(), gate, &Purpose::Window, false, &|id| hex(id)).map(|n| n.reason);
     let passed = env.version.clone();
     assert_eq!(decide(&all, passed.clone(), true), None);
     let newer = Some(MusicVersion { music: "1.6".into(), os: "25A1".into() });
@@ -2015,7 +2087,7 @@ fn an_unfinished_or_unreadable_journal_suspends_sending_at_start() {
     // A cut-off edit closed when the person checked Music holds no more.
     let (_dir, journal) = self::journal();
     journal.write(&begin(&env, "cut", true)).unwrap();
-    journal.write(&JournalLine::End { request: "cut".into(), outcome: EndOutcome::CutOff, ended_at: String::new(), ms: 0, reads: 0, version_off: None }).unwrap();
+    journal.write(&JournalLine::End { request: "cut".into(), outcome: EndOutcome::CutOff, ended_at: String::new(), ms: 0, reads: 0, version_off: None, reorder_off: None }).unwrap();
     assert!(!app::suspend_at_start(&mut sending_link(), &journal));
 }
 
@@ -2336,7 +2408,7 @@ fn undo_of_an_append_removes_exactly_the_entries_it_added_and_redo_adds_them_aga
     assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
     // The undo's own record is what Redo undoes: it appends them again.
     let undone = report.applied.unwrap();
-    assert!(matches!(&undone, Recorded::Removed { removed, .. } if removed.iter().map(|(_, t)| *t).eq([track_pid(7), track_pid(2)])));
+    assert!(matches!(&undone, Recorded::Removed { removed, .. } if removed.iter().map(|r| r.track).eq([track_pid(7), track_pid(2)])));
     let (report, _d) = undo(&env, &mut store, &undone);
     assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
     assert_eq!(entries_of(&env, 101), [1, 2, 3, 2, 7, 2].map(track_pid));
@@ -2501,11 +2573,20 @@ fn undo_of_a_partial_edit_takes_back_what_was_applied() {
     assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
     assert_eq!(entries_of(&env, 102), [track_pid(4)]);
     // An undo that itself stops partway leaves the rest to undo.
-    let left = done.left_after(&Recorded::Removed { playlist: DISCO, removed: vec![(8001, track_pid(7))], entries: vec![(2000, track_pid(4)), (8000, track_pid(6))] });
+    let left = done.left_after(&Recorded::Removed {
+        playlist: DISCO,
+        before: [4, 6, 7].map(track_pid).to_vec(),
+        removed: vec![Removal { entry: 8001, position: 2, track: track_pid(7) }],
+        entries: vec![(2000, track_pid(4)), (8000, track_pid(6))],
+    });
     assert_eq!(left, Some(Recorded::Added { playlist: DISCO, added: vec![8000], entries: vec![(2000, track_pid(4)), (8000, track_pid(6))] }));
-    let removed = Recorded::Removed { playlist: DISCO, removed: vec![(1, track_pid(1)), (2, track_pid(2))], entries: vec![] };
+    let gone = |entry, position, t| Removal { entry, position, track: track_pid(t) };
+    let removed = Recorded::Removed { playlist: DISCO, before: [1, 2].map(track_pid).to_vec(), removed: vec![gone(1, 0, 1), gone(2, 1, 2)], entries: vec![] };
     let back_one = Recorded::Added { playlist: DISCO, added: vec![9], entries: vec![(9, track_pid(1))] };
-    assert_eq!(removed.left_after(&back_one), Some(Recorded::Removed { playlist: DISCO, removed: vec![(2, track_pid(2))], entries: vec![(9, track_pid(1))] }));
+    assert_eq!(
+        removed.left_after(&back_one),
+        Some(Recorded::Removed { playlist: DISCO, before: [1, 2].map(track_pid).to_vec(), removed: vec![gone(2, 1, 2)], entries: vec![(9, track_pid(1))] })
+    );
 }
 
 #[test]
@@ -2605,7 +2686,12 @@ fn a_forced_re_read_after_a_truncation_finds_the_entries_icloud_dropped() {
     assert_eq!(reread_due(&open2, &mut |playlist| read_entries(&env2.music, ticked.clone(), playlist)).len(), 1);
     // An undo that removed them takes them out of the re-reads, with their copies.
     let Recorded::Added { added, .. } = &done else { panic!() };
-    let removed = Recorded::Removed { playlist: DISCO, removed: added.iter().zip([6, 7, 8]).map(|(e, t)| (*e, track_pid(t))).collect(), entries: vec![] };
+    let removed = Recorded::Removed {
+        playlist: DISCO,
+        before: Vec::new(),
+        removed: added.iter().zip([6, 7, 8]).zip(1..).map(|((e, t), position)| Removal { entry: *e, position, track: track_pid(t) }).collect(),
+        entries: vec![],
+    };
     merge_reread(&mut open, &removed, Instant::now());
     assert_eq!(open, []);
     // Due at 30 s, then at the end of the shrink window.
@@ -2749,7 +2835,7 @@ fn the_canary_refuses_a_playlist_holding_a_foreign_track() {
 fn the_canary_exception_covers_only_its_own_playlist() {
     let (env, store) = canary_env();
     let version = Some(new_version());
-    let decide = |edit: &MusicEdit, purpose: &Purpose| not_sent(edit, &store, &env.snapshot(), version.as_ref(), true, purpose, &|id| hex(id)).map(|n| n.reason);
+    let decide = |edit: &MusicEdit, purpose: &Purpose| not_sent(edit, &store, &env.snapshot(), version.as_ref(), true, purpose, false, &|id| hex(id)).map(|n| n.reason);
     // The canary's Create in the sandbox needs no switch and no passed version.
     let create = MusicEdit::CreatePlaylist { parent: Some(SANDBOX_DIR), name: CANARY.into() };
     assert_eq!(decide(&create, &Purpose::Canary), None);
@@ -2761,7 +2847,7 @@ fn the_canary_exception_covers_only_its_own_playlist() {
     // A suspension still stops it.
     let mut suspended = store.clone();
     suspended.hold([], hex, "r");
-    assert!(not_sent(&create, &suspended, &env.snapshot(), version.as_ref(), true, &Purpose::Canary, &|id| hex(id)).unwrap().reason.contains("suspended"));
+    assert!(not_sent(&create, &suspended, &env.snapshot(), version.as_ref(), true, &Purpose::Canary, false, &|id| hex(id)).unwrap().reason.contains("suspended"));
 }
 
 // ---------------------------------------------------------------- the journal and the version (round-2 notes)
@@ -3052,9 +3138,9 @@ fn an_edit_merged_back_makes_a_shrink_hold_a_sent_edits_and_never_the_reverse() 
 
 impl TestEnv {
     /// Keeps what an edit Music read back as meant left, as `run_one` does.
-    fn confirm(&self, report: &Report, request: &EditRequest) {
+    fn confirm(&self, report: &Report) {
         let applied = report.applied.as_ref().expect("an edit that was sent");
-        let awaited = crate::music_pending::Awaited::of(applied, request.expected.first(), "edit".into(), self.now());
+        let awaited = crate::music_pending::Awaited::of(applied, "edit".into(), self.now());
         crate::music_pending::add(&mut self.pending.borrow_mut(), awaited);
     }
 
@@ -3089,7 +3175,7 @@ fn a_playlist_just_made_takes_songs_and_two_renames_before_the_library_lists_it(
     let made = env.ask(MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Opener".into() });
     let report = send_request(&env, &mut store, &made);
     assert_eq!(report.verdict, Verdict::Sent { events: 1 });
-    env.confirm(&report, &made);
+    env.confirm(&report);
     let id = *store.created.last().unwrap();
     assert!(!env.snapshot().playlists.iter().any(|p| p.id == id), "the library doesn't list it yet");
     // Songs dragged onto it, twice, then renamed twice: each checked against
@@ -3098,13 +3184,13 @@ fn a_playlist_just_made_takes_songs_and_two_renames_before_the_library_lists_it(
         let add = env.ask(MusicEdit::Append { playlist: id, tracks });
         let report = send_request(&env, &mut store, &add);
         assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
-        env.confirm(&report, &add);
+        env.confirm(&report);
     }
     for name in ["Opener B", "Opener C"] {
         let rename = env.ask(MusicEdit::Rename { id, name: name.into() });
         let report = send_request(&env, &mut store, &rename);
         assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
-        env.confirm(&report, &rename);
+        env.confirm(&report);
     }
     let live = env.music.playlists.borrow().iter().find(|p| p.pid == id).map(|p| (p.name.clone(), p.entries.iter().map(|(_, t)| *t).collect::<Vec<_>>())).unwrap();
     assert_eq!(live, ("Opener C".to_owned(), vec![track_pid(1), track_pid(3), track_pid(4)]));
@@ -3119,7 +3205,7 @@ fn undoing_a_just_made_playlist_deletes_it_at_once_and_a_stale_view_is_refused()
     let mut store = sending_link();
     let made = env.ask(MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Oops".into() });
     let report = send_request(&env, &mut store, &made);
-    env.confirm(&report, &made);
+    env.confirm(&report);
     let id = *store.created.last().unwrap();
     // ⌘Z before the library lists it (the user's choice): the one empty delete.
     let undo = report.applied.as_ref().unwrap().inverse(&env.view()).unwrap();
@@ -3132,7 +3218,7 @@ fn undoing_a_just_made_playlist_deletes_it_at_once_and_a_stale_view_is_refused()
     let mut store = sending_link();
     let rename = env.ask(MusicEdit::Rename { id: DISCO, name: "Disco B".into() });
     let report = send_request(&env, &mut store, &rename);
-    env.confirm(&report, &rename);
+    env.confirm(&report);
     env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == DISCO).unwrap().name = "From the phone".into();
     let sends = env.music.sends.get();
     let again = env.ask(MusicEdit::Rename { id: DISCO, name: "Disco C".into() });
@@ -3147,21 +3233,21 @@ fn undo_redo_and_undo_of_a_just_made_playlist_and_an_appends_undo_go_ahead_befor
     let mut store = sending_link();
     let made = env.ask(MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Opener".into() });
     let report = send_request(&env, &mut store, &made);
-    env.confirm(&report, &made);
+    env.confirm(&report);
     let mut record = report.applied.clone().unwrap();
     // ⌘Z, ⇧⌘Z, ⌘Z, each built from what Music confirmed, each sent.
     for _ in 0..3 {
         let step = record.inverse(&env.view()).unwrap();
         let report = send_request(&env, &mut store, &step);
         assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
-        env.confirm(&report, &step);
+        env.confirm(&report);
         record = report.applied.clone().unwrap();
     }
     assert!(!env.music.playlists.borrow().iter().any(|p| p.name == "Opener"), "made, undone, redone and undone");
     // Songs added to HOUSE, then undone before the library shows them.
     let add = env.ask(MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(5), track_pid(6)] });
     let report = send_request(&env, &mut store, &add);
-    env.confirm(&report, &add);
+    env.confirm(&report);
     let before = env.snapshot().playlists.iter().find(|p| p.id == HOUSE).unwrap().items.clone();
     let undo = report.applied.as_ref().unwrap().inverse(&env.view()).unwrap();
     let report = send_request(&env, &mut store, &undo);
@@ -3236,7 +3322,7 @@ fn removes_appends_and_their_undo_and_redo_pass_while_music_swaps_the_ids_of_cop
     let entries = [(0, 1), (1, 2), (3, 2)].map(|(position, t)| Entry { position, track: track_pid(t) }).to_vec();
     let done = sent(&env, &mut store, MusicEdit::Remove { playlist: HOUSE, entries });
     assert_eq!(entries_of(&env, 101), [track_pid(3)]);
-    assert!(matches!(&done, Recorded::Removed { removed, .. } if removed.iter().map(|(_, t)| *t).eq([1, 2, 2].map(track_pid))), "{done:?}");
+    assert!(matches!(&done, Recorded::Removed { removed, .. } if removed.iter().map(|r| r.track).eq([1, 2, 2].map(track_pid))), "{done:?}");
     let (report, _d) = undo(&env, &mut store, &done);
     assert_eq!(report.verdict, Verdict::Sent { events: 3 }, "{report:?}");
     assert_eq!(entries_of(&env, 101), [3, 1, 2, 2].map(track_pid));
@@ -3374,4 +3460,531 @@ fn a_remove_that_takes_the_adjacent_copy_of_its_track_leaves_the_same_playlist_a
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Remove { playlist: LOOSE, entries: vec![Entry { position: 0, track: track_pid(5) }] });
     assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
     assert_eq!(env.music.playlist(104).unwrap().entries, [(3000, track_pid(5))], "the other copy went");
+}
+
+// ---------------------------------------------------------------- R4: reorder by range moves
+
+/// Loose holds eight different songs, 1 to 8: position p holds song p + 1.
+fn crate_env() -> TestEnv {
+    let mut music = library();
+    music.playlists.get_mut()[4].entries = (1..=8).map(|n| (3000 + n as i64, track_pid(n))).collect();
+    env_with(music)
+}
+
+/// Sending on, with range moves passed for this version too.
+fn reorder_link(env: &TestEnv) -> LinkStore {
+    LinkStore { reorder_passed: env.version.clone().into_iter().collect(), ..sending_link() }
+}
+
+/// The order after lifting Loose's songs at `lifted` (0-based positions)
+/// and putting them down before the `at`-th of the rest.
+fn drag(lifted: &[u32], at: usize) -> Vec<Entry> {
+    let mut rest: Vec<u32> = (0..8).filter(|p| !lifted.contains(p)).collect();
+    let at = at.min(rest.len());
+    rest.splice(at..at, lifted.iter().copied());
+    rest.into_iter().map(|position| Entry { position, track: track_pid(u64::from(position) + 1) }).collect()
+}
+
+fn songs(order: &[Entry]) -> Vec<u64> {
+    order.iter().map(|e| e.track).collect()
+}
+
+fn reorder(order: Vec<Entry>) -> MusicEdit {
+    MusicEdit::Reorder { playlist: LOOSE, order }
+}
+
+/// A Sent line's applied, read-back and moved-in-library.
+type SentLine = (Option<bool>, Result<String, String>, Option<bool>);
+
+fn sent_lines(journal: &Journal) -> Vec<SentLine> {
+    lines(journal).into_iter().filter_map(|l| match l {
+        JournalLine::Sent { applied, read_back, moved_in_library, .. } => Some((applied, read_back, moved_in_library)),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn drags_of_every_shape_are_sent_as_range_moves_within_their_bound() {
+    // (lifted, put down before the at-th of the rest, events)
+    let cases: [(&[u32], usize, usize); 7] = [
+        (&[5], 1, 2),        // up
+        (&[1], 5, 2),        // down
+        (&[6], 0, 2),        // to the top
+        (&[2], 7, 1),        // to the bottom
+        (&[3, 4, 5], 1, 2),  // a block up
+        (&[1, 4, 6], 7, 3),  // a scattered selection to the bottom: k runs on one side
+        (&[0, 7], 3, 3),     // both ends into the middle
+    ];
+    for (lifted, at, events) in cases {
+        let env = crate_env();
+        let mut store = reorder_link(&env);
+        let order = drag(lifted, at);
+        let (report, _dir, journal) = send(&env, &mut store, reorder(order.clone()));
+        assert_eq!(report.verdict, Verdict::Sent { events }, "{lifted:?} at {at}: {report:?}");
+        assert_eq!(entries_of(&env, 104), songs(&order));
+        // Each read back as planned, both ends library tracks.
+        let sent = sent_lines(&journal);
+        assert_eq!(sent.len(), events);
+        assert!(sent.iter().all(|(applied, back, moved)| *applied == Some(true) && back.as_ref().is_ok_and(|b| b.ends_with("as planned")) && *moved == Some(true)), "{sent:?}");
+        // The plan is journalled; the record has every state, and the
+        // shrink detector expects the count unchanged.
+        let plan = lines(&journal).into_iter().find_map(|l| match l {
+            JournalLine::Begin { plan, .. } => plan,
+            _ => None,
+        });
+        assert_eq!(plan.map(|p| (p.moves.len(), p.target)), Some((events, songs(&order))));
+        let Some(Recorded::Reordered { before, states, .. }) = &report.applied else { panic!("{:?}", report.applied) };
+        assert_eq!(*before, (1..=8).map(track_pid).collect::<Vec<_>>());
+        assert_eq!(states.len(), events + 1);
+        let expect = env.progress.borrow().last().unwrap().2.clone().unwrap();
+        assert_eq!((expect.before, expect.after), (8, 8));
+        assert!(store.holds.is_empty() && store.suspended.is_none());
+    }
+}
+
+#[test]
+fn the_second_copy_of_a_duplicate_moves_alone() {
+    // HOUSE is 1, 2, 3, 2: the second 2 to the top.
+    let env = self::env();
+    let mut store = reorder_link(&env);
+    let order = [3, 0, 1, 2].map(|position| Entry { position, track: track_pid([1, 2, 3, 2][position as usize]) }).to_vec();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Reorder { playlist: HOUSE, order });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    // The first copy of 2 now sits second, as a move of the second copy leaves it.
+    assert_eq!(entries_of(&env, 101), [2, 1, 2, 3].map(track_pid));
+}
+
+#[test]
+fn a_reorder_music_answers_in_another_order_is_a_clean_stop_that_takes_back_only_range_moves() {
+    for fault in [Fault::Reversed, Fault::Ignored, Fault::Single] {
+        let env = faulty_crate(fault, 1);
+        let mut store = reorder_link(&env);
+        let (report, _dir, journal) = send(&env, &mut store, reorder(drag(&[2, 3], 0)));
+        let done = usize::from(fault != Fault::Ignored);
+        let Verdict::Stopped { done: d, by_you: false, reason, .. } = &report.verdict else { panic!("{fault:?}: {report:?}") };
+        assert_eq!(*d, done, "{fault:?}");
+        let said = if fault == Fault::Ignored { "did not reorder" } else { "another order than planned" };
+        assert!(reason.contains(said), "{reason}");
+        // Nothing held or suspended; range moves need the check again.
+        assert!(store.holds.is_empty() && store.suspended.is_none(), "{fault:?}");
+        assert_eq!((store.reorder_passed.as_slice(), &store.passed), (&[][..], &Passed::default()), "{fault:?}");
+        assert!(matches!(lines(&journal).last(), Some(JournalLine::End { reorder_off: Some(_), .. })));
+        // What Music shows is recorded, so Undo puts the order back; a move
+        // Music ignored changed nothing, so there is nothing to undo.
+        match (&report.applied, fault) {
+            (None, Fault::Ignored) => {}
+            (Some(Recorded::Reordered { entries, .. }), _) => assert_eq!(tracks(entries).collect::<Vec<_>>(), entries_of(&env, 104)),
+            (other, _) => panic!("{fault:?}: {other:?}"),
+        }
+    }
+}
+
+/// `crate_env`, with a fault on send `at`.
+fn faulty_crate(fault: Fault, at: usize) -> TestEnv {
+    let env = crate_env();
+    env.music.fault.set(Some((at, fault)));
+    env
+}
+
+#[test]
+fn a_reorder_that_loses_an_entry_or_a_library_track_holds_and_suspends() {
+    for (fault, version_off) in [(Fault::DropsEntry, false), (Fault::MoveDeletesLibraryTrack, true), (Fault::ErrorAfter, false), (Fault::Timeout { applied: true }, false)] {
+        let env = faulty_crate(fault, 1);
+        let mut store = reorder_link(&env);
+        let (report, _dir, journal) = send(&env, &mut store, reorder(drag(&[2, 3], 0)));
+        let reason = assert_indeterminate(&env, &report, &store, &[LOOSE], 1);
+        assert_eq!(store.passed.0.is_empty(), version_off, "{fault:?}: {reason}");
+        if version_off {
+            assert!(reason.contains("no longer in your library"), "{reason}");
+            assert!(matches!(lines(&journal).last(), Some(JournalLine::End { version_off: Some(_), .. })));
+        }
+    }
+}
+
+#[test]
+fn an_iphone_reorder_between_events_is_a_clean_stop_with_the_part_done_recorded() {
+    let mut env = crate_env();
+    env.between = Some((1, Box::new(|music: &Fake| {
+        music.clock.set(music.clock.get() + Duration::from_secs(10));
+        music.playlists.borrow_mut()[4].entries.swap(0, 1);
+    })));
+    let mut store = reorder_link(&env);
+    let (report, _dir, _j) = send(&env, &mut store, reorder(drag(&[6], 0)));
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, total: 2, by_you: false, reason } if reason.contains("changed in Music during the edit")), "{report:?}");
+    assert!(store.holds.is_empty() && store.suspended.is_none() && !store.reorder_passed.is_empty());
+    assert!(matches!(&report.applied, Some(Recorded::Reordered { states, .. }) if states.len() == 2));
+}
+
+#[test]
+fn hidden_entries_a_sorted_order_and_a_reorder_that_changes_nothing_are_refused_before_begin() {
+    // A song with no file here.
+    let env = crate_env();
+    let mut snapshot = (*env.snapshot).clone();
+    snapshot.files.insert(track_pid(3), None);
+    let env = TestEnv { snapshot: Arc::new(snapshot), ..env };
+    let (report, _dir, journal) = send(&env, &mut reorder_link(&env), reorder(drag(&[5], 0)));
+    assert!(refused(&report).contains("Loose has 1 song rbxport doesn't show"), "{report:?}");
+    assert!(nothing_begun(&journal));
+    // A sorted view: reversed is no single drag.
+    let env = crate_env();
+    let reversed: Vec<Entry> = (0..8).rev().map(|position| Entry { position, track: track_pid(u64::from(position) + 1) }).collect();
+    let (report, _dir, _j) = send(&env, &mut reorder_link(&env), reorder(reversed.clone()));
+    assert!(refused(&report).contains("Show the playlist in Music's order"), "{report:?}");
+    // The same order of songs: two copies swapped, or nothing moved.
+    let env = self::env();
+    let swapped = [0, 3, 2, 1].map(|position| Entry { position, track: track_pid([1, 2, 3, 2][position as usize]) }).to_vec();
+    let (report, _dir, _j) = send(&env, &mut reorder_link(&env), MusicEdit::Reorder { playlist: HOUSE, order: swapped });
+    assert_eq!(refused(&report), "Nothing to reorder.");
+    // An order missing an entry, or naming one twice.
+    let env = crate_env();
+    let mut short = drag(&[5], 0);
+    short.pop();
+    assert!(refused(&send(&env, &mut reorder_link(&env), reorder(short)).0).contains("every entry"));
+    let mut twice = drag(&[5], 0);
+    twice[1] = twice[0];
+    assert!(refused(&send(&env, &mut reorder_link(&env), reorder(twice)).0).contains("every entry"));
+    // A track no longer where the window saw it (by S5's own read).
+    let env = crate_env();
+    let mut wrong = drag(&[5], 0);
+    wrong[0].track = track_pid(9);
+    assert!(refused(&send(&env, &mut reorder_link(&env), reorder(wrong)).0).contains("no longer where it was"));
+    assert_eq!(env.music.sends.get(), 0);
+    // From the window, an Arrange is never asked for.
+    let env = crate_env();
+    let arrange = MusicEdit::Arrange { playlist: LOOSE, target: (1..=8).rev().map(track_pid).collect(), add: vec![] };
+    assert!(refused(&send(&env, &mut reorder_link(&env), arrange).0).contains("Only Undo and Redo"));
+}
+
+#[test]
+fn more_than_ten_moves_asks_first_and_appends_never_count() {
+    // Big's first twelve entries reversed: eleven moves.
+    let env = self::env();
+    let big: Vec<u64> = (1..=60).map(|n| track_pid(n % 5 + 1)).collect();
+    let order: Vec<Entry> = (0..12).rev().chain(12..60).map(|position| Entry { position, track: big[position as usize] }).collect();
+    let mut store = reorder_link(&env);
+    // An Undo's Arrange may order anything; from the window this is no drag.
+    let ask = |env: &TestEnv, store: &mut LinkStore, edit: MusicEdit, confirmed: Option<u64>| {
+        let mut request = request(env, edit);
+        request.purpose = Purpose::Undo(Precondition::Tracks(big.clone()));
+        request.confirmed = confirmed.map(|count| Confirmation { count });
+        let (_d, journal) = self::journal();
+        run(env, store, &journal, &request)
+    };
+    let eleven = MusicEdit::Arrange { playlist: BIG, target: songs(&order), add: vec![] };
+    let report = ask(&env, &mut store, eleven.clone(), None);
+    match &report.verdict {
+        Verdict::NeedsConfirmation { count: 11, text } => assert!(text.starts_with("Put \"Big\" back in order in Music in 11 steps?"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.music.reads.get(), 0, "asked before Music is read");
+    assert_eq!(ask(&env, &mut store, eleven, Some(11)).verdict, Verdict::Sent { events: 11 });
+    // Exactly ten moves after three appends: not asked.
+    let env = self::env();
+    let add = [7, 8, 9].map(track_pid).to_vec();
+    let start: Vec<u64> = big.iter().chain(&add).copied().collect();
+    let moves = |target: &[u64]| crate::music_reorder::plan(&crate::music_reorder::permutation(&start, target).unwrap()).unwrap().len();
+    let order = (2..40)
+        .map(|k| add.iter().copied().chain((0..k).rev().chain(k..60).map(|p| big[p])).collect::<Vec<u64>>())
+        .find(|target| moves(target) == 10)
+        .expect("an order ten moves away");
+    let ten = MusicEdit::Arrange { playlist: BIG, target: order.clone(), add };
+    let report = ask(&env, &mut reorder_link(&env), ten, None);
+    assert_eq!(report.verdict, Verdict::Sent { events: 3 + 10 }, "{report:?}");
+    assert_eq!(entries_of(&env, 106), order);
+}
+
+#[test]
+fn in_shadow_a_reorder_is_checked_and_only_its_first_move_probes_its_ends() {
+    let env = crate_env();
+    let (_dir, journal) = journal();
+    let report = run(&env, &mut link(), &journal, &request(&env, reorder(drag(&[6], 0))));
+    assert!(sound(&report), "{report:?}");
+    assert_eq!(report.events.len(), 2);
+    // Event 1 probes both ends of its range; event 2, after one not sent, none.
+    assert_eq!(report.events[0].tracks.len(), 2, "{:?}", report.events[0]);
+    assert_eq!(report.events[1].outcome, EventOutcome::DependsOnEarlier);
+    assert_eq!(report.events[1].tracks, Vec::<String>::new());
+    assert_eq!(env.music.sends.get(), 0);
+}
+
+#[test]
+fn a_reorder_needs_the_check_to_cover_range_moves_and_sends_nothing_until_then() {
+    let env = crate_env();
+    let (report, _dir, _j) = send(&env, &mut sending_link(), reorder(drag(&[6], 0)));
+    assert!(matches!(&report.verdict, Verdict::Checked { not_sent, check_first: true, .. } if not_sent.contains("covers reordering")), "{report:?}");
+    assert_eq!(env.music.sends.get(), 0);
+    // Adding songs needs no such pass.
+    let (report, _dir, _j) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: LOOSE, tracks: vec![track_pid(9)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    // A store saved before reordering existed loads with none passed.
+    let old: LinkStore = serde_json::from_str(r#"{"mode":"shadow","ticks":[]}"#).unwrap();
+    assert_eq!(old.reorder_passed, []);
+}
+
+// ---------------------------------------------------------------- R5: Arrange, the inverses, Restored
+
+#[test]
+fn undo_of_a_reorder_puts_the_order_back_and_redo_does_it_again() {
+    let env = crate_env();
+    let mut store = reorder_link(&env);
+    let order = drag(&[6], 1);
+    let done = sent(&env, &mut store, reorder(order.clone()));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 104), (1..=8).map(track_pid).collect::<Vec<_>>());
+    let undone = report.applied.unwrap();
+    assert!(matches!(&undone, Recorded::Reordered { before, .. } if *before == songs(&order)), "{undone:?}");
+    let (report, _d) = undo(&env, &mut store, &undone);
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert_eq!(entries_of(&env, 104), songs(&order));
+    // An undo of a reorder needs range moves passed too.
+    let env = crate_env();
+    let done = sent(&env, &mut reorder_link(&env), reorder(drag(&[6], 1)));
+    let (report, _d) = undo(&env, &mut sending_link(), &done);
+    assert!(refused(&report).contains("covers reordering") && !report.stale, "{report:?}");
+}
+
+#[test]
+fn an_undo_of_many_moves_asks_and_stays_on_its_stack_then_runs_confirmed() {
+    // Big's first twelve reversed takes eleven moves either way.
+    let env = self::env();
+    let mut store = reorder_link(&env);
+    let big: Vec<u64> = (1..=60).map(|n| track_pid(n % 5 + 1)).collect();
+    let order: Vec<Entry> = (0..12).rev().chain(12..60).map(|position| Entry { position, track: big[position as usize] }).collect();
+    let done = Recorded::Reordered { playlist: BIG, before: songs(&order), entries: (0..60).map(|p| (4000 + p as i64, big[p])).collect(), states: vec![] };
+    let (mut history, entry) = history_with(done.clone());
+    let (report, _d) = undo(&env, &mut store, &done);
+    let asked = settle(&mut history, true, &entry, Ok(&report));
+    assert!(matches!(&asked, Err(Unsettled::Ask { count: 11, text }) if text.contains("11 steps")), "{asked:?}");
+    assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq), "kept on Undo");
+    assert_eq!(env.music.sends.get(), 0);
+    // Confirmed, as the window does after asking.
+    env.refresh().unwrap();
+    let mut request = done.inverse(&env.snapshot()).unwrap();
+    assert_eq!(request.confirmed, None, "an inverse never confirms moves itself");
+    request.confirmed = Some(Confirmation { count: 11 });
+    let (_d, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &request);
+    assert_eq!(report.verdict, Verdict::Sent { events: 11 }, "{report:?}");
+    assert_eq!(entries_of(&env, 106), songs(&order));
+}
+
+#[test]
+fn a_remove_undone_in_place_puts_every_song_back_where_it_was_as_one_entry() {
+    // Loose 1–8: remove 2, 5 and 6 (positions 1, 4, 5).
+    let env = crate_env();
+    let mut store = reorder_link(&env);
+    let entries = [1, 4, 5].map(|position| Entry { position, track: track_pid(u64::from(position) + 1) }).to_vec();
+    let removed = sent(&env, &mut store, MusicEdit::Remove { playlist: LOOSE, entries });
+    let Recorded::Removed { before, removed: gone, .. } = &removed else { panic!("{removed:?}") };
+    assert_eq!(*before, (1..=8).map(track_pid).collect::<Vec<_>>());
+    assert_eq!(gone.iter().map(|r| (r.position, r.track)).collect::<Vec<_>>(), [(1, track_pid(2)), (4, track_pid(5)), (5, track_pid(6))]);
+    // Undo in place: three appends, then range moves, one history entry.
+    env.refresh().unwrap();
+    let request = removed.inverse_with(&env.snapshot(), true).unwrap();
+    assert!(matches!(&request.edit, MusicEdit::Arrange { add, .. } if add.len() == 3), "{:?}", request.edit);
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(matches!(report.verdict, Verdict::Sent { events } if events > 3), "{report:?}");
+    assert_eq!(entries_of(&env, 104), (1..=8).map(track_pid).collect::<Vec<_>>());
+    let restored = report.applied.unwrap();
+    assert!(matches!(&restored, Recorded::Restored { inserted, .. } if *inserted == [1, 4, 5]), "{restored:?}");
+    // Redo removes exactly those three again, by position.
+    let (report, _d) = undo(&env, &mut store, &restored);
+    assert_eq!(report.verdict, Verdict::Sent { events: 3 }, "{report:?}");
+    assert_eq!(entries_of(&env, 104), [1, 3, 4, 7, 8].map(track_pid));
+    assert!(matches!(report.applied, Some(Recorded::Removed { .. })));
+}
+
+#[test]
+fn an_undo_stopped_partway_leaves_the_rest_on_undo() {
+    // Remove → Restored stopped during its moves: the order is still off,
+    // so a Removed with nothing left to append stays, to arrange it.
+    let restored = Recorded::Restored {
+        playlist: LOOSE,
+        before: vec![1, 3],
+        inserted: vec![2],
+        entries: vec![(1, 1), (3, 3), (9, 2)],
+        states: vec![],
+    };
+    let removed = Recorded::Removed { playlist: LOOSE, before: vec![1, 2, 3], removed: vec![Removal { entry: 2, position: 1, track: 2 }], entries: vec![(1, 1), (3, 3)] };
+    let left = removed.left_after(&restored).unwrap();
+    assert!(matches!(&left, Recorded::Removed { removed, entries, .. } if removed.is_empty() && entries.len() == 3), "{left:?}");
+    // Back where it was: nothing left.
+    let back = Recorded::Restored { playlist: LOOSE, before: vec![1, 3], inserted: vec![1], entries: vec![(1, 1), (9, 2), (3, 3)], states: vec![] };
+    assert_eq!(removed.left_after(&back), None);
+    // A reorder's undo stopped partway: the rest is the order before.
+    let reordered = Recorded::Reordered { playlist: LOOSE, before: vec![1, 2, 3], entries: vec![(1, 3), (2, 1), (3, 2)], states: vec![] };
+    let part = Recorded::Reordered { playlist: LOOSE, before: vec![3, 1, 2], entries: vec![(4, 1), (5, 3), (6, 2)], states: vec![] };
+    assert!(matches!(reordered.left_after(&part), Some(Recorded::Reordered { before, .. }) if before == [1, 2, 3]));
+    // A Restored's Remove stopped partway: the rest keep their places.
+    let three = Recorded::Restored { playlist: LOOSE, before: vec![1, 3], inserted: vec![0, 2], entries: vec![(9, 2), (1, 1), (8, 4), (3, 3)], states: vec![] };
+    let took = Recorded::Removed { playlist: LOOSE, before: vec![2, 1, 4, 3], removed: vec![Removal { entry: 8, position: 2, track: 4 }], entries: vec![(9, 2), (1, 1), (3, 3)] };
+    assert!(matches!(three.left_after(&took), Some(Recorded::Restored { inserted, .. }) if inserted == [0]));
+}
+
+#[test]
+fn songs_put_back_are_read_again_as_added_ones() {
+    let mut open = Vec::new();
+    let restored = Recorded::Restored { playlist: LOOSE, before: vec![], inserted: vec![1], entries: vec![(1, 7), (2, 8), (3, 9)], states: vec![] };
+    merge_reread(&mut open, &restored, Instant::now());
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].added, [(2, 8)]);
+    // A reorder alone reads nothing again.
+    let mut none = Vec::new();
+    merge_reread(&mut none, &Recorded::Reordered { playlist: LOOSE, before: vec![], entries: vec![(1, 7)], states: vec![] }, Instant::now());
+    assert_eq!(none, []);
+}
+
+#[test]
+fn a_reorder_is_waited_for_through_every_state_it_passed_and_its_view_shows_the_new_order() {
+    use crate::music_pending::{add, Awaited, Confirmed};
+    let env = crate_env();
+    let mut store = reorder_link(&env);
+    let order = drag(&[6], 1);
+    let (report, _dir, _j) = send(&env, &mut store, reorder(order.clone()));
+    let done = report.applied.unwrap();
+    let mut pending = Vec::new();
+    add(&mut pending, Awaited::of(&done, "Reorder".into(), Instant::now()).in_process(env.music.process()));
+    // A library read still at the order before, or halfway: the view shows
+    // Music's new order, as read back.
+    let view = |pending: &[Awaited], raw: &MusicSnapshot| Confirmed::of(&Arc::new(raw.clone()), pending, Instant::now()).view().playlists.iter().find(|p| p.id == LOOSE).unwrap().items.clone();
+    let at_start = (*env.snapshot).clone();
+    assert_eq!(view(&pending, &at_start), songs(&order));
+    let mut halfway = at_start.clone();
+    let Recorded::Reordered { states, .. } = &done else { panic!() };
+    assert_eq!(states.len(), 3, "before, after move 1, after move 2");
+    // The state after move 1, as the first read-back saw it.
+    let mut first = (1..=8).map(track_pid).collect::<Vec<_>>();
+    crate::music_reorder::apply(&mut first, crate::music_reorder::RangeMove { first: 1, last: 5 });
+    assert_eq!((states[1].0, states[1].1.clone()), (8, order_hash(first.iter().copied())));
+    halfway.playlists.iter_mut().find(|p| p.id == LOOSE).unwrap().items = first;
+    assert_eq!(view(&pending, &halfway), songs(&order), "halfway is waiting, not something else");
+}
+
+#[test]
+fn a_reorder_raises_no_shrink_alert_at_any_state_but_a_cut_during_it_does() {
+    // A reorder keeps HOUSE's count, at its start, halfway and at its end
+    // alike (the detector reads counts): its expectation is 40 to 40.
+    let now = Instant::now();
+    let store = || LinkStore { ticks: vec![HOUSE], ..sending_link() };
+    let full = counts(&[(HOUSE, 40)]);
+    let (mut s, mut open) = (store(), expecting(40, 40, now));
+    assert_eq!(judge_read(&mut s, &mut open, Some(&full), &full, now).0, vec![]);
+    let (mut s, mut open) = (store(), expecting(40, 40, now));
+    let (raised, _) = judge_read(&mut s, &mut open, Some(&full), &counts(&[(HOUSE, 3)]), now);
+    assert_eq!(raised.len(), 1, "a cut while it runs is still a shrink");
+}
+
+#[test]
+fn a_remove_put_back_in_place_whose_move_music_ignored_records_where_the_song_really_is() {
+    // Loose 1–8, song 2 removed; its Undo appends 2, then a move Music ignores.
+    let env = crate_env();
+    let mut store = reorder_link(&env);
+    let removed = sent(&env, &mut store, MusicEdit::Remove { playlist: LOOSE, entries: vec![Entry { position: 1, track: track_pid(2) }] });
+    env.refresh().unwrap();
+    let request = removed.inverse_with(&env.snapshot(), true).unwrap();
+    env.music.fault.set(Some((env.music.sends.get() + 2, Fault::Ignored)));
+    let (_d, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    let report = run(&env, &mut store, &journal, &request);
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, .. }), "the append only: {report:?}");
+    let after: Vec<u64> = [1, 3, 4, 5, 6, 7, 8, 2].map(track_pid).to_vec();
+    assert_eq!(entries_of(&env, 104), after);
+    // The record names the song where it is, the last place, not where the
+    // plan would have put it.
+    let restored = report.applied.unwrap();
+    assert!(matches!(&restored, Recorded::Restored { inserted, .. } if *inserted == [7]), "{restored:?}");
+    // Redo removes song 2 alone.
+    let (report, _d) = undo(&env, &mut store, &restored);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert_eq!(entries_of(&env, 104), [1, 3, 4, 5, 6, 7, 8].map(track_pid));
+}
+
+#[test]
+fn a_move_music_refuses_with_nothing_changed_is_a_clean_stop_and_a_timeout_still_holds() {
+    let env = faulty_crate(Fault::Refuses, 1);
+    let mut store = reorder_link(&env);
+    let (report, _dir, journal) = send(&env, &mut store, reorder(drag(&[6], 0)));
+    let Verdict::Stopped { done: 0, reason, .. } = &report.verdict else { panic!("{report:?}") };
+    assert!(reason.contains("Music refused to reorder") && reason.contains("nothing changed"), "{reason}");
+    assert!(store.holds.is_empty() && store.suspended.is_none() && store.reorder_passed.is_empty());
+    assert!(report.applied.is_none(), "nothing to undo");
+    assert!(matches!(lines(&journal).last(), Some(JournalLine::End { reorder_off: Some(_), .. })));
+    // A timeout with the playlist unchanged: Music may still move it.
+    let env = faulty_crate(Fault::Timeout { applied: false }, 1);
+    let mut store = reorder_link(&env);
+    let (report, _dir, _j) = send(&env, &mut store, reorder(drag(&[6], 0)));
+    assert_indeterminate(&env, &report, &store, &[LOOSE], 1);
+    // An Append or a Remove refused stays held: one done later is a loss
+    // with no record.
+    for edit in [MusicEdit::Append { playlist: LOOSE, tracks: vec![track_pid(9)] }, MusicEdit::Remove { playlist: LOOSE, entries: vec![Entry { position: 0, track: track_pid(1) }] }] {
+        let env = faulty_crate(Fault::Refuses, 1);
+        let mut store = reorder_link(&env);
+        let (report, _dir, _j) = send(&env, &mut store, edit);
+        assert_indeterminate(&env, &report, &store, &[LOOSE], 1);
+    }
+}
+
+#[test]
+fn a_reorder_goes_by_place_while_music_swaps_the_ids_of_copies() {
+    // HOUSE 1, 2, 3, 2, ids swapping at every read: the second 2 to the top.
+    let env = swapping();
+    let mut store = reorder_link(&env);
+    let order = [3, 0, 1, 2].map(|position| Entry { position, track: track_pid([1, 2, 3, 2][position as usize]) }).to_vec();
+    let done = sent(&env, &mut store, MusicEdit::Reorder { playlist: HOUSE, order });
+    assert_eq!(entries_of(&env, 101), [2, 1, 2, 3].map(track_pid));
+    let (report, _d) = undo(&env, &mut store, &done);
+    assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    assert_eq!(entries_of(&env, 101), [1, 2, 3, 2].map(track_pid));
+}
+
+#[test]
+fn music_relaunched_during_a_move_holds() {
+    let env = faulty_crate(Fault::Relaunch, 1);
+    let mut store = reorder_link(&env);
+    let (report, _dir, _j) = send(&env, &mut store, reorder(drag(&[6], 0)));
+    assert_indeterminate(&env, &report, &store, &[LOOSE], 1);
+}
+
+#[test]
+fn an_undo_music_refuses_or_ignores_with_nothing_changed_stays_on_undo() {
+    for fault in [Fault::Refuses, Fault::Ignored] {
+        let env = crate_env();
+        let mut store = reorder_link(&env);
+        let done = sent(&env, &mut store, reorder(drag(&[6], 1)));
+        let (mut history, entry) = history_with(done.clone());
+        env.music.fault.set(Some((env.music.sends.get() + 1, fault)));
+        let (report, _d) = undo(&env, &mut store, &done);
+        assert!(matches!(&report.verdict, Verdict::Stopped { done: 0, .. }) && report.applied.is_none(), "{fault:?}: {report:?}");
+        assert!(matches!(settle(&mut history, true, &entry, Ok(&report)), Err(Unsettled::Kept(_))), "{fault:?}");
+        assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq), "{fault:?}: still the next Undo");
+    }
+}
+
+#[test]
+fn a_move_refused_partway_keeps_what_was_done() {
+    // Two moves; Music refuses the second: one done, and recorded.
+    let env = faulty_crate(Fault::Refuses, 2);
+    let mut store = reorder_link(&env);
+    let (report, _dir, _j) = send(&env, &mut store, reorder(drag(&[6], 1)));
+    assert!(matches!(&report.verdict, Verdict::Stopped { done: 1, total: 2, .. }), "{report:?}");
+    assert!(matches!(&report.applied, Some(Recorded::Reordered { states, .. }) if states.len() == 2), "{:?}", report.applied);
+    assert!(store.holds.is_empty() && store.reorder_passed.is_empty());
+}
+
+#[test]
+fn a_reorder_pass_taken_off_stays_off_at_the_next_start_even_unsaved() {
+    let (_dir, journal) = journal();
+    let version = MusicVersion { music: "1.5.6".into(), os: "24G517".into() };
+    let end = JournalLine::End { request: "r".into(), outcome: EndOutcome::Stopped { at: 2, reason: "x".into() }, ended_at: String::new(), ms: 0, reads: 0, version_off: None, reorder_off: Some(version.clone()) };
+    journal.write(&end).unwrap();
+    let mut store = LinkStore { reorder_passed: vec![version.clone()], ..sending_link() };
+    app::suspend_at_start(&mut store, &journal);
+    assert_eq!(store.reorder_passed, []);
+    assert_eq!(store.passed, Passed::default(), "the plain pass is not touched");
+    // A passed canary after it lifts it.
+    journal.write(&JournalLine::Canary { at: String::new(), version: version.clone(), passed: true, reason: None }).unwrap();
+    assert_eq!(journal.state().unwrap().reorder_off, []);
 }

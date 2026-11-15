@@ -87,6 +87,28 @@ pub struct EditHistoryDto {
     /// the window offers to take it out, by this sequence number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept: Option<u64>,
+    /// A Music entry that needs this many range moves: the window asks
+    /// first, then steps again with `confirmed` set to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<AskDto>,
+}
+
+/// What the window asks before an Undo or Redo of many range moves, about
+/// the history entry `seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskDto {
+    pub seq: u64,
+    pub count: u64,
+    pub text: String,
+}
+
+/// The person's yes to an [`AskDto`]: it holds for that entry alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedStep {
+    pub seq: u64,
+    pub count: u64,
 }
 
 /// One output the audio could go to.

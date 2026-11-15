@@ -49,7 +49,8 @@ pub fn shape(perm: &[usize]) -> (usize, usize) {
 }
 
 /// Whether `perm` is a permutation of `0..n`.
-fn is_permutation(perm: &[usize]) -> bool {
+#[must_use]
+pub fn is_permutation(perm: &[usize]) -> bool {
     let mut seen = vec![false; perm.len()];
     perm.iter().all(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true))
 }

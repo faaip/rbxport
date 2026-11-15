@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::itunes_link::{hex, parse_hex};
 use crate::music_firewall::code::{
-    ARTIST, CLASS, CLOUD_STATUS, FOLDER_PLAYLIST, FORM_ID, GENIUS, ID, KIND, LIBRARY_PLAYLIST, LIBRARY_SOURCE, NAME, PARENT, PERSISTENT_ID, PLAYLIST,
+    ARTIST, CLASS, CLOUD_STATUS, FOLDER_PLAYLIST, FORM_ID, FORM_INDEX, GENIUS, ID, KIND, LIBRARY_PLAYLIST, LIBRARY_SOURCE, NAME, PARENT, PERSISTENT_ID, PLAYLIST,
     PROPERTY, SMART, SOURCE, SPECIAL_KIND, TRACK, USER_PLAYLIST,
 };
 use crate::music_firewall::{
@@ -162,9 +162,20 @@ impl Ids {
             .collect();
     }
 
-    /// The persistent ID a reference in a change should resolve to.
+    /// The persistent ID a reference in a change should resolve to. The
+    /// form is told first: `track 3 of P` is the third entry in play order,
+    /// not entry id 3.
     fn expected(&self, desc: &Desc) -> Option<u64> {
         let Desc::Object(spec) = desc else { return None };
+        if spec.form == FORM_INDEX {
+            let (TRACK, Desc::Int(i), Desc::Object(c)) = (spec.class, &spec.key, &spec.container) else { return None };
+            let (USER_PLAYLIST, Desc::Int(playlist)) = (c.class, &c.key) else { return None };
+            let at = usize::try_from(*i).ok()?.checked_sub(1)?;
+            return self.entries.get(self.by_playlist.get(playlist)?)?.get(at).map(|(_, t)| *t);
+        }
+        if spec.form != FORM_ID {
+            return None;
+        }
         let Desc::Int(id) = spec.key else { return None };
         match (spec.class, &spec.container) {
             (TRACK, Desc::Object(c)) if c.class == LIBRARY_PLAYLIST => self.by_track.get(&id).copied(),
@@ -613,8 +624,9 @@ fn shown(desc: AppResult<Desc>) -> Result<String, String> {
     }
 }
 
-/// Sends a read with each reference in `event` and reports what it is.
-fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids, seen: &mut HashSet<Desc>) -> Vec<Probe> {
+/// Sends a read with each reference in `event`, and each of `also`, and
+/// reports what it is. `also` is probed every time, never `seen`.
+fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids, seen: &mut HashSet<Desc>, also: &[Desc]) -> Vec<Probe> {
     let mut refs = Vec::new();
     if let Some(direct) = &event.direct {
         references(direct, &mut refs);
@@ -623,6 +635,7 @@ fn probe(music: &dyn Music, event: &AppleEvent, process: MusicProcess, ids: &Ids
         references(value, &mut refs);
     }
     refs.retain(|r| seen.insert((*r).clone()));
+    refs.extend(also);
     let r = Reader { music, process };
     refs.into_iter()
         .filter(|desc| !matches!(desc, Desc::Object(spec) if spec.class == SOURCE))
@@ -686,18 +699,20 @@ impl Planned {
 
 /// Checks and probes one planned change, logs it, and does not send it.
 pub fn plan(music: &dyn Music, facts: &Facts, ids: &Ids, what: &str, event: &AppleEvent) -> Planned {
-    plan_probing(music, facts, ids, what, event, &mut HashSet::new())
+    plan_probing(music, facts, ids, what, event, &mut HashSet::new(), &[])
 }
 
 /// [`plan`], probing only references not in `seen`, and adding them: one
 /// edit of many events probes each object once.
-pub fn plan_probing(music: &dyn Music, facts: &Facts, ids: &Ids, what: &str, event: &AppleEvent, seen: &mut HashSet<Desc>) -> Planned {
+/// `also` is probed every time, never `seen`: a range move's boundaries,
+/// by index.
+pub fn plan_probing(music: &dyn Music, facts: &Facts, ids: &Ids, what: &str, event: &AppleEvent, seen: &mut HashSet<Desc>, also: &[Desc]) -> Planned {
     let context = Context { facts, target: facts.process, now: Instant::now() };
     let (check, aeprint) = match check_change(event, &context) {
         Ok(change) => (Ok(()), crate::music_sender::describe(&change)),
         Err(refusal) => (Err(refusal.to_string()), String::new()),
     };
-    let probes = probe(music, event, facts.process, ids, seen);
+    let probes = probe(music, event, facts.process, ids, seen, also);
     let planned = Planned { what: what.to_owned(), aeprint, check, probes };
     // Every event is planned and checked here, sent or not: whether it was
     // sent is the journal's to say, and the music_speed line's.
@@ -859,6 +874,22 @@ mod tests {
         // Music's empty playlist: iTunesLibrary lags.
         let (facts, _) = read_facts(&music, &[EMPTY_PID], &[], &Known { reads: Reads::Contents, ..disagree }).unwrap();
         assert_eq!(facts.playlists[&EMPTY].track_count, 0);
+    }
+
+    #[test]
+    fn an_index_reference_is_the_entry_at_that_place_and_an_id_one_the_entry_with_that_id() {
+        let mut ids = Ids::default();
+        ids.playlists.insert(HOUSE_PID, HOUSE);
+        ids.entries.insert(HOUSE_PID, vec![(3, 0xA), (1, 0xB), (2, 0xC)]);
+        ids.index();
+        // `track 3 of P` is the third in play order, not entry id 3.
+        assert_eq!(ids.expected(&build::entry_at_index(HOUSE, 3)), Some(0xC));
+        assert_eq!(ids.expected(&build::entry_at_index(HOUSE, 1)), Some(0xA));
+        assert_eq!(ids.expected(&build::entry(HOUSE, 3)), Some(0xA));
+        // Out of range, of another playlist, or of another form: nothing.
+        for desc in [build::entry_at_index(HOUSE, 0), build::entry_at_index(HOUSE, 4), build::entry_at_index(DJ, 1), build::entry_range(HOUSE, 1, 2)] {
+            assert_eq!(ids.expected(&desc), None, "{desc:?}");
+        }
     }
 
     #[test]

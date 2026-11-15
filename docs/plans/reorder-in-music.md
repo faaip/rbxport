@@ -448,6 +448,70 @@ Each phase follows the repo's phase workflow (CLAUDE.md): tests and linter, /sim
   - `lift_and_insert` equals its brute-force definition over every order up to n = 7.
 - **The user's decision (2026-11-15), built here:** the Append read-back no longer fails on Music's answer. An answer naming no entry of the added song is a `warn` log line; the read-back by tracks decides.
 
+**Batch 3 (R4 + R5) as built:**
+- **Edits and checks.**
+  - `MusicEdit::Reorder` and `MusicEdit::Arrange`.
+  - `check_reorder` (in `check_target`, which now takes the purpose) refuses:
+    - hidden entries;
+    - positions that aren't exactly `0..count`;
+    - the same track order ("Nothing to reorder.");
+    - from the window, an order that isn't a lift-and-insert.
+  - An `Arrange` is refused unless it is an Undo.
+- **The plan.**
+  - `arrangement()` builds the appends, then each range move with the sequence it leaves. It simulates them to the target, or refuses before Begin.
+  - Step 5 (`shown_count`) plans from the confirmed view and asks above 10 moves. Appends never count.
+  - Step 8 plans again from S5's read. That plan is the one that is sent, and S8's "more than you confirmed" holds it to the count asked about.
+  - Step 8 doesn't compare the two plans. S5's exact count and order hash already make them the same, so /simplify called the comparison a safeguard that costs more than it protects.
+- **Each event.**
+  - `Step::MoveRange(RangeMove)` sends `build::move_range`.
+  - No order is stored per move. The read-back expects the order before it (proved by the last read-back, or by `read_again`'s continuity) with the move applied. This is as strict, and it avoids an O(n × moves) memory cost for a large Undo.
+  - Its two ends are probed by index (`boundaries`, `plan_probing_also`) and never `seen`. `Ids::expected` reads the form first.
+  - In shadow, a `DependsOnEarlier` move probes no ends.
+  - `Baseline.moved` holds the ends that are library tracks; the hard rule checks they are still there, and the version comes off if one is gone.
+  - The read-back's arm requires an unchanged count and multiset, then the sequence `after`.
+- **Outcomes (§6).** An order-only mismatch is a clean stop. What Music shows is recorded. The version comes off `reorder_passed` alone (journalled as `End.reorder_off`). There is no hold and no suspension. An entry lost, a library track gone, an error answer or a timeout are kind (c).
+- **Journal.** `Begin.plan` (`ReorderPlan`), `Sent.moved_in_library`, `End.reorder_off`.
+- **Gate.** `LinkStore.reorder_passed` starts empty; nothing adds to it before R6. `not_sent` (iv) requires it for a `Reorder` or an `Arrange` that moves ("check first: the check now covers reordering").
+- **Records and undo.**
+  - `Recorded::Reordered` and `Restored`.
+  - `Removed` gains `before` and `Removal { entry, position, track }`.
+  - The inverses follow §8. `Removed`'s inverse is the in-place `Arrange` only with `UNDO_REMOVE_IN_PLACE`, which is `false` until R6. The tests reach the in-place path through `inverse_with`.
+  - `left_after` covers every new pair.
+  - `merge_reread` reads a `Restored`'s appended entries again.
+  - `settle` answers `Unsettled::Ask`, and the entry stays. `step_music` gives `Stepped::Ask`, and the history DTO's `ask` carries it. `undo_edit` and `redo_edit` take an optional `confirmed`. The window side is R7.
+- **The confirmed view.**
+  - `Chain::through` covers every state; `Chain::then` / `join` keep every state of the newer chain.
+  - `Parts::of` no longer takes the expected state: every record now carries its own state before, a `Removed` too.
+- **The window's command:** `itunes_view_order(view_id, keys)`. `view_order` refuses unless the keys name every entry exactly once.
+- **The Fake:** range moves, giving moved entries new ids; the faults *reversed*, *ignored*, *single*, *drops an entry* and *deletes a library track*, plus the existing swaps; index reads; every track with a file.
+- **Opus review, round 1: CHANGES NEEDED.** Its one BLOCKING finding was B1, an order-only stop during an in-place Undo of a Remove:
+  - **The bug:** `inserted` was replayed from the *plan*, so the Restored record pointed at another song, and Redo would remove it.
+  - **The fix:** `inserted` now comes from the last read itself (stable copy matching of `before ++ appended` onto it). A test covers it: Music ignores the move, then Redo removes the right song alone.
+  - **The NITs, done:**
+    - The stop note says "Run Check Sending to Music, then Undo puts it back".
+    - A failed journal write on that path is reported.
+    - Step 5 says "wait" (and keeps the entry) while the view lags an Undo's playlist.
+    - A history confirmation carries its entry's `seq`: `ConfirmedStep`, `AskDto.seq`.
+    - The tests now cover a reorder with copies' ids swapping, a relaunch during a move, a refused move, and a timeout.
+  - An ignored move records nothing to undo, since nothing changed.
+- **Round 2: CHANGES NEEDED.**
+  - **B2:** an Undo that Music refused or ignored, with nothing changed, ended Stopped with no record and was dropped from the history. `settle` now keeps `(Stopped, None)`, with a test.
+  - **NITs, done:**
+    - `ReadBack.off_plan: Option<OffPlan { OtherOrder, Ignored, Refused }>` replaces a flag and the second check in `send_events`.
+    - An ignored or refused move counts as not done and adds no state, so the view's chain never has a repeated state.
+    - The note for an ignored move says "did not reorder … nothing changed".
+    - The fake uses the sender's `REFUSED` wording.
+    - A refused move partway keeps what was done.
+  - **Open for R6, before `UNDO_REMOVE_IN_PLACE` goes on (round 2's N1):** copies are matched in order, so the appended copy of a removed track always takes the *last* copy's place. Removing the first T of [x,T,y,z,T] and undoing in place restores the order, but a Redo then removes the second T: [x,T,y,z], not [x,y,z,T]. No song is lost; the order differs. The fix is to carry each `Removal.position` into the Arrange, so appended copies are matched to the places they came from, with the same tie-break in `recorded()`, plus a test with copies.
+- **Round 3: GREENLIGHT.** Its NITs, done:
+  - The doc for `EndOutcome::Stopped` now covers a sent move that changed nothing.
+  - The progress count leaves such a move out.
+  - `End.reorder_off` is applied again at start (`JournalState.reorder_off`, lifted by a passed canary), like `version_off`.
+- **Left as the user's option** (round 3 named it as costing more than it protects): one refusal from Music, with nothing changed, takes the version off `reorder_passed`. That blocks every reorder and in-place Undo until the check runs again. A cheaper rule would stop only that edit and count repeated refusals.
+- **The two decisions, settled by that review** (the user asked for them to be decided here):
+  - (a) **Confirmed:** an order-only mismatch is a clean stop that withdraws `reorder_passed`, with no hold (§15's open default).
+  - (b) **For range moves only:** when Music *answered* with an error (`music_sender::answered_with_error`, not a failed or timed-out send) and the read-back shows the playlist exactly as before, it is a clean stop that withdraws `reorder_passed` ("Music refused to reorder …, and nothing changed"). It is not counted as done. Timeouts stay kind (c). An Append or a Remove refused stays kind (c): one done later would be a loss with no record.
+
 **R4's must-have tests:**
 - drags up, down, to the top, to the bottom, a block, a scattered selection, and copy 2 of a duplicate, each at its event bound;
 - every fault in its §6 kind;
@@ -515,4 +579,4 @@ Both are ticked through the folder, with Send edits on.
 
 **The hidden-entry refusal is the user's choice, not a safety need.** It covers `Reorder` only. If it becomes painful, the safe relaxation is to keep each hidden entry after the visible entry it follows.
 
-**Open default, for R4's review:** an order-only mismatch withdraws reorder's canary pass without holding the playlist.
+**Open default, settled in batch 3's review:** an order-only mismatch withdraws reorder's canary pass without holding the playlist. Confirmed. A range move Music refused, with nothing changed, is handled the same way.

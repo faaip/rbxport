@@ -1422,7 +1422,7 @@ mod tests {
         assert!(after.iter().zip(&before).all(|(new, old)| new.1 == old.1), "manual batch preserves stored filenames");
         assert_eq!(undo_label(&app).as_deref(), Some("Relocate"));
 
-        let undone = run(crate::commands::undo_edit(app.handle().clone(), state())).unwrap();
+        let undone = run(crate::commands::undo_edit(app.handle().clone(), state(), None)).unwrap();
         assert_eq!(tracks.iter().map(|t| link_of(&app, t)).collect::<Vec<_>>(), before, "both tracks in one step");
         assert_eq!(undone.undo_label.as_deref(), Some("Rename Playlist"), "the earlier entry stays below it");
         assert_eq!(undone.redo_label.as_deref(), Some("Relocate"));
@@ -1430,7 +1430,7 @@ mod tests {
         let row = library.row_of(&tracks[0]).unwrap();
         assert!(is_missing(library.folder_path.get(row as usize)), "missing again, to relocate anew");
 
-        run(crate::commands::redo_edit(app.handle().clone(), state())).unwrap();
+        run(crate::commands::redo_edit(app.handle().clone(), state(), None)).unwrap();
         assert_eq!(tracks.iter().map(|t| link_of(&app, t)).collect::<Vec<_>>(), after);
         let library = state().library().unwrap();
         let row = library.row_of(&tracks[1]).unwrap();
@@ -1461,10 +1461,10 @@ mod tests {
         assert_eq!(after[2], before[2], "the track not found is untouched");
         assert_eq!(after[0].2, Some(rbl_db::file_id::column(&search.join("a/track003.mp3"))), "the file number follows the file");
 
-        let undone = run(crate::commands::undo_edit(app.handle().clone(), state())).unwrap();
+        let undone = run(crate::commands::undo_edit(app.handle().clone(), state(), None)).unwrap();
         assert!(!undone.can_undo, "one entry for the whole run");
         assert_eq!(tracks.iter().map(|t| link_of(&app, t)).collect::<Vec<_>>(), before);
-        run(crate::commands::redo_edit(app.handle().clone(), state())).unwrap();
+        run(crate::commands::redo_edit(app.handle().clone(), state(), None)).unwrap();
         assert_eq!(tracks.iter().map(|t| link_of(&app, t)).collect::<Vec<_>>(), after);
     }
 }

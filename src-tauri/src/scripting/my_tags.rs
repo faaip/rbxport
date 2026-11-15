@@ -172,9 +172,9 @@ mod tests {
         assert_eq!(run(MyTagOperation::Add).unwrap(), ScriptValue::Bool(false));
         let read = || tauri::async_runtime::block_on(assigned(Arc::clone(&state), track_id(2))).unwrap();
         assert_eq!(read(), ScriptValue::List(vec![ScriptValue::Text(MY_TAG_PEAK.into())]));
-        tauri::async_runtime::block_on(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap();
+        tauri::async_runtime::block_on(crate::commands::undo_edit(app.handle().clone(), app.state(), None)).unwrap();
         assert_eq!(read(), ScriptValue::List(vec![]));
-        tauri::async_runtime::block_on(crate::commands::redo_edit(app.handle().clone(), app.state())).unwrap();
+        tauri::async_runtime::block_on(crate::commands::redo_edit(app.handle().clone(), app.state(), None)).unwrap();
         assert_eq!(read(), ScriptValue::List(vec![ScriptValue::Text(MY_TAG_PEAK.into())]));
         assert_eq!(run(MyTagOperation::Remove).unwrap(), ScriptValue::Bool(true));
         assert_eq!(run(MyTagOperation::Remove).unwrap(), ScriptValue::Bool(false));
@@ -232,10 +232,10 @@ mod tests {
         assert_eq!(run(&swapped).unwrap(), ScriptValue::Bool(false));
         assert_eq!(run(&[MY_TAG_CATEGORY]).unwrap(), ScriptValue::Bool(false));
 
-        tauri::async_runtime::block_on(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap();
+        tauri::async_runtime::block_on(crate::commands::undo_edit(app.handle().clone(), app.state(), None)).unwrap();
         assert_eq!(shown(), ["Peak", "Warm-up"]);
         assert_eq!(catalog(), [MY_TAG_PEAK, MY_TAG_WARM_UP]);
-        tauri::async_runtime::block_on(crate::commands::redo_edit(app.handle().clone(), app.state())).unwrap();
+        tauri::async_runtime::block_on(crate::commands::redo_edit(app.handle().clone(), app.state(), None)).unwrap();
         assert_eq!(shown(), ["Warm-up", "Peak"]);
     }
 }

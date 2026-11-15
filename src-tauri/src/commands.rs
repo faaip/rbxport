@@ -851,6 +851,7 @@ pub(crate) fn history_dto(generation: u32, history: &EditHistory) -> EditHistory
         redo_label: history.next_label(false),
         note: None,
         kept: None,
+        ask: None,
     }
 }
 
@@ -4070,16 +4071,18 @@ pub async fn drop_music_step<R: tauri::Runtime>(
 pub async fn undo_edit<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
+    confirmed: Option<crate::dto::ConfirmedStep>,
 ) -> AppResult<EditHistoryDto> {
-    run_history(app, Arc::clone(&state), true).await
+    run_history(app, Arc::clone(&state), true, confirmed).await
 }
 
 #[tauri::command]
 pub async fn redo_edit<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
+    confirmed: Option<crate::dto::ConfirmedStep>,
 ) -> AppResult<EditHistoryDto> {
-    run_history(app, Arc::clone(&state), false).await
+    run_history(app, Arc::clone(&state), false, confirmed).await
 }
 
 /// Edit › Undo or Redo of the library history, and the window told what
@@ -4089,6 +4092,7 @@ async fn run_history<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: Arc<AppState>,
     undo: bool,
+    confirmed: Option<crate::dto::ConfirmedStep>,
 ) -> AppResult<EditHistoryDto> {
     let worker = Arc::clone(&state);
     let name = if undo { "undo_edit" } else { "redo_edit" };
@@ -4097,11 +4101,14 @@ async fn run_history<R: tauri::Runtime>(
     if let Some(entry) = music {
         let handle = app.clone();
         let seq = entry.seq;
-        let result = blocking(name, move || crate::music_link::app::step_music(&handle, &worker, undo, &entry)).await;
+        // A yes given for another entry is not this one's.
+        let confirmed = confirmed.filter(|c| c.seq == seq).map(|c| c.count);
+        let result = blocking(name, move || crate::music_link::app::step_music(&handle, &worker, undo, &entry, confirmed)).await;
         announce_history(&app, &state);
         return result.map(|stepped| match stepped {
             crate::music_link::app::Stepped::Done(note) => EditHistoryDto { note: Some(note), ..current_history(&state) },
             crate::music_link::app::Stepped::Kept(why) => EditHistoryDto { note: Some(why), kept: Some(seq), ..current_history(&state) },
+            crate::music_link::app::Stepped::Ask { count, text } => EditHistoryDto { ask: Some(crate::dto::AskDto { seq, count, text }), ..current_history(&state) },
         });
     }
     let result = blocking(name, move || step_history(&worker, undo)).await;

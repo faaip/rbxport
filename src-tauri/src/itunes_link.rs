@@ -923,6 +923,46 @@ fn chosen_entries(
         .collect()
 }
 
+/// Every entry of an open single-playlist view, in the order of `keys`: the
+/// rows after a drag within it (`reorder-in-music.md` §2). Refused unless the
+/// keys name each of the playlist's entries exactly once, so no search hid
+/// a row and no entry is one rbxport doesn't show.
+fn view_order(
+    view: &ItunesView,
+    library: &rbl_index::Library,
+    folder: &rbl_index::folder::FolderView,
+    keys: &[String],
+) -> Result<Vec<crate::music_link::Entry>, String> {
+    let shown = match &view.expected {
+        Some(crate::music_link::Expected::Playlist { count, .. }) => *count,
+        _ => return Err("Only a single iTunes playlist can be reordered.".into()),
+    };
+    let order = chosen_entries(view, library, folder, keys)?;
+    if order.len() != view.entries.len() || order.len() as u64 != shown {
+        return Err("Every song of the playlist must be shown to reorder it: clear the search, and make sure no song is hidden.".into());
+    }
+    Ok(order)
+}
+
+/// The order of every row of an open single-playlist view after a drag, by
+/// their entry keys, with the state the view showed.
+#[tauri::command]
+pub async fn itunes_view_order(state: State<'_, Arc<AppState>>, view_id: u32, keys: Vec<String>) -> AppResult<ViewEntriesDto> {
+    let gone = || AppError::new(ErrorKind::NotFound, "That playlist is no longer open here. Open it again.");
+    let view = view_of(view_id).ok_or_else(gone)?;
+    if let Some(label) = &view.waiting {
+        return Err(AppError::new(ErrorKind::Conflict, format!("Wait a moment: Music's library hasn't shown “{label}” yet.")));
+    }
+    let folder = state.folder_view(view_id).ok_or_else(gone)?;
+    let library = state.library()?;
+    blocking("itunes_view_order", move || {
+        let order = view_order(&view, &library, &folder, &keys).map_err(|reason| AppError::new(ErrorKind::Conflict, reason))?;
+        let expected = view.expected.clone().ok_or_else(gone)?;
+        Ok(ViewEntriesDto { expected, entries: order })
+    })
+    .await
+}
+
 /// The entries the selected rows of an open single-playlist view stand
 /// for, by their entry keys: each selected copy of a track is its own row.
 #[tauri::command]
@@ -1684,6 +1724,29 @@ mod tests {
         assert_eq!(chosen_entries(&view, &library, &folder, &[key(3, 1007)]), Ok(vec![Entry { position: 3, track: 2 }]));
     }
 
+    #[test]
+    fn a_reorder_names_every_entry_once_in_the_rows_order() {
+        use crate::music_link::Expected;
+        let keys = |view: &ItunesView, library, folder| -> Vec<String> { keys_of(view, library, folder, 0, 2).unwrap().into_iter().map(Option::unwrap).collect() };
+        let (mut view, library, folder) = house_view();
+        // HOUSE holds 4, one of them not shown here: refused.
+        let all = keys(&view, &library, &folder);
+        assert!(view_order(&view, &library, &folder, &all).unwrap_err().contains("Every song"));
+        // Every entry shown: the entries in the order of the keys.
+        let source = |position, track| SourceEntry { position, track, path: PathBuf::from("/m/x.mp3") };
+        view.expected = Some(Expected::Playlist { id: 0xA1, name: "HOUSE".into(), parent: None, count: 3, order: "00000000000000AA".into() });
+        view.entries = vec![source(0, 1), source(1, 2), source(2, 2)];
+        let all = keys(&view, &library, &folder);
+        let shown = view_order(&view, &library, &folder, &all).unwrap();
+        let turned: Vec<String> = all.iter().rev().cloned().collect();
+        let mut back = view_order(&view, &library, &folder, &turned).unwrap();
+        back.reverse();
+        assert_eq!(back, shown);
+        // A row missing (a search) or named twice: refused.
+        assert!(view_order(&view, &library, &folder, &all[..2]).is_err());
+        assert!(view_order(&view, &library, &folder, &[all[0].clone(), all[0].clone(), all[1].clone()]).is_err());
+    }
+
     fn snapshot() -> MusicSnapshot {
         let mut files = HashMap::new();
         files.insert(1, Some(PathBuf::from("/m/a.mp3")));
@@ -1822,9 +1885,9 @@ mod tests {
         let raw = Arc::new(snapshot());
         let now = std::time::Instant::now();
         let mut pending = Vec::new();
-        add(&mut pending, Awaited::of(&Recorded::Created { id: 20, parent: Some(10), name: "Opener".into(), folder: false }, None, "New Playlist “Opener”".into(), now));
-        add(&mut pending, Awaited::of(&Recorded::Renamed { id: 11, from: "HOUSE".into(), to: "House".into() }, None, "Rename".into(), now));
-        add(&mut pending, Awaited::of(&Recorded::Deleted { id: 13, parent: None, name: "Loose".into(), folder: false }, None, "Undo".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Created { id: 20, parent: Some(10), name: "Opener".into(), folder: false }, "New Playlist “Opener”".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Renamed { id: 11, from: "HOUSE".into(), to: "House".into() }, "Rename".into(), now));
+        add(&mut pending, Awaited::of(&Recorded::Deleted { id: 13, parent: None, name: "Loose".into(), folder: false }, "Undo".into(), now));
         let confirmed = Confirmed::of(&raw, &pending, now);
         let dto = library_dto(&confirmed, 4);
         let node = |name: &str| dto.nodes.iter().find(|n| n.name == name).unwrap();
