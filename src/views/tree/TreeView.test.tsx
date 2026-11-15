@@ -162,12 +162,16 @@ describe("TreeView iTunes marks", () => {
     expect(row(held.id)?.getAttribute("data-droppable")).toBeNull();
   });
 
-  it("marks a playlist waiting for Music's library, which takes no drop, and hold beats waiting", () => {
+  it("marks a playlist waiting for Music's library, which takes drops unless it waits to be deleted, and hold beats waiting", () => {
     const waiting: TreeNode = { ...house, waiting: { badge: "renamed", tip: "Renamed from “A”." } };
     act(() => root.render(<TreeView nodes={[waiting, { ...held, waiting: { badge: "new", tip: "x" } }]} selectedId={house.id} onSelect={() => {}} dragging itunesDroppable onDropTracks={() => {}} />));
     expect(row(house.id)?.textContent).toContain("renamed");
     expect(row(house.id)?.textContent).not.toContain("live");
+    // What Music confirmed is edited at once (docs/plans/confirmed-view.md).
+    expect(row(house.id)?.getAttribute("data-droppable")).toBe("true");
+    act(() => root.render(<TreeView nodes={[{ ...house, waiting: { badge: "deleted", tip: "x" } }]} selectedId={house.id} onSelect={() => {}} dragging itunesDroppable onDropTracks={() => {}} />));
     expect(row(house.id)?.getAttribute("data-droppable")).toBeNull();
+    act(() => root.render(<TreeView nodes={[waiting, { ...held, waiting: { badge: "new", tip: "x" } }]} selectedId={house.id} onSelect={() => {}} dragging itunesDroppable onDropTracks={() => {}} />));
     expect(row(held.id)?.textContent).toContain("on hold");
     expect(row(held.id)?.textContent).not.toContain("new");
   });

@@ -47,6 +47,12 @@ export interface Itunes {
   /** Reads Music's library again now. */
   reload: () => void;
   /**
+   * The tree as the backend draws it now (Music's library with what Music
+   * confirmed), without reading Music again: after an edit, so the next one
+   * is checked against what that edit did. Null when it can't be had.
+   */
+  readNow: () => Promise<MusicLibrary | null>;
+  /**
    * The link's own state, held by the backend: the ticks, the edit mode and
    * its holds. Null until the section has been turned on.
    */
@@ -147,10 +153,19 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
   );
   const nodes = useMemo(() => (enabled ? itunesNodes(drawn, tickedSet, marks) : []), [enabled, drawn, tickedSet, marks]);
   const reload = useCallback(() => void read(true), [read]);
+  const readNow = useCallback(async () => {
+    try {
+      const next = await (await getBackend()).itunesLibrary(false);
+      setLibrary((current) => (current?.generation === next.generation ? current : next));
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
   const revision = library?.generation ?? 0;
 
   return useMemo(
-    () => ({ nodes, library, problem, revision, reload, link, setLink }),
-    [nodes, library, problem, revision, reload, link],
+    () => ({ nodes, library, problem, revision, reload, readNow, link, setLink }),
+    [nodes, library, problem, revision, reload, readNow, link],
   );
 }

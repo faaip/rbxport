@@ -627,6 +627,7 @@ async function realBackend(): Promise<Backend> {
     itunesClearHolds: () => invoke<MusicLinkState>("itunes_clear_holds"),
     onItunesProgress: (listener) => subscribe<MusicSendProgress>("itunes-progress", listener),
     itunesClearShrink: (id) => invoke<MusicLinkState>("itunes_clear_shrink", { id }),
+    itunesClearLate: () => invoke<MusicLinkState>("itunes_clear_late"),
     itunesCanary: () => invoke<MusicCanary>("itunes_canary"),
     itunesCanarySetup: (folder, track) => invoke<MusicLinkState>("itunes_canary_setup", { folder, track }),
     itunesEdit: (request) => invoke<MusicEditReport>("itunes_edit", { request }),

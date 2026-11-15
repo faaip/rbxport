@@ -307,3 +307,37 @@ The overlay is pruned physically, not masked, so clearing a hold never brings it
 1. **⌘Z of a just-made playlist goes ahead at once,** before iTunesLibrary lists it. It keeps Music's live empty count (read twice), the firewall's empty-only rule, `link.created` and the exact read-back. A folder's undo keeps waiting for what is in it.
 2. **The "beside" wait on undoing a folder's Create is dropped.** It still waits for anything waiting inside the folder.
 3. **b2 adds the "late" warning with Reload.** When Music's library still hasn't shown a confirmed edit after 2 minutes, a line in the iTunes bar says so, with Reload.
+
+## b2 as built (2026-11-15)
+
+/simplify ran, then the full Opus loop: CHANGES NEEDED, then GREENLIGHT in round 2.
+
+- **What edits are checked against.** `run` builds `Confirmed::of(raw, env.pending())`. Names, ticks, `check_target` and the send decision use the view.
+  - `known_for` (delete emptiness, the folder's two-read count) uses the raw read.
+  - Undo and Redo are built from the view (`Recorded::inverse`), while `not_shown_yet` stays raw.
+  - The tree, the open list and the drop's held set come from the view.
+  - A node waiting to be deleted has no `expected` (`Mark::leaving`).
+- **What still waits.**
+  - A delete (window deletes stay shadow-only).
+  - Undo of a folder's Create, for the folder itself and what waits inside it, not beside it.
+  - Undo of a playlist's Create, only while the raw read lists it with entries.
+  - Everything else goes ahead at once.
+- **When the view is let go** (`music_pending::forget` and `prune`):
+  - a "music state" refusal where the window's `expected` was the view itself;
+  - an Indeterminate end, or a stop not made by the person;
+  - a hold or a suspension;
+  - a record from another Music process, or one without a process;
+  - a read showing something else;
+  - 2 minutes;
+  - the section turned off, or a restart.
+- **The late warning.** `LATE` is kept for 10 minutes and shown in `LinkDto.late`, with Reload and OK (`itunes_clear_late`). A timer (`warn_when_late`) makes it show on time.
+- **The shrink detector merges.** `Expectation` gains `low`, `high` and `from`. `expect()` joins each event of an edit, and a next batch, into one expectation, so a raw read still at the start of the first batch isn't a cut. A single edit behaves as before, and the detector is still fed only read-backs.
+- **The window.** After an edit that changed Music, it waits for the tree as confirmed (`readNow`) before taking the next. Waiting nodes are editable, except those waiting to be deleted.
+- **Different from the design.**
+  - No ghosts: a node waiting to be deleted stays in the view, with no `expected`.
+  - `Confirmed::of` is built once per edit, not shared with the window's cached view.
+  - `Changed::place` is kept (P4b-2b); a wrong view in that case is let go by the rule above.
+- **Open NITs.**
+  - A merged round trip (Append then its Undo) can close early, at the count the library lags at.
+  - `e.from == new.before` could, contrived, join an unrelated edit.
+  - Tests still to add: a hold mid-chain through `overlay()`, and the detector's parity with and without a view.

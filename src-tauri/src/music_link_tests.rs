@@ -544,6 +544,9 @@ struct TestEnv {
     /// Runs after event `.0` was sent and read back: the world moving on
     /// between events.
     between: Option<(usize, Between)>,
+    /// What Music confirmed that the library read (`snapshot`) doesn't
+    /// show yet (b2).
+    pending: RefCell<Vec<crate::music_pending::Awaited>>,
 }
 
 impl Env for TestEnv {
@@ -589,6 +592,9 @@ impl Env for TestEnv {
         self.persisted.borrow_mut().push(link.clone());
         Ok(())
     }
+    fn pending(&self) -> Vec<crate::music_pending::Awaited> {
+        self.pending.borrow().clone()
+    }
     fn sent(&self, done: usize, total: usize, expect: Option<Expectation>) {
         self.progress.borrow_mut().push((done, total, expect));
         if let Some((at, between)) = &self.between {
@@ -623,6 +629,7 @@ fn env_with(music: Fake) -> TestEnv {
         persisted: RefCell::new(Vec::new()),
         progress: RefCell::new(Vec::new()),
         between: None,
+        pending: RefCell::new(Vec::new()),
     }
 }
 
@@ -2048,7 +2055,7 @@ fn counts(sizes: &[(u64, usize)]) -> MusicSnapshot {
 }
 
 fn expecting(before: u64, after: u64, at: Instant) -> Vec<Expectation> {
-    vec![Expectation { playlist: HOUSE, before, after, at }]
+    vec![Expectation::new(HOUSE, before, after, at)]
 }
 
 #[test]
@@ -2091,6 +2098,54 @@ fn an_append_to_an_empty_playlist_then_cut_to_three_alerts() {
     let mut open = expecting(10, 25, now);
     let raised = shrink_alerts(&counts(&[(HOUSE, 10)]), &counts(&[(HOUSE, 2)]), &ticked, &mut open, now);
     assert_eq!(raised.iter().map(|a| (a.before, a.after)).collect::<Vec<_>>(), [(25, Some(2))]);
+}
+
+#[test]
+fn edits_that_go_on_from_each_other_while_the_library_lags_join_and_a_read_between_them_is_part_way() {
+    let ticked: HashSet<u64> = [HOUSE].into_iter().collect();
+    let now = Instant::now();
+    // Two batches, 0 to 25 then 25 to 50: one expectation from 0.
+    let mut open = Vec::new();
+    expect(&mut open, Expectation::new(HOUSE, 0, 25, now));
+    expect(&mut open, Expectation::new(HOUSE, 25, 50, now));
+    assert_eq!((open.len(), open[0].before, open[0].after, open[0].low, open[0].high), (1, 0, 50, 0, 50));
+    // A read still at 0 is the library behind, not a cut.
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 0)]), &ticked, &mut open, now), []);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 25)]), &ticked, &mut open, now), []);
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 25)]), &counts(&[(HOUSE, 50)]), &ticked, &mut open, now), []);
+    assert_eq!(open, [], "shown");
+    // An Append of 50 then a Remove of 45: a read at 50 is between them, not done.
+    let mut open = Vec::new();
+    expect(&mut open, Expectation::new(HOUSE, 0, 50, now));
+    expect(&mut open, Expectation::new(HOUSE, 50, 5, now));
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 50)]), &ticked, &mut open, now), []);
+    assert_eq!(open.len(), 1, "still open at 50");
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 50)]), &counts(&[(HOUSE, 5)]), &ticked, &mut open, now), []);
+    assert_eq!(open, []);
+    // One that doesn't go on from it replaces it, as before.
+    let mut open = Vec::new();
+    expect(&mut open, Expectation::new(HOUSE, 0, 25, now));
+    expect(&mut open, Expectation::new(HOUSE, 30, 40, now));
+    assert_eq!((open[0].before, open[0].low), (30, 30));
+    // As each event tells it: from where its edit began, the count so far.
+    // Two 3-song batches, the library still at 0 throughout: no alert.
+    let mut open = Vec::new();
+    for (from, to) in [(0, 1), (0, 2), (0, 3), (3, 4), (3, 5), (3, 6)] {
+        expect(&mut open, Expectation::new(HOUSE, from, to, now));
+    }
+    assert_eq!((open.len(), open[0].before, open[0].after, open[0].low), (1, 0, 6, 0));
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 0)]), &ticked, &mut open, now), []);
+    // Appended, then undone before the library showed it: still no alert at 0.
+    let mut open = Vec::new();
+    for (from, to) in [(0, 1), (0, 2), (2, 1), (2, 0)] {
+        expect(&mut open, Expectation::new(HOUSE, from, to, now));
+    }
+    assert_eq!((open[0].before, open[0].after, open[0].high), (0, 0, 2));
+    assert_eq!(shrink_alerts(&counts(&[(HOUSE, 0)]), &counts(&[(HOUSE, 2)]), &ticked, &mut open, now), []);
+    // Nor does one after the first's window joined it.
+    let mut open = vec![Expectation::new(HOUSE, 0, 25, now)];
+    expect(&mut open, Expectation::new(HOUSE, 25, 50, now + EXPECT_FOR));
+    assert_eq!(open[0].before, 25);
 }
 
 #[test]
@@ -2937,4 +2992,125 @@ fn an_edit_merged_back_makes_a_shrink_hold_a_sent_edits_and_never_the_reverse() 
     after.hold_shrink(HOUSE, "HOUSE", "lost", 40);
     live.merge_edit(&before, &after);
     assert_eq!(live.holds[0].shrank_from, None);
+}
+
+// -------- the confirmed view (b2, docs/plans/confirmed-view.md)
+
+impl TestEnv {
+    /// Keeps what an edit Music read back as meant left, as `run_one` does.
+    fn confirm(&self, report: &Report, request: &EditRequest) {
+        let applied = report.applied.as_ref().expect("an edit that was sent");
+        let awaited = crate::music_pending::Awaited::of(applied, request.expected.first(), "edit".into(), self.now());
+        crate::music_pending::add(&mut self.pending.borrow_mut(), awaited);
+    }
+
+    /// The view the window draws: the library read with what Music confirmed.
+    fn view(&self) -> Arc<MusicSnapshot> {
+        Arc::clone(crate::music_pending::Confirmed::of(&self.snapshot(), &self.pending.borrow(), self.now()).view())
+    }
+
+    /// A request from the window, built from the view it draws.
+    fn ask(&self, edit: MusicEdit) -> EditRequest {
+        let view = self.view();
+        let expected = match &edit {
+            MusicEdit::CreatePlaylist { parent, .. } | MusicEdit::CreateFolder { parent, .. } => vec![Expected::of(&view, *parent).unwrap()],
+            other => other.touched().into_iter().map(|id| Expected::of(&view, Some(id)).unwrap()).collect(),
+        };
+        EditRequest { request: uuid::Uuid::new_v4().to_string(), edit, expected, confirmed: None, purpose: Purpose::Window }
+    }
+}
+
+/// Runs a request on a sending link with the journal watched by the Fake.
+fn send_request(env: &TestEnv, store: &mut LinkStore, request: &EditRequest) -> Report {
+    let (_dir, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    run(env, store, &journal, request)
+}
+
+#[test]
+fn a_playlist_just_made_takes_songs_and_two_renames_before_the_library_lists_it() {
+    // The library read (`snapshot`) never catches up in this test.
+    let env = self::env();
+    let mut store = sending_link();
+    let made = env.ask(MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Opener".into() });
+    let report = send_request(&env, &mut store, &made);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 });
+    env.confirm(&report, &made);
+    let id = *store.created.last().unwrap();
+    assert!(!env.snapshot().playlists.iter().any(|p| p.id == id), "the library doesn't list it yet");
+    // Songs dragged onto it, twice, then renamed twice: each checked against
+    // what Music confirmed, each sent.
+    for tracks in [vec![track_pid(1)], vec![track_pid(3), track_pid(4)]] {
+        let add = env.ask(MusicEdit::Append { playlist: id, tracks });
+        let report = send_request(&env, &mut store, &add);
+        assert!(matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+        env.confirm(&report, &add);
+    }
+    for name in ["Opener B", "Opener C"] {
+        let rename = env.ask(MusicEdit::Rename { id, name: name.into() });
+        let report = send_request(&env, &mut store, &rename);
+        assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+        env.confirm(&report, &rename);
+    }
+    let live = env.music.playlists.borrow().iter().find(|p| p.pid == id).map(|p| (p.name.clone(), p.entries.iter().map(|(_, t)| *t).collect::<Vec<_>>())).unwrap();
+    assert_eq!(live, ("Opener C".to_owned(), vec![track_pid(1), track_pid(3), track_pid(4)]));
+    let drawn = env.view();
+    let drawn = drawn.playlists.iter().find(|p| p.id == id).unwrap();
+    assert_eq!((drawn.name.as_str(), drawn.items.len()), ("Opener C", 3));
+}
+
+#[test]
+fn undoing_a_just_made_playlist_deletes_it_at_once_and_a_stale_view_is_refused() {
+    let env = self::env();
+    let mut store = sending_link();
+    let made = env.ask(MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Oops".into() });
+    let report = send_request(&env, &mut store, &made);
+    env.confirm(&report, &made);
+    let id = *store.created.last().unwrap();
+    // ⌘Z before the library lists it (the user's choice): the one empty delete.
+    let undo = report.applied.as_ref().unwrap().inverse(&env.view()).unwrap();
+    let report = send_request(&env, &mut store, &undo);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert!(!env.music.playlists.borrow().iter().any(|p| p.pid == id), "deleted in Music");
+    // A playlist renamed on the phone after Music confirmed rbxport's edit:
+    // the view is wrong, S5 refuses the next edit as stale, nothing is sent.
+    let env = self::env();
+    let mut store = sending_link();
+    let rename = env.ask(MusicEdit::Rename { id: DISCO, name: "Disco B".into() });
+    let report = send_request(&env, &mut store, &rename);
+    env.confirm(&report, &rename);
+    env.music.playlists.borrow_mut().iter_mut().find(|p| p.pid == DISCO).unwrap().name = "From the phone".into();
+    let sends = env.music.sends.get();
+    let again = env.ask(MusicEdit::Rename { id: DISCO, name: "Disco C".into() });
+    let report = send_request(&env, &mut store, &again);
+    assert!(report.stale && refused(&report).contains("renamed or moved"), "{report:?}");
+    assert_eq!(env.music.sends.get(), sends, "nothing sent");
+}
+
+#[test]
+fn undo_redo_and_undo_of_a_just_made_playlist_and_an_appends_undo_go_ahead_before_the_library_shows_them() {
+    let env = self::env();
+    let mut store = sending_link();
+    let made = env.ask(MusicEdit::CreatePlaylist { parent: Some(DJ), name: "Opener".into() });
+    let report = send_request(&env, &mut store, &made);
+    env.confirm(&report, &made);
+    let mut record = report.applied.clone().unwrap();
+    // ⌘Z, ⇧⌘Z, ⌘Z, each built from what Music confirmed, each sent.
+    for _ in 0..3 {
+        let step = record.inverse(&env.view()).unwrap();
+        let report = send_request(&env, &mut store, &step);
+        assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+        env.confirm(&report, &step);
+        record = report.applied.clone().unwrap();
+    }
+    assert!(!env.music.playlists.borrow().iter().any(|p| p.name == "Opener"), "made, undone, redone and undone");
+    // Songs added to HOUSE, then undone before the library shows them.
+    let add = env.ask(MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(5), track_pid(6)] });
+    let report = send_request(&env, &mut store, &add);
+    env.confirm(&report, &add);
+    let before = env.snapshot().playlists.iter().find(|p| p.id == HOUSE).unwrap().items.clone();
+    let undo = report.applied.as_ref().unwrap().inverse(&env.view()).unwrap();
+    let report = send_request(&env, &mut store, &undo);
+    assert!(matches!(report.verdict, Verdict::Sent { events: 2 }), "{report:?}");
+    assert_eq!(entries_of(&env, 101), before, "back to what it held");
 }

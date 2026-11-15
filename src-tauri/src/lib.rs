@@ -753,6 +753,7 @@ pub fn run() {
             music_link::app::itunes_stop,
             music_link::app::itunes_clear_holds,
             music_link::app::itunes_clear_shrink,
+            music_link::app::itunes_clear_late,
             music_link::app::itunes_canary,
             music_link::app::itunes_canary_setup,
             music_link::app::itunes_edit,

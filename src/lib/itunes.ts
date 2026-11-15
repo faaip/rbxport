@@ -61,6 +61,11 @@ export function itunesLabel(label: string): string | null {
 
 const WAIT_TIP = "Music has it. Waiting for Music's library…";
 
+/** Waiting to be deleted in Music: nothing is edited on its way out. */
+export function leaving(node: Pick<TreeNode, "waiting">): boolean {
+  return node.waiting?.badge === "deleted";
+}
+
 /** How the tree draws a node Music has an edit for that its library hasn't shown. */
 function waitingOf(node: MusicNode): Pick<TreeNode, "waiting"> {
   const w = node.waiting;

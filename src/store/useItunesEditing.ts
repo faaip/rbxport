@@ -61,6 +61,8 @@ export interface ItunesEditing {
    */
   notSent: EditNote | null;
   dismissNotSent: () => void;
+  /** OK on the late warning. */
+  clearLate: () => void;
 }
 
 export interface ItunesEditingDeps {
@@ -76,7 +78,7 @@ export interface ItunesEditingDeps {
 }
 
 export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, askName, untitled }: ItunesEditingDeps): ItunesEditing {
-  const { library, link, setLink } = itunes;
+  const { library, link, setLink, readNow } = itunes;
   const editing = link?.mode === "shadow";
   const [busy, setBusy] = useState(false);
   const [notSent, setNotSent] = useState<EditNote | null>(null);
@@ -173,6 +175,12 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
         if (!(await ask(text, { yes: deleting ? "Delete" : "Remove", no: "Cancel" }))) return false;
         answer = await backend.itunesEdit(editRequest(edit, shown, { count }));
       }
+      // An edit that changed Music: the next one is checked against what
+      // it did, so the tree Music confirmed is taken before letting go.
+      if (changedMusic(answer)) {
+        const next = await readNow();
+        if (next) latest.current = next;
+      }
       const note = editNote(answer);
       if (answer.verdict.kind === "checked") {
         // Kept in view in the iTunes bar; in the Log window as the status bar's notes are.
@@ -201,7 +209,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
         void runCheck();
       }
     }
-  }, [ask, nodeOf, refuse, report, runCheck, setLink]);
+  }, [ask, nodeOf, readNow, refuse, report, runCheck, setLink]);
 
   const rename = useCallback((node: TreeNode, name: string) => {
     void send({ kind: "rename", id: musicHex(node.id), name }, [expectedOf(node.id)], [node.id]);
@@ -299,6 +307,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   }, [call, link]);
   const clearHolds = useCallback(() => void call((b) => b.itunesClearHolds()), [call]);
   const clearShrink = useCallback((id: string) => void call((b) => b.itunesClearShrink(id)), [call]);
+  const clearLate = useCallback(() => void call((b) => b.itunesClearLate()), [call]);
   const stop = useCallback(() => {
     void getBackend().then((b) => b.itunesStop()).catch((e: unknown) => refuse(errorMessage(e)));
   }, [refuse]);
@@ -308,7 +317,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   return useMemo(() => ({
     editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent,
+    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate,
   }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent]);
+    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate]);
 }

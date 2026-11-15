@@ -6,6 +6,7 @@
  * the track table does; thousands of playlists cost the same as ten.
  */
 import { SearchField } from "@/components/SearchField";
+import { leaving } from "@/lib/itunes";
 import { TREE_SEARCH_OPTIONS } from "@/lib/search";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -759,7 +760,7 @@ export const TreeView = memo(function TreeView({
             open={!collapsed.has(node.id)}
             onSelect={onSelect}
             onToggle={onToggle}
-            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist" && !node.held && !node.waiting))}
+            droppable={Boolean(dragging) && (node.kind === "playlist" || (itunesDroppable && node.kind === "itunesPlaylist" && !node.held && !leaving(node)))}
             deviceDroppable={Boolean(dragging && canDropToDevicePlaylists && onDropDeviceTracks) && node.kind === "devicePlaylist"}
             onDropTracks={onDropTracks}
             onDropDeviceTracks={onDropDeviceTracks ? () => onDropDeviceTracks(node) : undefined}

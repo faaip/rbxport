@@ -1072,6 +1072,11 @@ pub trait Env {
     fn reads(&self) -> u64 {
         0
     }
+    /// What Music confirmed that its library hasn't shown yet: laid on
+    /// [`Env::snapshot`], it is what an edit is checked against (b2).
+    fn pending(&self) -> Vec<crate::music_pending::Awaited> {
+        Vec::new()
+    }
 }
 
 /// One check the pipeline ran.
@@ -1148,7 +1153,40 @@ pub struct Expectation {
     pub playlist: u64,
     pub before: u64,
     pub after: u64,
+    /// The lowest and highest count any of its edits left or started
+    /// from: a read anywhere in between is Music's library part-way
+    /// through them. For one edit, the lower and higher of before and after.
+    pub low: u64,
+    pub high: u64,
+    /// Where its newest edit began: each event of that edit is told with
+    /// it, so they all join.
+    pub from: u64,
     pub at: Instant,
+}
+
+impl Expectation {
+    #[must_use]
+    pub fn new(playlist: u64, before: u64, after: u64, at: Instant) -> Self {
+        Self { playlist, before, after, low: before.min(after), high: before.max(after), from: before, at }
+    }
+}
+
+/// Keeps a sent event's expectation (told after each event, from where its
+/// edit began). One that goes on from where an open expectation of that
+/// playlist ended (a second batch while Music's library still lags), or is
+/// a later event of the same edit, joins it, so a read still at the first
+/// batch's start isn't taken for a cut; any other replaces it, as before.
+pub fn expect(expected: &mut Vec<Expectation>, new: Expectation) {
+    let open = |e: &Expectation| new.at.saturating_duration_since(e.at) < EXPECT_FOR;
+    let joins = |e: &Expectation| e.playlist == new.playlist && (e.after == new.before || e.from == new.before) && open(e);
+    let joined = expected.iter().find(|e| joins(e)).map(|old| Expectation {
+        before: old.before,
+        low: old.low.min(new.low),
+        high: old.high.max(new.high),
+        ..new
+    });
+    expected.retain(|e| e.playlist != new.playlist);
+    expected.push(joined.unwrap_or(new));
 }
 
 struct Run<'a> {
@@ -1249,6 +1287,9 @@ impl Env for Counted<'_> {
     fn snapshot(&self) -> std::sync::Arc<MusicSnapshot> {
         self.env.snapshot()
     }
+    fn pending(&self) -> Vec<crate::music_pending::Awaited> {
+        self.env.pending()
+    }
     fn gate(&self, identity: Option<&Identity>) -> Result<(), String> {
         self.env.gate(identity)
     }
@@ -1308,7 +1349,11 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     let counted = Counted { env, music: Counting { music: env.music(), reads: std::cell::Cell::new(0) } };
     let env: &dyn Env = &counted;
     let start = env.now();
-    let snapshot = env.snapshot();
+    // Checked against what Music confirmed, laid on its library's read
+    // (b2): S5 reads every part of `expected` live before anything is
+    // sent. The raw read stays the second witness (`known_for`).
+    let raw = env.snapshot();
+    let snapshot = std::sync::Arc::clone(crate::music_pending::Confirmed::of(&raw, &env.pending(), env.now()).view());
     let names: HashMap<u64, &MusicPlaylist> = snapshot.playlists.iter().map(|p| (p.id, p)).collect();
     let name = |id: u64| names.get(&id).map_or_else(|| hex(id), |p| format!("\"{}\"", p.name));
     let edit = &request.edit;
@@ -1396,7 +1441,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     // moment ago that iTunesLibrary hasn't listed yet, and saves reading
     // every playlist's parent first. Its read-back still checks that exactly
     // one playlist was made, of that kind, with that name, in that folder.
-    let known = known_for(edit, &snapshot, ticked);
+    let known = known_for(edit, &raw, ticked);
     // The facts are as old as the start of the read behind them.
     let read_at = env.now();
     let (facts, ids) = match music_shadow::read_facts(env.music(), &edit.touched(), edit.tracks(), &known) {
@@ -2223,7 +2268,7 @@ struct Progress {
 
 impl Progress {
     fn expectation(&self, at: Instant) -> Option<Expectation> {
-        Some(Expectation { playlist: self.playlist?, before: self.before, after: self.after, at })
+        Some(Expectation::new(self.playlist?, self.before, self.after, at))
     }
 }
 
@@ -3019,12 +3064,11 @@ pub fn shrink_alerts(
         if let Some(at) = expected.iter().position(|e| e.playlist == p.id) {
             let e = &expected[at];
             let grows = e.after > e.before;
-            let lowest = e.before.min(e.after);
             match is {
-                Some(n) if n == e.after || (grows && n > e.after) => {
+                Some(n) if n == e.after || (grows && n > e.high) => {
                     expected.remove(at);
                 }
-                Some(n) if n >= lowest || !shrank(e.after, n) => {}
+                Some(n) if n >= e.low || !shrank(e.after, n) => {}
                 // Cut below what an edit rbxport just sent left (iCloud
                 // putting back an old copy, say): about that edit.
                 _ => {
@@ -3471,20 +3515,64 @@ pub mod app {
     static EPOCH: AtomicU64 = AtomicU64::new(0);
 
     /// Changes PENDING, a leaf: nothing is locked while it is held.
-    fn with_pending(change: impl FnOnce(&mut Vec<crate::music_pending::Awaited>)) {
+    fn with_pending<T>(change: impl FnOnce(&mut Vec<crate::music_pending::Awaited>) -> T) -> T {
         let mut pending = PENDING.lock();
         // Nothing waiting is the common case: no copy to compare against.
         let before = (!pending.is_empty()).then(|| pending.clone());
-        change(&mut pending);
+        let out = change(&mut pending);
         if before.map_or(!pending.is_empty(), |before| *pending != before) {
             EPOCH.fetch_add(1, Ordering::SeqCst);
         }
+        out
     }
 
-    /// What Music confirmed that its library hasn't shown, with what has
-    /// waited too long let go, and its epoch.
-    pub(crate) fn overlay() -> (u64, Vec<crate::music_pending::Awaited>) {
-        with_pending(|pending| crate::music_pending::settle(pending, None, Instant::now()));
+    /// Edits Music confirmed that its library still didn't show after
+    /// [`crate::music_pending::WAIT_FOR`]: for the window's warning, with
+    /// Reload, for a few minutes. A leaf.
+    static LATE: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+    const LATE_SHOWN: Duration = Duration::from_secs(10 * 60);
+
+    /// [`crate::music_pending::settle`], keeping what was late.
+    fn settle_pending(pending: &mut Vec<crate::music_pending::Awaited>, read: Option<&MusicSnapshot>) {
+        let now = Instant::now();
+        let late = crate::music_pending::settle(pending, read, now);
+        if !late.is_empty() {
+            LATE.lock().extend(late.into_iter().map(|label| (label, now)));
+        }
+    }
+
+    fn late_now() -> Vec<String> {
+        let mut late = LATE.lock();
+        late.retain(|(_, at)| at.elapsed() < LATE_SHOWN);
+        late.iter().map(|(label, _)| label.clone()).collect()
+    }
+
+    /// The window's OK on the late warning.
+    #[tauri::command]
+    pub async fn itunes_clear_late(state: State<'_, Arc<AppState>>) -> AppResult<LinkDto> {
+        LATE.lock().clear();
+        let dir = dir(&state);
+        let link = LINK.lock();
+        let (at, store) = link.as_ref().filter(|(at, _)| *at == dir).ok_or_else(not_open)?;
+        Ok(dto(at, store))
+    }
+
+    /// What Music confirmed that its library hasn't shown, laid on `raw`
+    /// to tell what is late, and its epoch. What a hold or the suspension
+    /// stands against, what another Music confirmed, and what waited too
+    /// long are let go first. Never called holding LINK or SNAPSHOT.
+    pub(crate) fn overlay(raw: Option<&MusicSnapshot>) -> (u64, Vec<crate::music_pending::Awaited>) {
+        // Nothing waiting, the common case: no locks taken, no Music asked.
+        if PENDING.lock().is_empty() {
+            return (EPOCH.load(Ordering::SeqCst), Vec::new());
+        }
+        let music = crate::music_sender::music_process();
+        let (held, suspended): (std::collections::HashSet<u64>, bool) =
+            LINK.lock().as_ref().map(|(_, store)| (store.holds.iter().map(|h| h.id).collect(), store.suspended.is_some())).unwrap_or_default();
+        with_pending(|pending| {
+            crate::music_pending::prune(pending, &|id| held.contains(&id), suspended, music);
+            settle_pending(pending, raw);
+        });
         let pending = PENDING.lock();
         (EPOCH.load(Ordering::SeqCst), pending.clone())
     }
@@ -3492,8 +3580,34 @@ pub mod app {
     /// Lets go of everything waiting: the section is off, and it holds paths.
     pub(crate) fn forget_pending() {
         with_pending(Vec::clear);
+        LATE.lock().clear();
     }
-    /// A read for a refused edit is running (macOS 11, 12).
+
+    /// The late warning comes on time even when Music's library never
+    /// changes (nothing else would make the window ask): once what waits
+    /// expires, the window is told to draw again. One timer at a time.
+    fn warn_when_late<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+        static TIMING: AtomicBool = AtomicBool::new(false);
+        if TIMING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let app = app.clone();
+        std::thread::spawn(move || loop {
+            let next = PENDING.lock().iter().map(|a| a.at + crate::music_pending::WAIT_FOR).min();
+            let Some(next) = next else {
+                TIMING.store(false, Ordering::SeqCst);
+                // One added just now, while this was stopping, still gets its timer.
+                if PENDING.lock().is_empty() || TIMING.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                continue;
+            };
+            std::thread::sleep(next.saturating_duration_since(Instant::now()) + Duration::from_millis(200));
+            crate::itunes_link::view_changed(&app);
+        });
+    }
+    /// A read for a delete that waits for Music's library is running
+    /// (macOS 11, 12, where Music sends no notice).
     static CATCHING_UP: AtomicBool = AtomicBool::new(false);
     /// The re-read worker is running.
     static REREADING: AtomicBool = AtomicBool::new(false);
@@ -3635,9 +3749,12 @@ pub mod app {
         pub suspended: Option<Suspension>,
         pub paused: bool,
         pub journal: String,
-        /// Edits Music confirmed that its library hasn't shown yet: for the
-        /// window to draw as waiting, never to edit from.
+        /// Edits Music confirmed that its library hasn't shown yet, for
+        /// the iTunes bar.
         pub pending: Vec<PendingDto>,
+        /// Edits its library still didn't show after 2 minutes: the bar
+        /// warns, with Reload.
+        pub late: Vec<String>,
     }
 
     /// One edit waiting for Music's library, by node id (`music_pending`).
@@ -3674,7 +3791,10 @@ pub mod app {
             suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
             journal: Journal::at(dir).path().to_string_lossy().into_owned(),
-            pending: overlay().1.iter().map(pending_dto).collect(),
+            // Only listed: LINK is held here, so nothing is settled or
+            // pruned (that takes LINK, or is judged against a read).
+            pending: PENDING.lock().iter().filter(|a| a.live(Instant::now())).map(pending_dto).collect(),
+            late: late_now(),
         }
     }
 
@@ -3694,7 +3814,7 @@ pub mod app {
     /// Called in the order the reads were kept, under `itunes_link`'s
     /// JUDGING, and never holding SNAPSHOT.
     pub(crate) fn observe(before: Option<&MusicSnapshot>, after: &MusicSnapshot) {
-        with_pending(|pending| crate::music_pending::settle(pending, Some(after), Instant::now()));
+        with_pending(|pending| settle_pending(pending, Some(after)));
         let mut link = LINK.lock();
         let Some((dir, store)) = link.as_mut() else { return };
         let first = !BASELINED.swap(true, Ordering::SeqCst);
@@ -4018,6 +4138,10 @@ pub mod app {
             Arc::clone(&self.snapshot.lock())
         }
 
+        fn pending(&self) -> Vec<crate::music_pending::Awaited> {
+            overlay(Some(&self.snapshot())).1
+        }
+
         fn refresh(&self) -> Result<(), String> {
             crate::itunes_link::refresh_now(&self.app).map_err(|e| e.full_message())?;
             *self.snapshot.lock() = crate::itunes_link::snapshot().map_err(|e| e.full_message())?;
@@ -4069,9 +4193,7 @@ pub mod app {
             use tauri::Emitter as _;
             crate::itunes_link::sent_just_now();
             if let Some(expect) = expect {
-                let mut expected = EXPECTED.lock();
-                expected.retain(|e| e.playlist != expect.playlist);
-                expected.push(expect);
+                super::expect(&mut EXPECTED.lock(), expect);
             }
             if let Err(e) = self.app.emit(PROGRESS_EVENT, ProgressDto { done, total }) {
                 tracing::warn!(target: "music_link", "progress could not be shown: {e}");
@@ -4100,10 +4222,11 @@ pub mod app {
         AppError::new(ErrorKind::Conflict, "Another iTunes edit is still running.")
     }
 
-    /// What Edit › Undo calls an edit, by the names in the newest read.
+    /// What Edit › Undo calls an edit, by the names as Music confirmed them.
     fn label_now(recorded: &Recorded) -> String {
-        let snapshot = crate::itunes_link::latest();
-        recorded.label(&|id: u64| snapshot.as_deref().map_or_else(|| crate::itunes_link::hex(id), |s| super::name_in(s, id)))
+        let confirmed = crate::itunes_link::confirmed();
+        let view = confirmed.as_ref().map(|(_, c, _)| c.view());
+        recorded.label(&|id: u64| view.map_or_else(|| crate::itunes_link::hex(id), |s| super::name_in(s, id)))
     }
 
     /// The app's side of one run: the store copied out, so a slow edit never
@@ -4118,6 +4241,18 @@ pub mod app {
             tracing::error!(target: "music_link", "the link settings could not be saved after an edit: {}", e.full_message());
             report.checks.push(super::Check { name: "settings".into(), passed: false, detail: e.full_message(), ms: 0 });
         }
+        // What Music confirmed of what the edit touched is let go, so the
+        // next edit is checked against Music's library as it reads, when
+        // it was wrong (Music didn't hold it: S5 refused what the window
+        // showed, and that was the view, not an older drawing of it), or
+        // when the edit ended in doubt.
+        let refused_by_music = report.checks.iter().any(|c| !c.passed && c.name == "music state");
+        let view_wrong = refused_by_music
+            && crate::itunes_link::confirmed().is_some_and(|(_, view, _)| request.expected.iter().all(|e| super::Expected::of(view.view(), e.id()).as_ref() == Some(e)));
+        if view_wrong || matches!(report.verdict, super::Verdict::Indeterminate { .. } | super::Verdict::Stopped { by_you: false, .. }) {
+            with_pending(|pending| crate::music_pending::forget(pending, &request.edit.touched()));
+            crate::itunes_link::view_changed(app);
+        }
         if let Some(applied) = &report.applied {
             reread_later(app, applied);
             // Built before PENDING is locked, and the newest read taken only
@@ -4130,15 +4265,15 @@ pub mod app {
             let awaited = awaited.with_files(crate::itunes_link::files_for(&missing));
             // Not once the section is off: what it held is let go then.
             // What waited too long goes first, so nothing stale is joined.
+            let awaited = awaited.in_process(env.music().process());
             if crate::itunes_link::watching() {
-                with_pending(|pending| {
-                    crate::music_pending::settle(pending, None, Instant::now());
-                    crate::music_pending::add(pending, awaited);
-                });
+                with_pending(|pending| crate::music_pending::add(pending, awaited));
+                warn_when_late(app);
             }
-            // A slow edit Music's library already shows waits for nothing.
+            // A slow edit Music's library already shows waits for nothing;
+            // what waited too long goes too.
             let read = crate::itunes_link::latest();
-            with_pending(|pending| crate::music_pending::settle(pending, read.as_deref(), Instant::now()));
+            with_pending(|pending| settle_pending(pending, read.as_deref()));
             // The window draws what Music confirmed from the library it reads.
             crate::itunes_link::view_changed(app);
         }
@@ -4184,7 +4319,8 @@ pub mod app {
             }
             let report = run_one(&app, backups, &request)?;
             if let Some(applied) = &report.applied {
-                state.edit_history.lock().record_music(label_now(applied), applied.clone());
+                let label = label_now(applied);
+                state.edit_history.lock().record_music(label, applied.clone());
                 crate::commands::announce_history(&app, &state);
             }
             Ok(report)
@@ -4213,22 +4349,29 @@ pub mod app {
         if state.edit_history.lock().music_next(undo).is_none_or(|next| next.seq != entry.seq) {
             return Err(AppError::new(ErrorKind::Conflict, format!("Choose {} again: the history changed meanwhile.", if undo { "Undo" } else { "Redo" })));
         }
-        // The inverse is built from Music's state: iTunesLibrary is read
-        // now, unless the last read already shows every change Music has
-        // announced. What it still cannot build, Music no longer holds,
-        // unless the read shows the state before the edit while it is
-        // recent (iTunesLibrary lags), or no read was taken (the link not
-        // watching).
-        if !crate::itunes_link::read_is_current() {
+        // The inverse is built from Music's state as confirmed (b2): from
+        // what Music read back, where its library hasn't shown it yet, and
+        // otherwise from iTunesLibrary, read now unless the last read
+        // already shows every change Music has announced. What it still
+        // cannot build, Music no longer holds, unless the read shows the
+        // state before the edit while it is recent (iTunesLibrary lags),
+        // or no read was taken (the link not watching).
+        // Not for a Redo of an undone Create: the library must stop listing
+        // the playlist first, and only a read shows that.
+        let object = crate::music_pending::object_of(&entry.record);
+        let confirmed_here = !matches!(entry.record, Recorded::Deleted { .. }) && PENDING.lock().iter().any(|a| a.object == object);
+        if !confirmed_here && !crate::itunes_link::read_is_current() {
             crate::itunes_link::refresh_now_unless_current(app)?;
         }
         // An edit Music's library still hasn't shown waits, with no Keep or
         // Take Out: the window shows it waiting.
-        if let Some(why) = crate::music_pending::refusal_for_step(&PENDING.lock(), &entry.record, Instant::now()) {
+        let raw = crate::itunes_link::latest();
+        if let Some(why) = crate::music_pending::refusal_for_step(&PENDING.lock(), &entry.record, raw.as_deref(), Instant::now()) {
             return Err(AppError::new(ErrorKind::Conflict, why));
         }
-        let snapshot = crate::itunes_link::snapshot()?;
-        let ran = match entry.record.inverse(&snapshot) {
+        crate::itunes_link::snapshot()?;
+        let (_, confirmed, snapshot) = crate::itunes_link::confirmed().ok_or_else(|| AppError::new(ErrorKind::NotFound, "Music's library has not been read."))?;
+        let ran = match entry.record.inverse(confirmed.view()) {
             Ok(request) => Ok(run_one(app, crate::music_backup::root(&state.backup_destination()), &request)?),
             Err(why) => Err(why),
         };

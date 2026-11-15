@@ -287,7 +287,7 @@ const MUSIC_LIBRARY: MusicLibrary = {
 
 /** The mock's iTunes link: read-only until shadow mode is chosen. */
 let musicLink: MusicLinkState = {
-  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/tmp/music-journal.jsonl", pending: [],
+  mode: "readOnly", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/tmp/music-journal.jsonl", pending: [], late: [],
 };
 let musicLinkOpen = false;
 const MUSIC_FOLDER = "/Users/me/Music/iTunes/iTunes Media/Music";
@@ -3793,6 +3793,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     itunesSetMode: (mode) => wait((musicLink = { ...musicLink, mode })),
     itunesPause: (paused) => wait((musicLink = { ...musicLink, paused })),
     itunesClearShrink: (id) => wait((musicLink = { ...musicLink, holds: musicLink.holds.filter((h) => h.id !== id || !h.shrink) })),
+    itunesClearLate: () => wait((musicLink = { ...musicLink, late: [] })),
     itunesCanary: () => wait<MusicCanary>({ kind: "passed", version: { music: "1.5.6", os: "24G517" } }),
     itunesCanarySetup: () => wait({ ...musicLink }),
     itunesSetSend: (send, sendTop) => wait((musicLink = { ...musicLink, send: [...send], sendTop })),

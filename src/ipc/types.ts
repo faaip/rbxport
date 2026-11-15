@@ -1142,6 +1142,8 @@ export interface Backend {
   itunesClearHolds(): Promise<MusicLinkState>;
   /** That Was Me: clears one playlist's shrink hold. */
   itunesClearShrink(id: string): Promise<MusicLinkState>;
+  /** OK on the late warning. */
+  itunesClearLate(): Promise<MusicLinkState>;
   /** How far a sending iTunes edit has got. */
   onItunesProgress(listener: (progress: MusicSendProgress) => void): () => void;
   /** The version check on the sandbox playlist; asks for the sandbox first if none is set up. */
@@ -2412,6 +2414,8 @@ export interface MusicLinkState {
    * (docs/plans/confirmed-view.md).
    */
   pending: MusicPending[];
+  /** Edits Music's library still didn't show after 2 minutes, by their Undo label: the bar warns, with Reload. */
+  late: string[];
 }
 
 /** One object with an edit waiting for Music's library, by node id. */

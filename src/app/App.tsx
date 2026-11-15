@@ -75,7 +75,7 @@ import { columnContextFor, useColumns, type ColumnContext } from "@/store/useCol
 import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
-import { itunesLabel } from "@/lib/itunes";
+import { itunesLabel, leaving } from "@/lib/itunes";
 import { stillSending } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
@@ -1220,14 +1220,16 @@ function AppBody() {
   });
   /**
    * The open list is one of Music's playlists, and edits to it are taken: not
-   * on hold, and not waiting for Music's library. Read from the tree as it is
-   * now, not the node as it was when clicked, so a hold or a wait that comes
-   * later takes effect.
+   * on hold, and not waiting to be deleted. What Music confirmed and its
+   * library hasn't shown yet is edited at once: each edit is checked against
+   * it, live (docs/plans/confirmed-view.md). Read from the tree as it is
+   * now, not the node as it was when clicked, so a hold that comes later
+   * takes effect.
    */
   const selectedItunes = selectedNode?.kind === "itunesPlaylist" ? itunes.nodes.find((n) => n.id === selectedNode.id) : undefined;
-  const itunesPlaylistEditable = itunesEdit.editing && selectedItunes !== undefined && !selectedItunes.held && !selectedItunes.waiting;
+  const itunesPlaylistEditable = itunesEdit.editing && selectedItunes !== undefined && !selectedItunes.held && !leaving(selectedItunes);
   const itunesFolders = useMemo(
-    () => itunes.nodes.filter((n) => n.kind === "itunesFolder" && !n.waiting).map((n) => ({ id: n.id, name: n.name })),
+    () => itunes.nodes.filter((n) => n.kind === "itunesFolder" && !leaving(n)).map((n) => ({ id: n.id, name: n.name })),
     [itunes.nodes],
   );
   const itunesMenu = useCallback((node: TreeNode): ItunesMenuOptions => {
@@ -1235,8 +1237,8 @@ function AppBody() {
     const parentOf = itunes.library?.nodes.find((n) => n.id === node.id)?.parentId ?? "";
     return {
       // A playlist or folder on hold is read-only until checked in Music,
-      // and one waiting for Music's library until the library shows it.
-      editing: itunesEdit.editing && !itunesEdit.busy && !node.held && !node.waiting,
+      // and one on its way out (waiting to be deleted) is not edited.
+      editing: itunesEdit.editing && !itunesEdit.busy && !node.held && !leaving(node),
       paused: link?.paused === true,
       folders: itunesFolders.filter((f) => f.id !== parentOf && f.id !== node.id),
       emptyFolder: !(itunes.library?.nodes.some((n) => n.parentId === node.id) ?? true),
@@ -3883,6 +3885,8 @@ function AppBody() {
         working={itunesStep}
         notSent={itunesEdit.notSent}
         onDismissNotSent={itunesEdit.dismissNotSent}
+        onReload={itunes.reload}
+        onClearLate={itunesEdit.clearLate}
       />
       <StatusBar
         jobs={jobList}

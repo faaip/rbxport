@@ -20,7 +20,7 @@ const held = vi.hoisted(() => {
 });
 
 const LINK: MusicLinkState = {
-  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [],
+  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [], late: [],
 };
 
 vi.mock("@/ipc/client", () => ({
@@ -82,6 +82,10 @@ function Probe() {
     library: shownLibrary,
     link: shownLink,
     setLink: () => undefined,
+    readNow: () => {
+      held.calls.push("readNow");
+      return Promise.resolve(shownLibrary);
+    },
   } as unknown as Itunes;
   editing = useItunesEditing({
     itunes,

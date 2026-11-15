@@ -48,6 +48,8 @@ confirmed the edit.
 
 ## Safety rules
 
+> **Superseded in part (2026-11-15, item 4 b2, the user's choice):** "Nothing the window sends is built from the overlay" no longer holds. Edits are checked against the confirmed view, which S5 checks live; see `confirmed-view.md`.
+
 - **It shows only what Music's read-back confirmed.** Shadow and not-sent edits
   show nothing, and so does an unknown outcome.
 - **Nothing the window sends is built from the overlay.** A pending node has no

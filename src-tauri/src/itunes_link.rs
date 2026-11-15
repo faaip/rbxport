@@ -440,14 +440,14 @@ fn children_of(snapshot: &MusicSnapshot) -> HashMap<Option<u64>, Vec<&MusicPlayl
     children
 }
 
-/// The tree as drawn: `confirmed`'s view, with every `expected` from the
-/// raw read Music's library gave (b1: nothing an edit is checked against
-/// comes from what is drawn as waiting).
-fn library_dto(confirmed: &crate::music_pending::Confirmed, raw: &MusicSnapshot, generation: u64) -> MusicLibraryDto {
+/// The tree as drawn and as edits are checked against: `confirmed`'s view
+/// (b2; S5 reads every `expected` live). A node waiting to be deleted has
+/// no `expected`: nothing is edited on its way out.
+fn library_dto(confirmed: &crate::music_pending::Confirmed, generation: u64) -> MusicLibraryDto {
     let snapshot = &**confirmed.view();
     let marks = confirmed.marks();
     let children = children_of(snapshot);
-    let mut expected = crate::music_link::Expected::all(raw);
+    let mut expected = crate::music_link::Expected::all(snapshot);
     let mut nodes = Vec::with_capacity(snapshot.playlists.len());
     let mut stack: Vec<(&MusicPlaylist, Option<u64>, u32)> =
         children.get(&None).map(|top| top.iter().rev().map(|p| (*p, None, 0)).collect()).unwrap_or_default();
@@ -468,7 +468,7 @@ fn library_dto(confirmed: &crate::music_pending::Confirmed, raw: &MusicSnapshot,
             depth,
             count: u32::try_from(local).unwrap_or(u32::MAX),
             not_downloaded: u32::try_from(playlist.items.len() - local).unwrap_or(u32::MAX),
-            expected: expected.remove(&playlist.id).filter(|_| mark.is_none()),
+            expected: expected.remove(&playlist.id).filter(|_| !mark.is_some_and(crate::music_pending::Mark::leaving)),
             waiting: mark.map(waiting_dto),
             resort: mark.is_some_and(|m| m.resort),
         });
@@ -476,7 +476,7 @@ fn library_dto(confirmed: &crate::music_pending::Confirmed, raw: &MusicSnapshot,
             stack.extend(below.iter().rev().map(|child| (*child, Some(playlist.id), depth + 1)));
         }
     }
-    MusicLibraryDto { generation, nodes, top: crate::music_link::Expected::of(raw, None) }
+    MusicLibraryDto { generation, nodes, top: crate::music_link::Expected::of(snapshot, None) }
 }
 
 /// The view drawn for the newest read: made again only when the read or
@@ -491,7 +491,7 @@ static CONFIRMED: parking_lot::Mutex<Option<((u64, u64), u64, Arc<crate::music_p
 /// `music_link`'s.
 pub(crate) fn confirmed() -> Option<(u64, Arc<crate::music_pending::Confirmed>, Arc<MusicSnapshot>)> {
     let (raw_generation, raw) = current()?;
-    let (epoch, pending) = crate::music_link::app::overlay();
+    let (epoch, pending) = crate::music_link::app::overlay(Some(&raw));
     let key = (raw_generation, epoch);
     let mut held = CONFIRMED.lock();
     if let Some((_, generation, view)) = held.as_ref().filter(|(at, _, _)| *at == key) {
@@ -600,7 +600,7 @@ pub async fn itunes_library(reload: bool) -> AppResult<MusicLibraryDto> {
         }
         Ok(confirmed().map_or_else(
             || MusicLibraryDto { generation: 0, nodes: Vec::new(), top: None },
-            |(generation, view, raw)| library_dto(&view, &raw, generation),
+            |(generation, view, _)| library_dto(&view, generation),
         ))
     })
     .await
@@ -746,22 +746,25 @@ pub async fn itunes_watch<R: tauri::Runtime>(app: tauri::AppHandle<R>, on: bool)
 /// Opens a Music playlist, or every playlist of a folder, as a view: its
 /// local files in Music's order, matched against the Collection.
 pub async fn open_view(state: &State<'_, Arc<AppState>>, playlist: String, spec: &ViewSpecDto) -> AppResult<ViewHandleDto> {
-    // Drawn as Music confirmed it; what a Remove must find comes from the
-    // raw read, and a list drawn as waiting takes no Remove yet (b1).
+    // As Music confirmed it, which is also what a Remove is checked against
+    // (b2); a list waiting to be deleted takes none.
     let confirmed = confirmed();
     let snapshot = confirmed.as_ref().map(|(_, view, _)| Arc::clone(view.view()));
     let id = parse_node_id(&playlist);
     // A single playlist's rows remember their entries, for Remove: the
     // view is built from these very entries, so a row's origin is its entry.
     let single = match (id, &snapshot, &confirmed) {
-        (Some(id), Some(snapshot), Some((_, view, raw))) => snapshot
+        (Some(id), Some(snapshot), Some((_, view, _))) => snapshot
             .playlists
             .iter()
             .find(|p| p.id == id && p.kind == MusicPlaylistKind::Playlist)
-            .map(|p| ItunesView {
-                expected: crate::music_link::Expected::of(raw, Some(id)).filter(|_| !view.marks().contains_key(&id)),
-                waiting: view.marks().get(&id).map(|m| m.label.clone()),
-                entries: entries_of(snapshot, p),
+            .map(|p| {
+                let deleted = view.marks().get(&id).filter(|m| m.leaving());
+                ItunesView {
+                    expected: crate::music_link::Expected::of(snapshot, Some(id)).filter(|_| deleted.is_none()),
+                    waiting: deleted.map(|m| m.label.clone()),
+                    entries: entries_of(snapshot, p),
+                }
             }),
         _ => None,
     };
@@ -789,9 +792,9 @@ fn file_name(path: &std::path::Path) -> String {
 /// An open view of one playlist: the state it was drawn from, and the
 /// entries it was built from, in Music's order.
 struct ItunesView {
-    /// None while it is drawn as waiting (b1).
+    /// None while it waits to be deleted.
     expected: Option<crate::music_link::Expected>,
-    /// What is waiting on it, by its Undo label.
+    /// The Undo label of the delete it waits for.
     waiting: Option<String>,
     entries: Vec<SourceEntry>,
 }
@@ -1199,8 +1202,9 @@ pub async fn itunes_match_tracks(state: State<'_, Arc<AppState>>, ids: Vec<Strin
         }
         tracing::info!(target: "music_speed", index_ms, match_ms = rbl_core::time::millis(matching.elapsed()), files = paths.len(), "drop matched");
         // Which the playlist already holds, for the Add / Skip question.
-        let held: HashSet<u64> = match (playlist, current()) {
-            (Some(id), Some((_, snapshot))) => snapshot.playlists.iter().find(|p| p.id == id).map(|p| p.items.iter().copied().collect()).unwrap_or_default(),
+        // As Music confirmed it: songs added a moment ago are asked about too.
+        let held: HashSet<u64> = match (playlist, confirmed()) {
+            (Some(id), Some((_, view, _))) => view.view().playlists.iter().find(|p| p.id == id).map(|p| p.items.iter().copied().collect()).unwrap_or_default(),
             _ => HashSet::new(),
         };
         remember(&matches);
@@ -1812,34 +1816,37 @@ mod tests {
     }
 
     #[test]
-    fn what_is_drawn_as_waiting_has_no_expected_state_and_the_rest_the_raw_reads() {
-        use crate::music_link::Recorded;
-        use crate::music_pending::{add, Awaited, Confirmed};
+    fn what_music_confirmed_is_what_an_edit_is_checked_against_and_a_delete_on_its_way_takes_none() {
+        use crate::music_link::{Expected, Recorded};
+        use crate::music_pending::{add, Awaited, Badge, Confirmed};
         let raw = Arc::new(snapshot());
         let now = std::time::Instant::now();
         let mut pending = Vec::new();
         add(&mut pending, Awaited::of(&Recorded::Created { id: 20, parent: Some(10), name: "Opener".into(), folder: false }, None, "New Playlist “Opener”".into(), now));
         add(&mut pending, Awaited::of(&Recorded::Renamed { id: 11, from: "HOUSE".into(), to: "House".into() }, None, "Rename".into(), now));
-        let dto = library_dto(&Confirmed::of(&raw, &pending, now), &raw, 4);
+        add(&mut pending, Awaited::of(&Recorded::Deleted { id: 13, parent: None, name: "Loose".into(), folder: false }, None, "Undo".into(), now));
+        let confirmed = Confirmed::of(&raw, &pending, now);
+        let dto = library_dto(&confirmed, 4);
         let node = |name: &str| dto.nodes.iter().find(|n| n.name == name).unwrap();
         let made = node("Opener");
         assert_eq!((made.parent_id.as_str(), made.depth, made.resort), (node_id(10).as_str(), 1, true));
-        assert_eq!(made.waiting.as_ref().map(|w| w.badge), Some(crate::music_pending::Badge::New));
-        assert!(made.expected.is_none());
+        assert_eq!(made.waiting.as_ref().map(|w| w.badge), Some(Badge::New));
+        // What an edit of it is checked against: as Music confirmed it.
+        assert_eq!(made.expected, Expected::of(confirmed.view(), Some(20)));
+        assert!(matches!(&made.expected, Some(Expected::Playlist { count: 0, parent: Some(10), .. })));
         let renamed = node("House");
-        assert!(renamed.expected.is_none());
+        assert!(matches!(&renamed.expected, Some(Expected::Playlist { name, .. }) if name == "House"));
         assert_eq!(renamed.waiting.as_ref().and_then(|w| w.renamed_from.as_deref()), Some("HOUSE"));
-        // The rest, and the top level, as the raw read has them.
-        let all = crate::music_link::Expected::all(&raw);
-        assert_eq!(node("DJ").expected.as_ref(), all.get(&10));
-        assert!(node("DJ").waiting.is_none() && !node("DJ").resort);
-        assert_eq!(dto.top, crate::music_link::Expected::of(&raw, None));
+        // DJ holds the new playlist now; the deleted one has no state to edit.
+        assert!(matches!(&node("DJ").expected, Some(Expected::Folder { children, .. }) if children.contains(&20)));
+        assert!(node("Loose").expected.is_none());
+        assert_eq!(dto.top, Expected::of(confirmed.view(), None));
     }
 
     #[test]
     fn the_tree_nests_by_parent_and_counts_entries_without_a_file() {
         let raw = Arc::new(snapshot());
-        let dto = library_dto(&crate::music_pending::Confirmed::of(&raw, &[], std::time::Instant::now()), &raw, 3);
+        let dto = library_dto(&crate::music_pending::Confirmed::of(&raw, &[], std::time::Instant::now()), 3);
         let shape: Vec<(&str, u32, u32, u32)> =
             dto.nodes.iter().map(|n| (n.name.as_str(), n.depth, n.count, n.not_downloaded)).collect();
         // An unknown parent puts a playlist at the top level.

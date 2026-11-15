@@ -33,10 +33,14 @@ export interface ItunesStatusProps {
   /** The last edit was checked, not sent: said until OK. */
   notSent?: EditNote | null;
   onDismissNotSent?: () => void;
+  /** Reads Music's library again: the late warning's Reload. */
+  onReload?: () => void;
+  /** OK on the late warning. */
+  onClearLate?: () => void;
 }
 
 export function ItunesStatus({
-  link, busy, onStop, onShowLog, onChecked, onThatWasMe, working = null, notSent = null, onDismissNotSent,
+  link, busy, onStop, onShowLog, onChecked, onThatWasMe, working = null, notSent = null, onDismissNotSent, onReload, onClearLate,
 }: ItunesStatusProps) {
   const t = useTranslation();
   const [progress, setProgress] = useState<MusicSendProgress | null>(null);
@@ -72,7 +76,10 @@ export function ItunesStatus({
       : pending.length > 1
         ? t("Waiting for Music's library to show {count} edits…", { count: pending.length })
         : null;
-  if (!progress && !stuck && shrank.length === 0 && waiting === null && notSent === null) return null;
+  // Music confirmed these, but its library still didn't show them after 2
+  // minutes: the tree went back to what the library shows.
+  const late = link?.late ?? [];
+  if (!progress && !stuck && shrank.length === 0 && waiting === null && notSent === null && late.length === 0) return null;
   return (
     <div className={styles.bar}>
       {progress ? (
@@ -83,6 +90,17 @@ export function ItunesStatus({
       ) : waiting !== null ? (
         <div className={`${styles.line} ${styles.waiting}`} role="status">
           <span>{waiting}</span>
+        </div>
+      ) : null}
+      {late.length > 0 ? (
+        <div className={`${styles.line} ${styles.notSent}`} role="alert">
+          <div className={styles.text}>
+            {late.length === 1
+              ? t("Music's library still doesn't show {what}. rbxport shows what the library shows; check it in Music.", { what: itunesLabel(late[0] ?? "") ?? late[0] ?? "" })
+              : t("Music's library still doesn't show {count} edits. rbxport shows what the library shows; check them in Music.", { count: late.length })}
+          </div>
+          <button type="button" className={styles.button} onClick={onReload}>{t("Reload")}</button>
+          <button type="button" className={styles.button} onClick={onClearLate}>{t("OK")}</button>
         </div>
       ) : null}
       {notSent ? (

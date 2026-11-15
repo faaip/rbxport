@@ -662,6 +662,9 @@ The raw check refuses any `M` that isn't in this allowlist.
 - **Shadow first.** The first P4 build has the full edit UI, but runs in shadow mode only. Each edit is planned, checked and probed with reads, then logged. Nothing is sent. Sending is a separate step (P4b), taken after a few days of shadow use and its own review.
 - **Operations:** add and remove tracks; create a playlist or folder; rename; move a playlist into a folder; delete a playlist or an empty folder; ⌘Z Undo and Redo. Undo is wired in P4b, since nothing in shadow can be undone (§9.3).
 - **Wait for Music.** No optimistic overlay (this replaces §2 item 2). The tree and list change only once Music has confirmed the change, the read-back matches, **and** the iTunesLibrary snapshot shows it. Until then the playlist is busy. In shadow mode nothing changes, and a note says what would have been sent.
+  - **Superseded on 2026-11-15 by the user** (`docs/plans/confirmed-view.md`). Still not optimistic: nothing is drawn before Music has confirmed it.
+    - What Music read back as meant is drawn at once, and edits are checked against it. S5 reads every part of `expected` live, with exact equality, before any send, so a wrong view only refuses.
+    - The second witnesses stay on iTunesLibrary's read: delete emptiness, the shrink detector, the baselines and the re-reads.
 - **No new files.** Only tracks Music already has can be added. Dropping a file Music lacks is refused with a note. Adding files stays in P5 (R11, S14).
 - **Library Protection and a running rekordbox do not block Music edits** (R17, §4.8). They guard master.db, and P4 writes nothing there.
 

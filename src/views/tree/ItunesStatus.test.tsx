@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 const link = (over: Partial<MusicLinkState>): MusicLinkState => ({
-  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [], ...over,
+  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [], late: [], ...over,
 });
 const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label) ?? null;
 const noop = () => {};
@@ -47,6 +47,17 @@ describe("the iTunes status bar", () => {
     expect(host.textContent).toBe("Waiting for Music's library to show 2 edits…");
     act(() => root.render(<ItunesStatus link={link({ pending: [one] })} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} working="Undoing in Music: Rename A…" />));
     expect(host.textContent).toBe("Undoing in Music: Rename A…");
+  });
+
+  it("warns of an edit Music's library still doesn't show, with Reload and OK", () => {
+    const onReload = vi.fn();
+    const onClearLate = vi.fn();
+    act(() => root.render(<ItunesStatus link={link({ late: ["Rename “A” (iTunes)"] })} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} onReload={onReload} onClearLate={onClearLate} />));
+    expect(host.textContent).toContain("Music's library still doesn't show Rename “A”.");
+    act(() => button("Reload")?.click());
+    act(() => button("OK")?.click());
+    expect(onReload).toHaveBeenCalled();
+    expect(onClearLate).toHaveBeenCalled();
   });
 
   it("keeps an edit checked, not sent, in view until OK", () => {

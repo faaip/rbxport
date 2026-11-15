@@ -9,11 +9,17 @@
 //! chain, so the library wins in either order of arrival and nothing is
 //! drawn twice. A raw read showing something else lets the whole object go.
 //!
-//! Display only, for now (b1): nothing here is a precondition for an edit;
-//! every `expected` comes from the raw read, and nothing is kept across a
-//! restart. It does refuse a second edit, or an Undo or Redo, on what is
-//! still waiting, rather than letting it be refused later against a read
-//! that lags.
+//! The view is what edits are checked against too (b2; this reverses the
+//! first rule, "display only, never a precondition", by the user's choice):
+//! its names, folders, entries and ticks build `expected`, the target check,
+//! the send decision and Undo's inverse. That is safe because S5 reads
+//! every part of `expected` live, with exact equality, before anything is
+//! sent: a wrong view only refuses an edit. The second witnesses stay on
+//! the raw read: the emptiness checks before a delete, the shrink detector,
+//! the baselines and the re-reads. Nothing here is kept across a restart,
+//! and an object's confirmed state is let go on a refusal for staleness, a
+//! hold, a suspension, a Music relaunch, a read showing something else,
+//! and after [`WAIT_FOR`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -21,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::itunes_link::{MusicPlaylist, MusicPlaylistKind, MusicSnapshot};
+use crate::music_firewall::MusicProcess;
 use crate::music_link::{order_hash, same_name, Expected, MusicEdit, Recorded};
 
 /// How long an edit may wait for the library before it is let go, with a
@@ -141,6 +148,8 @@ pub struct Awaited {
     pub label: String,
     /// When Music confirmed the newest.
     pub at: Instant,
+    /// The Music that confirmed it: another one (a relaunch) may not hold it.
+    pub process: Option<MusicProcess>,
     pub parts: Parts,
 }
 
@@ -231,7 +240,27 @@ impl Awaited {
     #[must_use]
     pub fn of(recorded: &Recorded, before: Option<&Expected>, label: String, at: Instant) -> Self {
         let (object, parts) = Parts::of(recorded, before);
-        Self { object, label, at, parts }
+        Self { object, label, at, process: None, parts }
+    }
+
+    #[must_use]
+    pub fn in_process(mut self, process: Option<MusicProcess>) -> Self {
+        self.process = process;
+        self
+    }
+
+    /// Applies nothing on `raw`: every part it has shows there already as
+    /// its last state, or is gone (a round trip, an Append then its Undo).
+    fn inert(&self, raw: &MusicSnapshot) -> bool {
+        let node = raw.playlists.iter().find(|p| p.id == self.object);
+        let p = &self.parts;
+        let at_last = |part: Option<bool>| part.is_none_or(|same| same);
+        at_last(p.exists.as_ref().map(|c| *c.last() == node.is_some()))
+            && node.is_none_or(|n| {
+                at_last(p.named.as_ref().map(|c| same_name(c.last(), &n.name)))
+                    && at_last(p.parent.as_ref().map(|c| *c.last() == n.parent))
+                    && at_last(p.entries.as_ref().map(|c| *c.last() == Shape::of(n.items.iter())))
+            })
     }
 
     /// Tracks of its rows the raw read has no file for, so the caller can
@@ -251,14 +280,14 @@ impl Awaited {
     }
 
     /// Still within [`WAIT_FOR`].
-    fn live(&self, now: Instant) -> bool {
+    pub(crate) fn live(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.at) < WAIT_FOR
     }
 
-    /// Whether an edit or step on `ids` (and, with `top`, on the top
-    /// level's child list) would act on what this hasn't shown yet.
-    fn blocks(&self, ids: &[u64], top: bool) -> bool {
-        ids.contains(&self.object) || self.parts.parents().iter().any(|p| p.map_or(top, |p| ids.contains(&p)))
+    /// Whether an edit or step on `ids` would act on what this hasn't shown
+    /// yet: one of them, or something in one of them.
+    fn blocks(&self, ids: &[u64]) -> bool {
+        ids.contains(&self.object) || self.parts.parents().iter().flatten().any(|p| ids.contains(p))
     }
 
     /// Judges every part against the raw read: the parts shown go, the
@@ -305,6 +334,7 @@ pub fn add(pending: &mut Vec<Awaited>, awaited: Awaited) {
         Some(held) => {
             held.label = awaited.label;
             held.at = awaited.at;
+            held.process = awaited.process;
             held.parts.then(awaited.parts);
         }
         None => pending.push(awaited),
@@ -313,10 +343,18 @@ pub fn add(pending: &mut Vec<Awaited>, awaited: Awaited) {
 
 /// Lets go of what a read no longer shows waiting, of what the read shows
 /// something else for, and of what has waited past [`WAIT_FOR`] (logged).
-pub fn settle(pending: &mut Vec<Awaited>, read: Option<&MusicSnapshot>, now: Instant) {
+/// What waited past it and still applied something: the late edits, by
+/// label, for the window's warning.
+pub fn settle(pending: &mut Vec<Awaited>, read: Option<&MusicSnapshot>, now: Instant) -> Vec<String> {
+    let mut late = Vec::new();
     pending.retain_mut(|a| {
         if !a.live(now) {
-            tracing::warn!(target: "music_link", edit = %a.label, "Music's library still doesn't show an edit Music confirmed");
+            if read.is_some_and(|r| a.inert(r)) {
+                tracing::info!(target: "music_link", edit = %a.label, "an edit and its undo both waited for Music's library; let go");
+            } else {
+                tracing::warn!(target: "music_link", edit = %a.label, "Music's library still doesn't show an edit Music confirmed");
+                late.push(a.label.clone());
+            }
             return false;
         }
         let Some(read) = read else { return true };
@@ -326,6 +364,32 @@ pub fn settle(pending: &mut Vec<Awaited>, read: Option<&MusicSnapshot>, now: Ins
         }
         !a.parts.is_empty()
     });
+    late
+}
+
+/// The object an edit's record is about.
+#[must_use]
+pub fn object_of(recorded: &Recorded) -> u64 {
+    match recorded {
+        Recorded::Added { playlist, .. } | Recorded::Removed { playlist, .. } => *playlist,
+        Recorded::Renamed { id, .. } | Recorded::Moved { id, .. } | Recorded::Created { id, .. } | Recorded::Deleted { id, .. } => *id,
+    }
+}
+
+/// Lets go of the confirmed state of `objects`.
+pub fn forget(pending: &mut Vec<Awaited>, objects: &[u64]) {
+    pending.retain(|a| !objects.contains(&a.object));
+}
+
+/// Lets go of what a hold or a suspension now stands against, and of what
+/// another Music confirmed (Music was relaunched, or closed).
+pub fn prune(pending: &mut Vec<Awaited>, held: &dyn Fn(u64) -> bool, suspended: bool, music: Option<MusicProcess>) {
+    if suspended {
+        pending.clear();
+        return;
+    }
+    // A record no Music was seen to confirm is let go with the rest.
+    pending.retain(|a| !held(a.object) && a.process.is_some() && a.process == music);
 }
 
 /// How the window draws a node with something still waiting.
@@ -349,6 +413,14 @@ pub struct Mark {
     pub renamed_from: Option<String>,
     /// What Edit › Undo calls the edit.
     pub label: String,
+}
+
+impl Mark {
+    /// Waiting to be deleted: nothing is edited on its way out.
+    #[must_use]
+    pub fn leaving(&self) -> bool {
+        self.badge == Badge::Deleted
+    }
 }
 
 /// Music's library as the raw read shows it, with what Music confirmed laid
@@ -448,7 +520,7 @@ impl Confirmed {
         Self { view: view.map_or_else(|| Arc::clone(raw), Arc::new), marks }
     }
 
-    /// The library as drawn. Never an edit's precondition in b1.
+    /// The library as drawn, and as an edit is checked against (b2).
     pub(crate) fn view(&self) -> &Arc<MusicSnapshot> {
         &self.view
     }
@@ -480,68 +552,45 @@ pub fn files_in(index: &HashMap<PathBuf, Vec<u64>>, tracks: &[u64]) -> Vec<(u64,
     index.iter().flat_map(|(path, ids)| ids.iter().filter(|t| wanted.contains(t)).map(move |t| (*t, path.clone()))).collect()
 }
 
-/// Why an edit must wait, if it acts on something still waiting.
+/// Why an edit must wait, if it acts on something still waiting. Only a
+/// delete does (b2): it counts what it deletes against the raw read, a
+/// second witness that must have caught up. Every other edit is checked
+/// against the confirmed view, which S5 checks live.
 #[must_use]
 pub fn refusal_for_edit(pending: &[Awaited], edit: &MusicEdit, now: Instant) -> Option<String> {
     match edit {
-        // A Create only adds to its folder, so siblings still waiting don't
-        // stop it; the folder itself still waiting does.
-        MusicEdit::CreatePlaylist { parent, .. } | MusicEdit::CreateFolder { parent, .. } => itself_waiting(pending, parent.as_slice(), now),
-        // A Move or a Rename reads its playlist or folder, and a Move its
-        // destination, by identity only (`Reads::Identity`): what waits
-        // inside them doesn't stop it.
-        MusicEdit::Move { id, into } => itself_waiting(pending, &[*id, *into], now),
-        MusicEdit::Rename { id, .. } => itself_waiting(pending, &[*id], now),
-        // An Append or Remove reads the playlist's entries; a delete counts
-        // what it holds.
-        _ => refusal(pending, &edit.touched(), false, now),
+        MusicEdit::DeletePlaylist { .. } | MusicEdit::DeleteFolder { .. } => refusal(pending, &edit.touched(), now),
+        _ => None,
     }
 }
 
 /// Why an Undo or Redo of `recorded` must wait, if it acts on something
-/// still waiting. The same rules as [`refusal_for_edit`], for the edit the
-/// step sends.
+/// still waiting. Only undoing a Create does (b2), as it deletes:
+/// - a folder, which the raw read (`raw`) must list, with what is in it
+///   counted by two reads: it waits for the folder itself and for anything
+///   waiting in it, not beside it (the user's choice);
+/// - a playlist goes ahead on Music's own live empty count, read twice, and
+///   the firewall's empty-only rule (the user's choice), unless the raw read
+///   still lists entries in it that Music has since removed: then the two
+///   reads would disagree, and it waits for the library to catch up.
 #[must_use]
-pub fn refusal_for_step(pending: &[Awaited], recorded: &Recorded, now: Instant) -> Option<String> {
+pub fn refusal_for_step(pending: &[Awaited], recorded: &Recorded, raw: Option<&MusicSnapshot>, now: Instant) -> Option<String> {
     match recorded {
-        // Undoing a playlist's Create deletes that one empty playlist, and
-        // redoing any Create (a `Deleted`, folder or not) makes one again:
-        // neither reads what its folder holds, so siblings still waiting
-        // don't stop it. The object itself, or its folder itself, does.
-        Recorded::Created { id, parent, folder: false, .. } | Recorded::Deleted { id, parent, .. } => {
-            itself_waiting(pending, &[Some(*id), *parent].into_iter().flatten().collect::<Vec<_>>(), now)
+        Recorded::Created { id, folder: true, .. } => refusal(pending, &[*id], now),
+        Recorded::Created { id, folder: false, .. } => {
+            let stale = raw.is_some_and(|r| r.playlists.iter().any(|p| p.id == *id && !p.items.is_empty()));
+            if stale { refusal(pending, &[*id], now) } else { None }
         }
-        // A Rename or Move back reads by identity only.
-        Recorded::Renamed { id, .. } => itself_waiting(pending, &[*id], now),
-        Recorded::Moved { id, from, to } => itself_waiting(pending, &[*id, *from, *to], now),
-        // Undoing a folder's Create counts what it holds, so anything still
-        // waiting in it, or beside it, stops it.
-        Recorded::Created { id, parent, folder: true, .. } => {
-            refusal(pending, &[Some(*id), *parent].into_iter().flatten().collect::<Vec<_>>(), parent.is_none(), now)
-        }
-        // An Append's or Remove's undo reads the playlist's entries.
-        Recorded::Added { playlist, .. } | Recorded::Removed { playlist, .. } => refusal(pending, &[*playlist], false, now),
+        _ => None,
     }
 }
 
-/// Something in `objects` itself still waiting (made, renamed or moved a
-/// moment ago, so not in the state the window shows), not counting what
-/// waits inside it.
-fn itself_waiting(pending: &[Awaited], objects: &[u64], now: Instant) -> Option<String> {
-    first_waiting(pending, now, |a| objects.contains(&a.object))
-}
-
-/// Something waiting on `ids` or inside them (with `top`, in the top
-/// level's child list).
-fn refusal(pending: &[Awaited], ids: &[u64], top: bool, now: Instant) -> Option<String> {
-    first_waiting(pending, now, |a| a.blocks(ids, top))
-}
-
-/// Never past [`WAIT_FOR`], whether or not anything has settled it since.
-fn first_waiting(pending: &[Awaited], now: Instant, blocks: impl Fn(&Awaited) -> bool) -> Option<String> {
+/// Something waiting on `ids` or inside them, never past [`WAIT_FOR`],
+/// whether or not anything has settled it since.
+fn refusal(pending: &[Awaited], ids: &[u64], now: Instant) -> Option<String> {
     pending
         .iter()
-        .find(|a| a.live(now) && blocks(a))
+        .find(|a| a.live(now) && a.blocks(ids))
         .map(|a| format!("Wait a moment: Music's library hasn't shown “{}” yet.", a.label))
 }
 
@@ -601,93 +650,82 @@ mod tests {
         assert_eq!(pending, []);
     }
 
-    fn refusal_for_edit_now(pending: &[Awaited], edit: &MusicEdit) -> Option<String> {
-        refusal_for_edit(pending, edit, Instant::now())
-    }
-
-    fn refusal_for_step_now(pending: &[Awaited], recorded: &Recorded) -> Option<String> {
-        refusal_for_step(pending, recorded, Instant::now())
-    }
-
     #[test]
-    fn a_refusal_never_outlasts_the_wait_and_a_move_reads_its_folders_by_identity() {
+    fn only_a_delete_or_a_folders_undo_waits_for_the_library() {
         let now = Instant::now();
-        let pending = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: 0x77 }, None, "Move".into(), now)];
-        // Another playlist moved into either folder: HOUSE waiting there doesn't stop it.
-        for folder in [DJ, 0x77] {
-            assert!(refusal_for_edit(&pending, &MusicEdit::Move { id: 0x88, into: folder }, now).is_none());
-            assert!(refusal_for_edit(&pending, &MusicEdit::Rename { id: folder, name: "x".into() }, now).is_none());
-        }
-        // HOUSE itself, or a folder itself waiting, does.
-        assert!(refusal_for_edit(&pending, &MusicEdit::Move { id: HOUSE, into: 0x99 }, now).is_some());
-        assert!(refusal_for_step(&pending, &Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, now).is_some());
-        let renamed = vec![Awaited::of(&Recorded::Renamed { id: 0x77, from: "a".into(), to: "b".into() }, None, "Rename".into(), now)];
-        assert!(refusal_for_edit(&renamed, &MusicEdit::Move { id: 0x88, into: 0x77 }, now).is_some());
-        assert!(refusal_for_step(&renamed, &Recorded::Moved { id: 0x88, from: 0x77, to: DJ }, now).is_some());
-        // A delete of a folder still counts what waits in it.
-        assert!(refusal_for_edit(&pending, &MusicEdit::DeleteFolder { id: DJ }, now).is_some());
-        assert!(refusal_for_edit(&pending, &MusicEdit::Rename { id: HOUSE, name: "x".into() }, now + WAIT_FOR).is_none());
-        // A newer edit on the same object joins the older one's parts.
-        let mut pending = pending;
-        add(&mut pending, Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename".into(), now));
-        assert_eq!(pending.len(), 1);
-        assert!(pending[0].parts.named.is_some() && pending[0].parts.parent.is_some());
-        // Redo of an undone Create makes a new playlist: that one waits.
-        let redone = vec![Awaited::of(&Recorded::Created { id: 0x55, parent: Some(DJ), name: "A".into(), folder: false }, None, "New".into(), now)];
-        assert!(refusal_for_step(&redone, &Recorded::Created { id: 0x55, parent: Some(DJ), name: "A".into(), folder: false }, now).is_some());
-    }
-
-    #[test]
-    fn an_edit_or_step_on_what_waits_or_its_folder_is_refused() {
-        let now = Instant::now();
-        let pending = vec![Awaited::of(&created(Some(DJ)), None, "New Playlist stage1 A".into(), now)];
-        let rename = MusicEdit::Rename { id: NEW, name: "x".into() };
-        assert_eq!(refusal_for_edit_now(&pending, &rename).unwrap(), "Wait a moment: Music's library hasn't shown “New Playlist stage1 A” yet.");
-        // Another Create in the same folder goes ahead: it only adds.
-        assert!(refusal_for_edit_now(&pending, &MusicEdit::CreatePlaylist { parent: Some(DJ), name: "B".into() }).is_none());
-        // One inside the folder still waiting does not.
-        let folder = vec![Awaited::of(&Recorded::Created { id: 0x66, parent: Some(DJ), name: "F".into(), folder: true }, None, "New Folder F".into(), now)];
-        assert!(refusal_for_edit_now(&folder, &MusicEdit::CreatePlaylist { parent: Some(0x66), name: "B".into() }).is_some());
-        assert!(refusal_for_edit_now(&pending, &MusicEdit::CreatePlaylist { parent: None, name: "B".into() }).is_none());
-        assert!(refusal_for_edit_now(&pending, &MusicEdit::Append { playlist: HOUSE, tracks: vec![1] }).is_none());
-        // Undo of that Create waits; an undo elsewhere doesn't.
-        assert!(refusal_for_step_now(&pending, &created(Some(DJ))).is_some());
-        assert!(refusal_for_step_now(&pending, &Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }).is_none());
-        // At the top level, the top's child list is what waits.
-        let top = vec![Awaited::of(&created(None), None, "New".into(), now)];
-        assert!(refusal_for_edit_now(&top, &MusicEdit::CreateFolder { parent: None, name: "F".into() }).is_none());
-        assert!(refusal_for_step_now(&top, &Recorded::Created { id: 0x99, parent: None, name: "y".into(), folder: true }).is_some());
-    }
-
-    #[test]
-    fn a_playlists_create_or_its_undo_waits_only_for_itself_or_its_folder_itself() {
-        let now = Instant::now();
-        let step = |pending: &[Awaited], record: Recorded| refusal_for_step(pending, &record, now);
-        let a = |parent| Recorded::Created { id: 0xA, parent, name: "A".into(), folder: false };
-        // Two Creates in DJ, then ⌘Z twice: B's undo still waiting doesn't stop A's.
-        let b_undone = vec![Awaited::of(&Recorded::Deleted { id: 0xB, parent: Some(DJ), name: "B".into(), folder: false }, None, "Undo B".into(), now)];
-        assert!(step(&b_undone, a(Some(DJ))).is_none());
-        // Nor its Redo, which makes B again beside A.
-        assert!(step(&b_undone, Recorded::Deleted { id: 0xA, parent: Some(DJ), name: "A".into(), folder: false }).is_none());
-        // A playlist's own Append still waiting stops its Rename: S5 would
-        // refuse it on the count.
+        let made = vec![Awaited::of(&created(Some(DJ)), None, "New Playlist stage1 A".into(), now)];
         let appended = vec![Awaited::of(&Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![(9, 1)] }, None, "Add".into(), now)];
-        assert!(refusal_for_edit(&appended, &MusicEdit::Rename { id: HOUSE, name: "x".into() }, now).is_some());
-        // A folder's Redo only adds too.
-        assert!(step(&b_undone, Recorded::Deleted { id: 0xA, parent: Some(DJ), name: "A".into(), folder: true }).is_none());
-        // At the top level too: the top's child list isn't what it reads.
-        let top = vec![Awaited::of(&created(None), None, "New".into(), now)];
-        assert!(step(&top, a(None)).is_none());
-        // A itself waiting, or DJ itself (renamed a moment ago), does stop it.
-        assert!(step(&[Awaited::of(&a(Some(DJ)), None, "New A".into(), now)], a(Some(DJ))).is_some());
-        let dj_renamed = vec![Awaited::of(&Recorded::Renamed { id: DJ, from: "DJ".into(), to: "DJs".into() }, None, "Rename".into(), now)];
-        assert!(step(&dj_renamed, a(Some(DJ))).is_some());
-        assert!(step(&dj_renamed, Recorded::Deleted { id: 0xA, parent: Some(DJ), name: "A".into(), folder: true }).is_some());
-        // Undoing a folder's Create still waits for what is waiting in it.
+        let moved = vec![Awaited::of(&Recorded::Moved { id: HOUSE, from: DJ, to: 0x77 }, None, "Move".into(), now)];
+        // Checked against the confirmed view, which S5 reads live: no wait.
+        for (pending, edit) in [
+            (&made, MusicEdit::Rename { id: NEW, name: "x".into() }),
+            (&made, MusicEdit::Append { playlist: NEW, tracks: vec![1] }),
+            (&appended, MusicEdit::Append { playlist: HOUSE, tracks: vec![2] }),
+            (&appended, MusicEdit::Rename { id: HOUSE, name: "x".into() }),
+            (&moved, MusicEdit::Move { id: HOUSE, into: DJ }),
+            (&moved, MusicEdit::CreatePlaylist { parent: Some(0x77), name: "B".into() }),
+        ] {
+            assert!(refusal_for_edit(pending, &edit, now).is_none(), "{edit:?}");
+        }
+        for step in [created(Some(DJ)), Recorded::Added { playlist: HOUSE, added: vec![9], entries: vec![] }, Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }] {
+            assert!(refusal_for_step(&made, &step, None, now).is_none());
+            assert!(refusal_for_step(&appended, &step, None, now).is_none());
+        }
+        // A delete counts what it deletes against Music's library: it waits.
+        assert_eq!(
+            refusal_for_edit(&made, &MusicEdit::DeletePlaylist { id: NEW }, now).unwrap(),
+            "Wait a moment: Music's library hasn't shown “New Playlist stage1 A” yet."
+        );
+        assert!(refusal_for_edit(&made, &MusicEdit::DeleteFolder { id: DJ }, now).is_some(), "something waits in it");
+        // A folder's undo waits for the folder and what waits in it, not beside it.
+        let folder = Recorded::Created { id: 0x66, parent: Some(DJ), name: "F".into(), folder: true };
+        assert!(refusal_for_step(&[Awaited::of(&folder, None, "New Folder".into(), now)], &folder, None, now).is_some());
         let inside = vec![Awaited::of(&Recorded::Created { id: 0xC, parent: Some(0x66), name: "C".into(), folder: false }, None, "New C".into(), now)];
-        assert!(step(&inside, Recorded::Created { id: 0x66, parent: Some(DJ), name: "F".into(), folder: true }).is_some());
-        // Past the wait, nothing stops it.
-        assert!(refusal_for_step(&dj_renamed, &a(Some(DJ)), now + WAIT_FOR).is_none());
+        assert!(refusal_for_step(&inside, &folder, None, now).is_some());
+        let beside = vec![Awaited::of(&Recorded::Created { id: 0xB, parent: Some(DJ), name: "B".into(), folder: true }, None, "New B".into(), now)];
+        assert!(refusal_for_step(&beside, &folder, None, now).is_none());
+        // A just-made playlist the library lists with entries Music has
+        // since removed: its undo waits, as the two reads would disagree.
+        let made_one = vec![Awaited::of(&created(Some(DJ)), None, "New".into(), now)];
+        let stale = read(&[(NEW, Some(DJ), "stage1 A", 2)]);
+        assert!(refusal_for_step(&made_one, &created(Some(DJ)), Some(&stale), now).is_some());
+        assert!(refusal_for_step(&made_one, &created(Some(DJ)), Some(&read(&[(NEW, Some(DJ), "stage1 A", 0)])), now).is_none());
+        // Never past the wait.
+        assert!(refusal_for_step(&inside, &folder, None, now + WAIT_FOR).is_none());
+    }
+
+    #[test]
+    fn a_hold_a_suspension_or_another_music_lets_go_of_what_was_confirmed() {
+        let now = Instant::now();
+        let one = MusicProcess { pid: 7, launched_ms: 1 };
+        let again = MusicProcess { pid: 7, launched_ms: 2 };
+        let mut pending = vec![
+            Awaited::of(&created(Some(DJ)), None, "New".into(), now).in_process(Some(one)),
+            Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename".into(), now).in_process(Some(one)),
+        ];
+        prune(&mut pending, &|id| id == HOUSE, false, Some(one));
+        assert_eq!(pending.iter().map(|a| a.object).collect::<Vec<_>>(), [NEW]);
+        prune(&mut pending, &|_| false, false, Some(again));
+        assert_eq!(pending, [], "Music was relaunched");
+        let mut pending = vec![Awaited::of(&created(Some(DJ)), None, "New".into(), now)];
+        prune(&mut pending, &|_| false, true, None);
+        assert_eq!(pending, [], "suspended");
+        let mut pending = vec![Awaited::of(&created(Some(DJ)), None, "New".into(), now)];
+        forget(&mut pending, &[NEW]);
+        assert_eq!(pending, []);
+    }
+
+    #[test]
+    fn what_still_waits_after_the_wait_is_late_unless_it_applies_nothing() {
+        let now = Instant::now();
+        let raw = read(&[(HOUSE, None, "a", 0)]);
+        let mut pending = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename “a”".into(), now)];
+        assert_eq!(settle(&mut pending, Some(&raw), now + WAIT_FOR), vec!["Rename “a”".to_owned()]);
+        // Renamed and renamed back, the library still at the start: nothing late.
+        let mut round = vec![Awaited::of(&Recorded::Renamed { id: HOUSE, from: "a".into(), to: "b".into() }, None, "Rename".into(), now)];
+        add(&mut round, Awaited::of(&Recorded::Renamed { id: HOUSE, from: "b".into(), to: "a".into() }, None, "Rename back".into(), now));
+        assert_eq!(settle(&mut round, Some(&raw), now + WAIT_FOR), Vec::<String>::new());
+        assert_eq!(round, []);
     }
 
     #[test]
@@ -830,22 +868,25 @@ mod tests {
         assert_eq!(made.parts.made, Some(Made { parent: None, name: "F".into(), folder: true }));
     }
 
-    /// The view is drawn only: no `Deref` makes it pass for a library read,
-    /// and only the drawing code reaches its snapshot.
+    /// No `Deref` makes the view pass for a library read, and only the
+    /// drawing code and the edit pipeline (`music_link`) reach it, never a
+    /// witness module; in `run`, the raw read is what `known_for` gets.
     #[test]
-    fn only_the_drawing_code_reads_the_confirmed_view() {
+    fn only_the_drawing_code_and_the_pipeline_read_the_confirmed_view() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let here = std::fs::read_to_string(dir.join("music_pending.rs")).unwrap();
         assert!(!here.contains(&["impl Deref for", " Confirmed"].concat()) && !here.contains(&["impl std::ops::Deref for", " Confirmed"].concat()));
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.extension().is_none_or(|e| e != "rs") || ["music_pending.rs", "itunes_link.rs"].contains(&name.as_str()) {
+            if path.extension().is_none_or(|e| e != "rs") || name.ends_with("_tests.rs") || ["music_pending.rs", "itunes_link.rs", "music_link.rs"].contains(&name.as_str()) {
                 continue;
             }
             let source = std::fs::read_to_string(&path).unwrap();
             assert!(!source.contains("Confirmed::of") && !source.contains("itunes_link::confirmed("), "{name} reads the confirmed view");
         }
+        let pipeline = std::fs::read_to_string(dir.join("music_link.rs")).unwrap();
+        assert!(pipeline.contains("let known = known_for(edit, &raw, ticked);"));
     }
 
     #[test]
