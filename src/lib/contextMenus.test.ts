@@ -466,8 +466,12 @@ describe("a stick's own library", () => {
 });
 
 describe("R17: a read-only library and Music's playlists", () => {
-  it("still removes from one of Music's playlists, and refuses every library write there", () => {
-    const context = { inPlaylist: true, hasFile: true, readOnly: true, musicList: true };
+  it.each([
+    ["a read-only library", { readOnly: true }],
+    ["rows the library doesn't hold", { readOnly: false, loose: true }],
+    ["both", { readOnly: true, loose: true }],
+  ])("still removes from one of Music's playlists over %s, and offers no library write there", (_, over) => {
+    const context = { inPlaylist: true, hasFile: true, musicList: true, ...over };
     expect(enabled({ label: "Remove from Playlist", action: "removeFromPlaylist", needs: "playlist" }, context)).toBe(true);
     expect(enabled({ label: "Analyze Track", action: "analyse" }, context)).toBe(false);
     expect(enabled({ label: "Remove from Playlist", action: "removeFromPlaylist", needs: "playlist" }, { ...context, musicList: false })).toBe(false);
