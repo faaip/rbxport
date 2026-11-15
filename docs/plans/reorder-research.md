@@ -743,6 +743,30 @@ Use F = item 3.
 
 ---
 
+## 6a. Spike results (2026-11-15, Music 1.5.6, macOS 24G517)
+
+Run in the sandbox playlist "reorder spike" (7 entries: dummies 01–06, then 01 again), each move confirmed by the user. Backups before and after: `~/Backups/2026-11-reorder/before/music-20261115-1628` and `…/after/music-20261115-1637`; `music-backup-diff.mjs` exit 0, no change anywhere. The library count stayed 37065 throughout.
+
+| Spike | Result |
+|---|---|
+| R0 | Entry `persistent ID` is the **track's** (both copies of 01 show the same). Only the entry `id` tells copies apart. `date added` is the track's library date, not per playlist: a per-entry date can't be seen by Apple Events, so a date reset can't be measured (R9 skipped). HOUSE (905): ids and persistent IDs read in under 1 s. |
+| R1 `move … to end of P` | **Works.** The moved entry gets a **new entry id**, and Music answers it (`file track id N of user playlist id P`). Others keep their ids. |
+| R2 `to beginning of P` | **Ignored:** lands at the end, with a new id, and is answered as if done. |
+| R3 `to before track id F` | **Ignored:** lands at the end. |
+| R4 `to after track id F` | **Ignored:** lands at the end. |
+| R5 second copy of a duplicate | Only that copy moves (to the end). |
+| R6 the user's drag in Music | Keeps the moved entry's id. **The two copies of 01 swapped ids**, though only another song moved. |
+| R7 reverse by 6 moves to the end, 5 s apart | Exactly reversed, 7 entries. The 01 copies swapped ids again. The iPhone showed the final order. |
+| R8 | Skipped (the user's choice). |
+
+**Also seen:** between R1 and R2 an entry's id changed with no edit (330253 → 330257). Music renumbers entries by itself; an entry id is good only until the next read.
+
+**Consequences for the design:**
+1. Only §1.1 (to the end) exists. §1.2 is out: every positional form is silently treated as `end`, so the read-back must check the **position**, never trust the answer.
+2. Cost is §2's: n − k moves; to the front of HOUSE is 904.
+3. Entries can't be identified across reads by entry id: not for duplicates (ids swap), and not over time (renumbering). Within one fresh read, (position, track) is the identity, as rbxport's entry keys already are. A run must re-read before each move and plan from what it reads.
+4. A move is a permutation: count, multiset of tracks and library count never changed.
+
 ## 7. Open questions for the user
 
 1. **What is "up front" for?** Is the order needed *in Music* (phone listening, other devices), or on the decks (rekordbox, USB)? If the decks, the DJ order (§5) may be the whole answer.
