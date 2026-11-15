@@ -127,13 +127,17 @@ after 5.12. **Expect:** every step above shows as sent and checked, except
 
 ## 6. A 26-event burst
 
+**A drag carries each song once** (plan §9, "a drag out carries
+deduplicated track ids"): dragging all 26 rows of "rbxport dummies" adds 13.
+So a full playlist takes two drags, and the 26-event burst is the Remove.
+The Stop button is the line "Sending to Music: N of M" under the iTunes
+section in the rail, not in the track list.
+
 1. **Create** a playlist `stage1 burst` in "rbxport sandbox" (as in 5.1).
-2. **Append:** in "rbxport dummies", select all 26 rows (⌘A) and drag them onto
-   "stage1 burst". When asked about duplicate tracks, choose **Add
-   duplicates**, and leave "Remember my choice" unticked. Do the same at every
-   26-row drag below.
-   - **Expect:** a progress count to 26, then "stage1 burst" holds 26 entries
-     in Music.
+2. **Append twice:** in "rbxport dummies", select all rows (⌘A) and drag them
+   onto "stage1 burst". **Expect** 13 added. Drag again: it asks about
+   duplicate tracks; choose **Add duplicates**, and leave "Remember my
+   choice" unticked. **Expect** 13 more, 26 in all.
 3. **Wait 2 minutes.** rbxport reads the playlist again at 30 s and at 2 min.
    - **Expect:** no hold and no banner.
 4. **Remove:** open "stage1 burst", select all 26 rows, and choose Remove from
@@ -144,44 +148,55 @@ after 5.12. **Expect:** every step above shows as sent and checked, except
 
 ## 7. Stop halfway
 
-1. Drag all 26 rows of "rbxport dummies" onto "stage1 burst" again.
-2. Around halfway, click **Stop** in the progress.
-   - **Expect:** "Stopped after N of 26", and Music holds exactly N entries in
-     "stage1 burst". No hold.
+A 13-song drag takes about a second, too short to stop. Stop a Remove
+instead:
+
+1. Drag "rbxport dummies" onto "stage1 burst" three times (Add duplicates),
+   so it holds 39.
+2. Select all 39, Remove from Playlist › Remove, and click **Stop** in the
+   rail at once: it takes about 2.5 s, so it is tight.
+   - **Expect:** "Stopped after N of 39", and Music holds exactly 39 − N. No
+     hold.
 3. Press ⌘Z.
-   - **Expect:** the N entries are removed. "stage1 burst" is empty again.
+   - **Expect:** the N come back, at the end: 39 again.
+4. Remove all 39 without stopping. "stage1 burst" is empty.
 
-## 8. An iPhone edit during a burst
+## 8. A change elsewhere during an edit
 
-iCloud takes a few seconds to bring a change over, so start on the phone.
+iCloud may take minutes to bring a phone's change over, or not at all while
+testing. A change made in Music on this Mac tests the same check.
 
-1. On the iPhone, in Music, open "stage1 burst" (it may take a minute to
-   appear there), and add any one dummy to it.
-2. Right away, on the Mac, drag all 26 rows of "rbxport dummies" onto "stage1
-   burst".
+1. In **Music**, drag one dummy into "stage1 burst".
+2. Right away, in rbxport, drag all of "rbxport dummies" onto "stage1 burst"
+   (Add duplicates, if asked).
    - **Expect** one of three outcomes, all fine; note which:
-     - **The change lands during the burst:** rbxport stops cleanly, "Stopped
-       after N of 26", with the reason.
-     - **It landed before the drag:** the drag is refused, "That playlist
-       changed in Music. Try again once it has been read."
-     - **The burst finishes first:** nothing is wrong. You can try once more.
-3. Undo what rbxport added (⌘Z), so "stage1 burst" holds only the phone's song.
-   If the Undo refuses (the phone's song landed between rbxport's), select
-   rbxport's rows instead and use Remove from Playlist.
+     - **The change lands during the burst:** "Stopped after N of 13", with
+       the reason.
+     - **It landed before the drag:** the drag is refused, ""stage1 burst"
+       changed in Music since rbxport showed it … Try again once rbxport
+       shows the change."
+     - **The burst finishes first:** nothing is wrong.
+3. Undo what rbxport added (⌘Z), so "stage1 burst" holds only Music's song.
+   If the Undo refuses, select rbxport's rows and use Remove from Playlist.
 
 ## 9. Quitting Music during a burst
 
-1. Drag all 26 rows of "rbxport dummies" onto "stage1 burst".
-2. Around halfway, **quit Music yourself** (⌘Q in Music).
+1. Drag "rbxport dummies" onto "stage1 burst" five times (Add duplicates),
+   so the Remove takes a few seconds (about 4 s in stage 1).
+2. Select all, Remove from Playlist › Remove, then at once ⌘Tab to Music and
+   **quit it** (⌘Q).
    - **Expect** one of two outcomes:
-     - **A clean stop** ("Stopped after N of 26") if Music quit between two
-       sends. No hold.
+     - **A clean stop** ("Stopped after N of M: Music quit or restarted
+       during the edit.") if Music quit between two sends. No hold.
      - **An unknown outcome** if Music quit during a send. The banner then says
        sending is suspended and "stage1 burst" is held.
 3. Open Music again. Check what "stage1 burst" holds against what rbxport says.
 4. If there's a hold, click **I've Checked It in Music** in the banner.
    - **Expect:** the banner clears, and sending works again.
-5. Undo or remove what was added, so "stage1 burst" is back to the phone's song.
+5. Remove the rest, so "stage1 burst" is empty.
+6. **Expect in the log:** "entry ids rewritten" on "stage1 burst" after
+   Music reopens. Music numbers a playlist's entries afresh when it
+   relaunches; rbxport finds the songs under their new ids. Not a finding.
 
 ## 10. The check again
 
@@ -232,3 +247,24 @@ Claude looks for:
   rewrites entry ids.
 
 Stage 2 starts only after that review.
+
+## Result (2026-11-15)
+
+Stage 1 passed in "rbxport local" (built from b3fcdd6f):
+- **The comparison:** exit 0. Outside the sandbox no changes; no smart
+  playlist changed; no track left every playlist.
+- **The journal since the "before" set:** 75 edits, 483 events sent, each
+  applied and read back. Every Remove (225) read back
+  `removed_in_library: true`. Every delete sent (7 playlists, 1 folder) was
+  the Undo of rbxport's own empty Create in the sandbox.
+- **Timings, 462 events:** `answer_ms` p50 15, p95 31, max 81 (the first
+  Create: Music's time is not the slow part); `checked_ms` p50 47, p95 66,
+  max 578.
+- **Outcomes:** step 8, the drag was refused (Music's change came first);
+  step 9, a clean stop after 10 of 68. "Entry ids rewritten" appeared only
+  after Music relaunched.
+- **Findings:** Remove from Playlist was greyed in the menu over rows the
+  library doesn't hold (fixed, b3fcdd6f); the stop reason when Music quit
+  read as a mismatch (reworded); this doc's burst steps assumed a drag
+  carries duplicates (rewritten above). A drop once waited about 8 s with
+  no feedback, for later.
