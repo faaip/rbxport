@@ -2404,9 +2404,9 @@ impl ReadBack {
     }
 }
 
-/// The entry id a `duplicate` answered, `file track id N of user playlist
-/// id P …`, when P is `playlist`.
-fn answered_id(answer: &Desc, playlist: i64) -> Option<i64> {
+/// The entry a `duplicate` answered, `file track id N of user playlist id
+/// P …`: (N, P).
+fn answered_entry(answer: &Desc) -> Option<(i64, i64)> {
     let id_of = |desc: &Desc| match desc {
         Desc::Object(spec) => match spec.key {
             Desc::Int(id) => Some((id, spec.container.clone())),
@@ -2415,7 +2415,7 @@ fn answered_id(answer: &Desc, playlist: i64) -> Option<i64> {
         _ => None,
     };
     let (entry, container) = id_of(answer)?;
-    (id_of(&container)?.0 == playlist).then_some(entry)
+    Some((entry, id_of(&container)?.0))
 }
 
 /// Reads back what one sent event did. Only the event's own target is read;
@@ -2462,14 +2462,24 @@ fn read_back(
                 Step::Append { track } => {
                     let last = now.last().copied();
                     let shows = now.len() == before.len() + 1 && same_tracks(&now[..before.len()], &before) && last.is_some_and(|(_, t)| t == *track);
-                    let answered = answer.as_ref().ok().and_then(|a| answered_id(a, *ids.playlists.get(&pid)?));
-                    // The answer names an entry of that song: one of its
-                    // copies, as the ids may have swapped since.
-                    let named = answered.is_some_and(|a| now.iter().any(|(e, t)| *e == a && t == track));
+                    // The read-back by tracks decides. Music's answer is only
+                    // logged when it names no entry of that song in the
+                    // playlist: an entry id may be renumbered between the
+                    // answer and this read (reorder spikes §6a), and a false
+                    // hold would suspend sending.
+                    // An answer naming another playlist is an append elsewhere,
+                    // whatever this one shows: it is still a failure.
+                    let answered = answer.as_ref().ok().and_then(answered_entry);
+                    let here = ids.playlists.get(&pid).copied();
+                    let elsewhere = answered.is_some_and(|(_, p)| Some(p) != here);
+                    let named = answered.is_some_and(|(a, p)| Some(p) == here && now.iter().any(|(e, t)| *e == a && t == track));
+                    if shows && answer_error.is_none() && !elsewhere && !named {
+                        tracing::warn!(target: "music_link", ?answered, "Music's answer to an append names no entry of the song added; the read-back shows it added");
+                    }
                     let problem = if !shows {
                         Some(format!("The playlist has {} after one was added to its {}, or its new last entry is not that song.", count(now.len() as u64, "entry", "entries"), before.len()))
-                    } else if answer_error.is_none() && !named {
-                        Some(format!("Music answered entry {answered:?}, which is not an entry of the song added."))
+                    } else if elsewhere && answer_error.is_none() {
+                        Some("Music answered that it added the song to another playlist.".to_owned())
                     } else {
                         answer_error.clone()
                     };

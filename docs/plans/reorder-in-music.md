@@ -123,7 +123,7 @@ core/move
   insh: Insertion{ object: user playlist id P (of Null), position: END }
 ```
 
-The first sandbox step (§13) checks that Music reads rbxport's encoding as R10 did.
+That this is AppleScript's own encoding was checked read-only in batch 2 (`AEDebugSends=1 osascript` of `get name of (tracks 2 thru 3 of user playlist id 1)`): the same `rang` record of `star`/`stop`, each `indx` on `ccnt`. The canary's range step (R6) is the first send of it.
 
 **`move_range` accepts only:**
 - parameters exactly `[insh]`;
@@ -421,6 +421,32 @@ What I checked in `music_link.rs`:
 **Until R6, ⌘Z of a Remove keeps today's behaviour** (re-add at the end, no `reorder_passed` needed). R5 builds the in-place inverse behind a switch that R6 turns on with the canary step, so no build in between refuses an Undo that works today.
 
 Each phase follows the repo's phase workflow (CLAUDE.md): tests and linter, /simplify, then an Opus review of the phase's goal, the plan section and the diff. The reviewer is asked to name safeguards whose cost exceeds their benefit.
+
+**Batch 2 (R2 + R3) as built:**
+- **R2, the firewall:**
+  - `build::move_range(P, i, j)` and `build::entry_range`.
+  - `check_change` sends a `MOVE` whose direct object has form `rang` to `Gate::move_range`; every other `MOVE` goes to the unchanged `move_playlist`.
+  - The gate accepts exactly what §4 lists. Out-of-range bounds give `Refusal::OutOfRange`.
+  - The sender's round-trip test covers the range descriptor.
+  - The pessimistic fake:
+    - learns `rang`: boundaries not counted in `ccnt` resolve to the whole library;
+    - has `Effect::Reordered`;
+    - treats a range moved to another playlist as remove-then-append, and a range of the library as library deletes.
+  - The fuzz counts range moves apart, and accepts at least 20 of them.
+  - The encoding matches AppleScript's, checked read-only (§4). The canary's range step (R6) is its first send.
+  - **Opus review: GREENLIGHT in round 1.** Its NITs were done:
+    - The fake treats a range moved to another playlist as `Unknown`, which keeps the oracle stricter than the gate.
+    - An Append answer naming *another playlist* is still a failure. Only an answer naming no entry of the song, in the right playlist, is a log line.
+    - The planner tests check that no move is at the end already, and that a plan is at most twice the BFS optimum for every order up to n = 7.
+- **R3, the planner:** `music_reorder.rs`, with `plan`, `shape` (m, t), `apply`, `permutation` (stable k-th copy matching) and `lift_and_insert`. Its property tests:
+  - every random permutation from n = 0 to 40, and n = 905, is planned exactly, in at most m − t moves;
+  - one block dragged anywhere takes ≤ 2 moves, and so does its undo;
+  - a drag of k runs takes ≤ k + 1 moves from one side and ≤ 2k + 1 from both;
+  - copies are matched in order;
+  - R12 is planned exactly (`1 thru 4`, then `2 thru 3`);
+  - checked by BFS over every order up to n = 7: the plan is never shorter than the optimum, and one-block drags are optimal;
+  - `lift_and_insert` equals its brute-force definition over every order up to n = 7.
+- **The user's decision (2026-11-15), built here:** the Append read-back no longer fails on Music's answer. An answer naming no entry of the added song is a `warn` log line; the read-back by tracks decides.
 
 **R4's must-have tests:**
 - drags up, down, to the top, to the bottom, a block, a scattered selection, and copy 2 of a duplicate, each at its event bound;

@@ -46,6 +46,8 @@ enum Fault {
     AppendElsewhere,
     /// An Append answers an entry id one past the one it made.
     WrongAnswer,
+    /// An Append is made where meant, but answered as an entry of Loose.
+    AnswersElsewhere,
     /// A Create in a folder lands at the top level.
     CreateAtTop,
     /// A Create makes two.
@@ -511,7 +513,8 @@ impl Fake {
                 let entry = self.new_id();
                 self.playlists.borrow_mut().iter_mut().find(|p| p.id == to).ok_or_else(not_found)?.entries.push((entry, track));
                 let answered = if fault == Some(Fault::WrongAnswer) { entry + 1 } else { entry };
-                Ok(build::by_id(*b"cFlT", answered, build::by_id(USER_PLAYLIST, meant, source())))
+                let named = if fault == Some(Fault::AnswersElsewhere) { 104 } else { meant };
+                Ok(build::by_id(*b"cFlT", answered, build::by_id(USER_PLAYLIST, named, source())))
             }
             MAKE => {
                 let Some(Desc::Type(class)) = param(NEW) else { panic!() };
@@ -1767,13 +1770,23 @@ fn a_remove_of_the_wrong_entry_or_of_two_is_indeterminate() {
 }
 
 #[test]
-fn an_append_elsewhere_or_with_another_answer_is_indeterminate() {
-    for fault in [Fault::AppendElsewhere, Fault::WrongAnswer] {
-        let env = faulty(fault, 1);
-        let mut store = sending_link();
-        let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
-        assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
-    }
+fn an_append_elsewhere_is_indeterminate_and_another_answer_alone_is_only_logged() {
+    let env = faulty(Fault::AppendElsewhere, 1);
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
+    // The read-back by tracks shows the song added at the end: an answer
+    // naming another entry (renumbered since, say) holds nothing.
+    let env = faulty(Fault::WrongAnswer, 1);
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert_eq!(report.verdict, Verdict::Sent { events: 2 }, "{report:?}");
+    assert!(store.holds.is_empty() && store.suspended.is_none());
+    // An answer naming another playlist is an append there: held.
+    let env = faulty(Fault::AnswersElsewhere, 1);
+    let mut store = sending_link();
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8)] });
+    assert_indeterminate(&env, &report, &store, &[HOUSE], 1);
 }
 
 #[test]

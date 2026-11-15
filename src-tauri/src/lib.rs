@@ -46,6 +46,8 @@ mod music_shadow;
 mod music_sandbox;
 mod music_link;
 mod music_pending;
+#[allow(dead_code, reason = "the reorder pipeline (plan R4) uses it; until then only its tests do")]
+mod music_reorder;
 mod device_library;
 mod link;
 mod rx3_link;

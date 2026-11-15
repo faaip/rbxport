@@ -87,6 +87,12 @@ pub mod code {
     /// kAEEnd, the insertion position `end of`.
     pub const END: Code = *b"end ";
 
+    /// typeRangeDescriptor's boundaries (keyAERangeStart, keyAERangeStop).
+    pub const RANGE_START: Code = *b"star";
+    pub const RANGE_STOP: Code = *b"stop";
+    /// typeCurrentContainer: what a range's boundaries are counted in.
+    pub const CURRENT_CONTAINER: Code = *b"ccnt";
+
     // Properties.
     pub const NAME: Code = *b"pnam";
     pub const ARTIST: Code = *b"pArt";
@@ -261,6 +267,8 @@ pub enum Refusal {
     UnknownTrack(i64),
     /// An entry the read did not list for that playlist.
     NotAnEntry { playlist: i64, entry: i64 },
+    /// A range of entries outside `1…count` of the playlist, or backwards.
+    OutOfRange { playlist: i64, first: i64, last: i64, count: u64 },
     /// A property rbxport never sets.
     Field(Code),
     /// A value outside what the property takes.
@@ -287,6 +295,9 @@ impl fmt::Display for Refusal {
             Self::NotEmpty(id) => write!(f, "playlist {id} is not empty"),
             Self::UnknownTrack(id) => write!(f, "track {id} was not in the read"),
             Self::NotAnEntry { playlist, entry } => write!(f, "entry {entry} was not in playlist {playlist} when read"),
+            Self::OutOfRange { playlist, first, last, count } => {
+                write!(f, "entries {first} thru {last} are not within the {count} of playlist {playlist}")
+            }
             Self::Field(p) => write!(f, "rbxport never sets '{}'", show(*p)),
             Self::Value(p) => write!(f, "the value for '{}' is out of range", show(*p)),
             Self::File(path) => write!(f, "{} may not be added to Music", path.display()),
@@ -361,6 +372,7 @@ pub fn check_change<'a>(event: &'a AppleEvent, context: &Context<'_>) -> Result<
     match (event.class, event.id) {
         (CORE, DELETE) => gate.delete(event),
         (CORE, DUPLICATE) => gate.duplicate(event),
+        (CORE, MOVE) if is_range(event.direct.as_ref()) => gate.move_range(event),
         (CORE, MOVE) => gate.move_playlist(event),
         (CORE, MAKE) => gate.make(event),
         (CORE, SET) => gate.set(event),
@@ -440,6 +452,34 @@ fn by_id(desc: &Desc, class: Code) -> Option<(i64, &Desc)> {
     match desc {
         Desc::Object(spec) if spec.class == class && spec.form == code::FORM_ID => match spec.key {
             Desc::Int(id) => Some((id, &spec.container)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a direct object is a range specifier (`tracks i thru j of …`).
+fn is_range(direct: Option<&Desc>) -> bool {
+    matches!(direct, Some(Desc::Object(spec)) if spec.form == code::FORM_RANGE)
+}
+
+/// `track i` counted in the current container: one boundary of a range,
+/// exactly as AppleScript compiles `tracks i thru j of P`.
+fn range_boundary(desc: &Desc) -> Option<i64> {
+    match desc {
+        Desc::Object(spec) if spec.class == code::TRACK && spec.form == code::FORM_INDEX => match (&spec.key, &spec.container) {
+            (Desc::Int(i), Desc::Other { kind, data }) if *kind == code::CURRENT_CONTAINER && data.is_empty() => Some(*i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The two boundaries of a range key: `star` then `stop`, nothing else.
+fn range_bounds(key: &Desc) -> Option<(i64, i64)> {
+    match key {
+        Desc::Typed { kind, fields } if *kind == code::FORM_RANGE => match fields.as_slice() {
+            [(start, first), (stop, last)] if *start == code::RANGE_START && *stop == code::RANGE_STOP => Some((range_boundary(first)?, range_boundary(last)?)),
             _ => None,
         },
         _ => None,
@@ -570,6 +610,31 @@ impl Gate<'_> {
         let id = self.playlist_ref(direct).ok_or(Refusal::Shape("move source"))?;
         self.writable_playlist(id)?;
         self.folder_location(params.get(&code::TO).ok_or(Refusal::Shape("destination"))?)?;
+        Ok(())
+    }
+
+    /// `move (tracks i thru j of P) to end of P`: a run of P's own entries to
+    /// its end, in their order (reorder spike R10). It is a permutation: no
+    /// count changes. The only position Music 1.5.6 honours is `end`, so no
+    /// other is sent, and a list of entries is refused by Music (R11).
+    fn move_range(&self, event: &AppleEvent) -> Result<(), Refusal> {
+        let params = params(event, &[code::TO])?;
+        // `end of P` only: not `playlist_location`, which takes a bare P too.
+        let to = match params.get(&code::TO) {
+            Some(Desc::Insertion { object, position }) if *position == code::END => self.playlist_ref(object),
+            _ => None,
+        };
+        let to = to.ok_or(Refusal::Shape("destination"))?;
+        let Some(Desc::Object(spec)) = &event.direct else { return Err(Refusal::Shape("direct object")) };
+        if spec.class != code::TRACK || self.playlist_ref(&spec.container) != Some(to) {
+            return Err(Refusal::Shape("move source"));
+        }
+        let count = self.writable_playlist(to)?.track_count;
+        let (first, last) = range_bounds(&spec.key).ok_or(Refusal::Shape("range"))?;
+        let within = u64::try_from(last).is_ok_and(|last| last <= count);
+        if first < 1 || last < first || !within {
+            return Err(Refusal::OutOfRange { playlist: to, first, last, count });
+        }
         Ok(())
     }
 
@@ -792,6 +857,33 @@ pub mod build {
         event(code::CORE, code::SET, Some(property(code::NAME, of)), vec![(code::DATA, Desc::Text(name.to_owned()))])
     }
 
+    /// `track i` of the current container: a range's boundary.
+    fn boundary(i: i64) -> Desc {
+        Desc::Object(Box::new(ObjectSpecifier {
+            class: code::TRACK,
+            form: code::FORM_INDEX,
+            key: Desc::Int(i),
+            container: Desc::Other { kind: code::CURRENT_CONTAINER, data: Vec::new() },
+        }))
+    }
+
+    /// `tracks first thru last of P` (1-based, inclusive).
+    pub fn entry_range(playlist: i64, first: i64, last: i64) -> Desc {
+        Desc::Object(Box::new(ObjectSpecifier {
+            class: code::TRACK,
+            form: code::FORM_RANGE,
+            key: Desc::Typed { kind: code::FORM_RANGE, fields: vec![(code::RANGE_START, boundary(first)), (code::RANGE_STOP, boundary(last))] },
+            container: user_playlist(playlist),
+        }))
+    }
+
+    /// `move (tracks first thru last of P) to end of P`: one event, which
+    /// keeps the range's order (reorder spikes R10, R12).
+    pub fn move_range(playlist: i64, first: i64, last: i64) -> AppleEvent {
+        let end = Desc::Insertion { object: Box::new(user_playlist(playlist)), position: code::END };
+        event(code::CORE, code::MOVE, Some(entry_range(playlist, first, last)), vec![(code::TO, end)])
+    }
+
     pub fn move_into(playlist: i64, to_folder: i64) -> AppleEvent {
         event(code::CORE, code::MOVE, Some(user_playlist(playlist)), vec![(code::TO, folder(to_folder))])
     }
@@ -867,6 +959,8 @@ mod tests {
         Made { class: Code, at: Option<i64> },
         Renamed(i64),
         Moved { playlist: i64, to: i64 },
+        /// A playlist's own entries put in another order: nothing comes or goes.
+        Reordered(i64),
         FieldSet { track: i64, field: Code },
         FileTouched,
         FileAdded(PathBuf),
@@ -1002,6 +1096,20 @@ mod tests {
             };
             let source_or_app = matches!(container, Resolved::App)
                 || matches!(&spec.container, Desc::Object(c) if c.class == SOURCE);
+            // A range whose boundaries are not plain indices counted in the
+            // container itself could mean anything: assume everything. (Read
+            // here on its own, not with the gate's parser it checks.)
+            if spec.form == FORM_RANGE {
+                let counted_in_it = |d: &Desc| {
+                    matches!(d, Desc::Object(b) if b.form == FORM_INDEX && matches!(b.key, Desc::Int(_))
+                        && b.container == Desc::Other { kind: *b"ccnt", data: vec![] })
+                };
+                let plain = matches!(&spec.key, Desc::Typed { kind, fields } if kind == b"rang" && fields.len() == 2
+                    && fields.iter().all(|(_, d)| counted_in_it(d)));
+                if !plain {
+                    return Resolved::Library;
+                }
+            }
             match spec.class {
                 TRACK | FILE_TRACK | SHARED_TRACK | URL_TRACK => match container {
                     Resolved::App | Resolved::Library => match exact {
@@ -1089,6 +1197,11 @@ mod tests {
                     (Resolved::Playlists(ps), Some(Resolved::Playlists(to))) if to.len() == 1 => {
                         out.extend(ps.into_iter().map(|p| Effect::Moved { playlist: p, to: to[0] }));
                     }
+                    // Within one playlist, a reorder. To another (Cocoa's
+                    // remove-then-insert) is nothing rbxport sends: unknown,
+                    // so the oracle stays stricter than the gate.
+                    (Resolved::Entries(p, _), Some(Resolved::Playlists(to))) if to == [p] => out.push(Effect::Reordered(p)),
+                    (Resolved::Library | Resolved::Tracks(_), _) => lib(&mut out),
                     _ => out.push(Effect::Unknown),
                 },
                 (CORE, MAKE) => {
@@ -1164,7 +1277,7 @@ mod tests {
             for effect in self.effects(event) {
                 let ok = match &effect {
                     Effect::LibraryTrackDeleted(_) | Effect::FileTouched | Effect::Unknown => false,
-                    Effect::EntryRemoved { playlist, .. } | Effect::Appended(playlist) => self.plain(*playlist),
+                    Effect::EntryRemoved { playlist, .. } | Effect::Appended(playlist) | Effect::Reordered(playlist) => self.plain(*playlist),
                     Effect::Moved { playlist, to } => self.plain(*playlist) && self.plain_folder(*to),
                     Effect::PlaylistDeleted(id) => {
                         let p = &self.playlists[id];
@@ -1256,6 +1369,10 @@ mod tests {
             // Through the library source instead of the application.
             event(CORE, DELETE, Some(by_id(TRACK, 202, by_id(USER_PLAYLIST, HOUSE, by_id(SOURCE, LIB_SOURCE, Desc::Null)))), vec![]),
             event(CORE, DUPLICATE, Some(build::library_track(LIB_PLAYLIST, 1003)), vec![(TO, Desc::Insertion { object: Box::new(build::user_playlist(HOUSE)), position: END })]),
+            // HOUSE holds 3 entries.
+            build::move_range(HOUSE, 1, 2),
+            build::move_range(HOUSE, 3, 3),
+            build::move_range(HOUSE, 1, 3),
         ];
         for e in &events {
             accepts(e);
@@ -1305,6 +1422,7 @@ mod tests {
             spec(TRACK, FORM_TEST, Desc::Other { kind: *b"cmpd", data: vec![] }, build::user_playlist(HOUSE)),
             spec(TRACK, FORM_WHOSE, Desc::Other { kind: *b"whos", data: vec![] }, build::user_playlist(HOUSE)),
             spec(TRACK, FORM_RANGE, Desc::Other { kind: *b"rang", data: vec![] }, build::user_playlist(HOUSE)),
+            build::entry_range(HOUSE, 1, 2),
             spec(TRACK, FORM_RELATIVE, Desc::Enum(*b"next"), build::user_playlist(HOUSE)),
             // the built-in Music playlist, a user playlist of special kind Music
             build::entry(MUSIC, 101),
@@ -1444,6 +1562,91 @@ mod tests {
         refuses(&event(HOOK, EXPORT, Some(build::user_playlist(HOUSE)), vec![(EXPORT_AS, Desc::Enum(*b"kM38"))]));
     }
 
+    /// `tracks first thru last of <container>`, its boundaries counted in
+    /// `of` (the current container when rbxport builds it).
+    fn range(class: Code, first: Desc, last: Desc, of: &Desc, container: Desc) -> Desc {
+        let boundary = |i: Desc| spec(class, FORM_INDEX, i, of.clone());
+        spec(class, FORM_RANGE, Desc::Typed { kind: FORM_RANGE, fields: vec![(RANGE_START, boundary(first)), (RANGE_STOP, boundary(last))] }, container)
+    }
+
+    fn ccnt() -> Desc {
+        Desc::Other { kind: CURRENT_CONTAINER, data: vec![] }
+    }
+
+    fn to_end(of: Desc) -> Desc {
+        Desc::Insertion { object: Box::new(of), position: END }
+    }
+
+    #[test]
+    fn a_range_move_keeps_to_its_one_shape() {
+        let house = || build::user_playlist(HOUSE);
+        let moving = |direct: Desc, to: Desc| event(CORE, MOVE, Some(direct), vec![(TO, to)]);
+        let tracks = |first: i64, last: i64, of: Desc| range(TRACK, Desc::Int(first), Desc::Int(last), &ccnt(), of);
+        let lib = by_id(LIBRARY_PLAYLIST, LIB_PLAYLIST, Desc::Null);
+        let cases = vec![
+            // A list of entries (Music refuses it, -1708), every entry, a test.
+            moving(Desc::List(vec![build::entry(HOUSE, 201), build::entry(HOUSE, 202)]), to_end(house())),
+            moving(spec(TRACK, FORM_INDEX, all_key(), house()), to_end(house())),
+            moving(spec(TRACK, FORM_TEST, Desc::Other { kind: *b"cmpd", data: vec![] }, house()), to_end(house())),
+            // One entry by id or by index.
+            moving(build::entry(HOUSE, 201), to_end(house())),
+            moving(spec(TRACK, FORM_INDEX, Desc::Int(3), house()), to_end(house())),
+            // Positions Music silently treats as the end (R2–R4).
+            moving(tracks(1, 2, house()), Desc::Insertion { object: Box::new(house()), position: *b"bgng" }),
+            moving(tracks(1, 2, house()), Desc::Insertion { object: Box::new(build::entry(HOUSE, 203)), position: *b"befo" }),
+            moving(tracks(1, 2, house()), Desc::Insertion { object: Box::new(build::entry(HOUSE, 203)), position: *b"afte" }),
+            // The library, the Music playlist, a folder, smart and unticked playlists.
+            moving(tracks(1, 2, lib.clone()), to_end(house())),
+            moving(tracks(1, 2, lib.clone()), to_end(lib.clone())),
+            moving(tracks(1, 2, build::user_playlist(MUSIC)), to_end(build::user_playlist(MUSIC))),
+            moving(tracks(1, 1, build::user_playlist(DJ)), to_end(build::user_playlist(DJ))),
+            moving(tracks(1, 1, build::folder(DJ)), to_end(build::folder(DJ))),
+            moving(tracks(1, 1, build::user_playlist(SMART)), to_end(build::user_playlist(SMART))),
+            moving(tracks(1, 1, build::user_playlist(UNTICKED)), to_end(build::user_playlist(UNTICKED))),
+            // To another playlist, or to P itself rather than its end.
+            moving(tracks(1, 2, house()), to_end(build::user_playlist(EMPTY))),
+            moving(tracks(1, 2, house()), house()),
+            // Boundaries by id, or counted in another container.
+            moving(spec(TRACK, FORM_RANGE, Desc::Typed { kind: FORM_RANGE, fields: vec![(RANGE_START, build::entry(HOUSE, 201)), (RANGE_STOP, build::entry(HOUSE, 202))] }, house()), to_end(house())),
+            moving(range(TRACK, Desc::Int(1), Desc::Int(2), &lib, house()), to_end(house())),
+            moving(range(TRACK, Desc::Int(1), Desc::Int(2), &house(), house()), to_end(house())),
+            moving(range(TRACK, Desc::Int(1), Desc::Int(2), &Desc::Null, house()), to_end(house())),
+            // Text indices; a range record with a missing or extra field.
+            moving(range(TRACK, Desc::Text("1".into()), Desc::Text("2".into()), &ccnt(), house()), to_end(house())),
+            moving(spec(TRACK, FORM_RANGE, Desc::Typed { kind: FORM_RANGE, fields: vec![(RANGE_START, spec(TRACK, FORM_INDEX, Desc::Int(1), ccnt()))] }, house()), to_end(house())),
+            moving(spec(TRACK, FORM_RANGE, Desc::Other { kind: *b"rang", data: vec![] }, house()), to_end(house())),
+            // Another class of track, and playlists of the source.
+            moving(range(*b"cFlT", Desc::Int(1), Desc::Int(2), &ccnt(), house()), to_end(house())),
+            moving(range(PLAYLIST, Desc::Int(1), Desc::Int(3), &ccnt(), by_id(SOURCE, LIB_SOURCE, Desc::Null)), to_end(build::folder(DJ))),
+            // Through a folder rather than the top.
+            moving(tracks(1, 2, by_id(USER_PLAYLIST, HOUSE, build::folder(DJ))), to_end(house())),
+        ];
+        for e in &cases {
+            assert!(!matches!(refuses(e), Refusal::OutOfRange { .. }), "{e:?}");
+        }
+        // Bounds: HOUSE holds 3.
+        for (first, last) in [(0, 1), (-1, 2), (2, 1), (1, 4), (4, 4), (0, 0)] {
+            let refusal = refuses(&build::move_range(HOUSE, first, last));
+            assert_eq!(refusal, Refusal::OutOfRange { playlist: HOUSE, first, last, count: 3 });
+        }
+        // Hidden cloud-only entries count: the facts' Apple Event count wins.
+        let mut facts = Fake::new().facts();
+        facts.playlists.get_mut(&HOUSE).unwrap().track_count = 4;
+        assert!(check(&build::move_range(HOUSE, 2, 4), Some(&context(&facts))).is_ok());
+        // Extra or missing parameters.
+        let mut extra = build::move_range(HOUSE, 1, 2);
+        extra.params.push((DATA, Desc::Int(1)));
+        assert_eq!(refuses(&extra), Refusal::Shape("parameters"));
+        let mut twice = build::move_range(HOUSE, 1, 2);
+        twice.params.push(twice.params[0].clone());
+        refuses(&twice);
+        let mut none = build::move_range(HOUSE, 1, 2);
+        none.params.clear();
+        refuses(&none);
+        // Deleting a range is refused too.
+        refuses(&event(CORE, DELETE, Some(build::entry_range(HOUSE, 1, 2)), vec![]));
+    }
+
     #[test]
     fn commands_rbxport_never_sends_are_refused() {
         let commands: [(&[u8; 4], &[u8; 4]); 23] = [
@@ -1550,6 +1753,14 @@ mod tests {
         let class = rng.pick(&CLASSES);
         let form = rng.pick(&FORMS);
         let key = match rng.below(4) {
+            // A range's key: boundaries counted in the current container or in
+            // something else, by index or by anything.
+            _ if form == FORM_RANGE && rng.below(3) != 0 => {
+                let of = if rng.below(3) == 0 { random_desc(rng, 0) } else { ccnt() };
+                let mut bound = || spec(rng.pick(&CLASSES[..3]), rng.pick(&[FORM_INDEX, FORM_ID]), Desc::Int(rng.pick(&[-1, 0, 1, 2, 3, 4, 201])), of.clone());
+                let (first, last) = (bound(), bound());
+                Desc::Typed { kind: FORM_RANGE, fields: vec![(RANGE_START, first), (RANGE_STOP, last)] }
+            }
             0 | 1 => Desc::Int(rng.pick(&IDS)),
             2 => Desc::Type(rng.pick(&FIELDS)),
             _ => random_desc(rng, 0),
@@ -1589,8 +1800,18 @@ mod tests {
                 let i = rng.below(items.len());
                 mutate_desc(rng, &mut items[i]);
             }
-            Desc::Insertion { object, .. } => mutate_desc(rng, object),
+            Desc::Insertion { object, position } => {
+                if rng.below(4) == 0 {
+                    *position = rng.pick(&[END, *b"bgng", *b"befo", *b"afte"]);
+                } else {
+                    mutate_desc(rng, object);
+                }
+            }
             Desc::Record(fields) if !fields.is_empty() => fields[0].0 = rng.pick(&FIELDS),
+            Desc::Typed { fields, .. } if !fields.is_empty() => {
+                let i = rng.below(fields.len());
+                mutate_desc(rng, &mut fields[i].1);
+            }
             other => *other = random_desc(rng, 2),
         }
     }
@@ -1631,6 +1852,7 @@ mod tests {
             build::make(USER_PLAYLIST, "New", Some(DJ)),
             build::rename(build::user_playlist(HOUSE), "H"),
             build::move_into(EMPTY, DJ),
+            build::move_range(HOUSE, 1, 2),
             build::set_track_field(LIB_PLAYLIST, 1001, RATING, Desc::Int(60)),
             build::add_file(Path::new("/Users/me/Music/new.aiff")),
             build::export_xml(build::user_playlist(HOUSE)),
@@ -1648,13 +1870,15 @@ mod tests {
                 e
             };
             if check(&candidate, Some(&ctx)).is_ok() {
-                *accepted.entry((candidate.class, candidate.id)).or_default() += 1;
+                // The two kinds of move are counted apart.
+                let id = if candidate.id == MOVE && is_range(candidate.direct.as_ref()) { *b"rang" } else { candidate.id };
+                *accepted.entry((candidate.class, id)).or_default() += 1;
                 fake.assert_safe(&candidate, &facts);
             }
         }
         // The mutants must reach every accepting path of the gate, or the test
         // proves little: reads do not count.
-        for kind in [(CORE, DELETE), (CORE, DUPLICATE), (CORE, MOVE), (CORE, MAKE), (CORE, SET), (HOOK, ADD), (HOOK, EXPORT)] {
+        for kind in [(CORE, DELETE), (CORE, DUPLICATE), (CORE, MOVE), (CORE, *b"rang"), (CORE, MAKE), (CORE, SET), (HOOK, ADD), (HOOK, EXPORT)] {
             let n = accepted.get(&kind).copied().unwrap_or(0);
             assert!(n >= 20, "only {n} {}{} changes were accepted", show(kind.0), show(kind.1));
         }
@@ -1677,6 +1901,9 @@ mod tests {
             event(CORE, DELETE, Some(build::user_playlist(9999)), vec![]),
             build::set_track_field(LIB_PLAYLIST, 1001, LOCATION, Desc::File(PathBuf::from("/x"))),
             event(HOOK, *b"Conv", Some(build::library_track(LIB_PLAYLIST, 1001)), vec![]),
+            // A range of the library, or of the Music playlist, moved into HOUSE.
+            event(CORE, MOVE, Some(range(TRACK, Desc::Int(1), Desc::Int(2), &ccnt(), lib.clone())), vec![(TO, to_end(build::user_playlist(HOUSE)))]),
+            event(CORE, MOVE, Some(range(TRACK, Desc::Int(1), Desc::Int(2), &ccnt(), build::user_playlist(MUSIC))), vec![(TO, to_end(build::user_playlist(HOUSE)))]),
         ];
         let facts = fake.facts();
         for e in &unsafe_events {

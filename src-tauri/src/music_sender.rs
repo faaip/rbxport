@@ -378,6 +378,8 @@ mod tests {
                 container: ops::by_id(SOURCE, 1, Desc::Null),
             })),
             ops::all(),
+            // A range of entries, its boundaries counted in the current container.
+            ops::entry_range(11, 2, 3),
         ];
         for case in &cases {
             round_trip(case);
