@@ -599,7 +599,9 @@ This is the user's choice (§7).
 
 **Stop at the first surprise.**
 
-**Script header** (paste at the top of each script in Script Editor; every script refuses to run on anything but a sandbox-only playlist):
+**Ready-to-run scripts (2026-11-15):** `scripts/reorder-spikes/R0 read only.applescript` … `R7 reverse burst.applescript`, reviewed to a GREENLIGHT. They find "reorder spike" by name inside "rbxport sandbox" (not by persistent ID), refuse folders, smart playlists, more than 20 entries and any song not by "rbxport sandbox", read entry persistent IDs too, re-check the playlist just before every move (stopping if its or the library's count changed), and ask once before R7's burst. The user chose: R8 skipped for now; check the iPhone after the moves, noting if it never syncs.
+
+**Script header** (the original sketch; the files above supersede it):
 
 ```applescript
 property spikePID : "PASTE-PERSISTENT-ID"   -- from R0
