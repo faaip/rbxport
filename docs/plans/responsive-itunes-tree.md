@@ -295,3 +295,33 @@ useful second witness in three places only:
 - **A folder Rename** decides it is a folder from the class Music read, not from the folder tree, which is no longer read for it.
 - **Still open, for item 4 b2.** An Append right after emptying a playlist still meets that playlist's own waiting record, and a stale `expected` count.
 - **Deferred NIT.** One shared "what an edit reads" rule for `known_for` and the refusals; today it is written in each.
+
+## Item 3 as built (2026-11-15): speed and polish
+
+/simplify ran, then one Opus round: GREENLIGHT, with NITs fixed.
+
+- **The drop index is kept across reads that changed only playlists.**
+  - It is kept while every playlist track's file is the same (`basis`), for at most 10 minutes.
+  - A drop that misses with a kept index is matched again against a fresh build.
+  - The log showed a 7–10 s rebuild after every changed read.
+  - The one gap, judged low-harm: a second track with the same file, added outside any playlist within those 10 minutes, isn't seen as ambiguous.
+- **One read after a send, not two.**
+  - For 3 s after an event rbxport sent, the read that Music's notice starts waits for Music to write its library (`WRITTEN_AFTER`).
+  - The log showed an unchanged read right after each edit, with the read that showed it queued about 9 s later.
+- **A warm-up when editing starts.** The reads a Create's read-back makes (`warm_up`), reads only, never with Music closed.
+  - Each sent event now logs Music's own time (`answer_ms`) apart from the checks after it (`checked_ms`).
+  - The journal put the slow first Create's time in the "sent" step, not the checks, so the warm-up may not be what helps. Read the new line in stage 1.
+- **Log wording.** "Checked by the firewall" replaces "planned, not sent".
+- **Undo and Redo grey while a Music step runs,** and key repeats are ignored (`holdLibraryHistory`).
+- **Conflict wording** names the playlist and adds "perhaps in Music, on your iPhone or on another Mac".
+- **Not done.** Counting every library track in the index's basis would close the duplicate gap, but may cost each read time. Measure in stage 1 before adding it.
+
+## Item 4 b1 groundwork: Music's order among siblings
+
+Checked against the user's newest Music backup: 449 playlists, 18 sibling groups, all matched.
+- **Kinds first:** folders, then smart playlists, then plain playlists.
+- **Then by name:** within each kind, `Intl.Collator("en", { numeric: true, sensitivity: "base" })` (ICU root collation).
+  - Case- and accent-insensitive, numbers by value ("Vol. 9" before "Vol. 10").
+  - Punctuation and emoji before digits; "æ" as "ae".
+- **Not the person's locale.** Danish collation puts æ, ø and å after z, and breaks 3 groups.
+- **Equal names** (two "Recently Played"): a new one goes after those already there.

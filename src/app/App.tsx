@@ -42,7 +42,7 @@ import { detectPlatform, dispatch, isTyping, menuAccelerator, type Action } from
 import { hasCommand, runCommand } from "@/lib/commands";
 import { browserFocus, followBrowserFocus, onBrowserFocus } from "@/lib/browserFocus";
 import { menuBarEnabled, menuBarSide, menuBarState, onMenuBarState } from "@/lib/menuBar";
-import { hasEditHistory, runEditHistory, setLibraryEditHistory } from "@/lib/editHistory";
+import { hasEditHistory, holdLibraryHistory, libraryHistoryHeld, runEditHistory, setLibraryEditHistory } from "@/lib/editHistory";
 import { transposeKey } from "@/lib/camelot";
 import { stepMasterGain, toggleMute } from "@/lib/volume";
 import { clampWidth, TREE_BOUNDS } from "@/lib/splitter";
@@ -1910,10 +1910,16 @@ function AppBody() {
   const itunesStepRun = useRef(0);
   const runLibraryHistory = useCallback(
     (action: "undo" | "redo") => {
+      // A Music step still running: a repeat of the key waits for it, unsaid.
+      if (libraryHistoryHeld()) return;
       const label = action === "undo" ? editHistory.undoLabel : editHistory.redoLabel;
       const what = label === null ? null : itunesLabel(label);
       const run = ++itunesStepRun.current;
-      if (what !== null) setItunesStep(`${action === "undo" ? "Undoing" : "Redoing"} in Music: ${what}…`);
+      // A Music step takes a moment: Undo and Redo grey until it ends.
+      if (what !== null) {
+        setItunesStep(`${action === "undo" ? "Undoing" : "Redoing"} in Music: ${what}…`);
+        holdLibraryHistory(true);
+      }
       void writeNow(async (backend) => {
         const history = action === "undo"
           ? await backend.edits.undoEdit()
@@ -1924,6 +1930,7 @@ function AppBody() {
         // it out, so older edits can be undone (or redone).
         if (history.kept !== undefined) {
           // It didn't run: the bar mustn't say it is running while this asks.
+          // Undo and Redo stay greyed, though: the question is about this step.
           if (run === itunesStepRun.current) setItunesStep(null);
           const step = action === "undo" ? "Undo" : "Redo";
           const out = await confirmItunes(
@@ -1943,6 +1950,7 @@ function AppBody() {
         // Sent or refused, it may have held a playlist in Music.
       }).finally(() => {
         if (run === itunesStepRun.current) setItunesStep(null);
+        if (what !== null) holdLibraryHistory(false);
         itunesEdit.refreshLink();
       });
     },

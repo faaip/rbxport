@@ -699,7 +699,9 @@ pub fn plan_probing(music: &dyn Music, facts: &Facts, ids: &Ids, what: &str, eve
     };
     let probes = probe(music, event, facts.process, ids, seen);
     let planned = Planned { what: what.to_owned(), aeprint, check, probes };
-    tracing::info!(target: "music_shadow", what, check = ?planned.check, sound = planned.sound(), "planned, not sent: {}", planned.aeprint);
+    // Every event is planned and checked here, sent or not: whether it was
+    // sent is the journal's to say, and the music_speed line's.
+    tracing::info!(target: "music_shadow", what, check = ?planned.check, sound = planned.sound(), "checked by the firewall: {}", planned.aeprint);
     planned
 }
 

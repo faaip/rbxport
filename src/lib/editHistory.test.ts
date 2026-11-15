@@ -1,11 +1,12 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { listenEditHistory, runEditHistory, setLibraryEditHistory } from "./editHistory";
+import { holdLibraryHistory, libraryHistoryHeld, listenEditHistory, runEditHistory, setLibraryEditHistory } from "./editHistory";
 import { setHistoryMenu } from "@/ipc/client";
 
 vi.mock("@/ipc/client", () => ({ setHistoryMenu: vi.fn().mockResolvedValue(undefined) }));
 
 afterEach(() => {
+  holdLibraryHistory(false);
   setLibraryEditHistory(null, null);
   document.body.replaceChildren();
   vi.unstubAllGlobals();
@@ -16,6 +17,18 @@ describe("native Edit history routing", () => {
   it("shows the action at the top of the library history", () => {
     setLibraryEditHistory("Track Edit", "Delete Playlist");
     expect(setHistoryMenu).toHaveBeenLastCalledWith("Track Edit", "Delete Playlist");
+  });
+
+  it("greys the library's Undo and Redo while one of its steps runs, and shows labels set meanwhile after", () => {
+    setLibraryEditHistory("Rename A", null);
+    holdLibraryHistory(true);
+    expect(libraryHistoryHeld()).toBe(true);
+    expect(setHistoryMenu).toHaveBeenLastCalledWith(null, null);
+    setLibraryEditHistory(null, "Rename A");
+    expect(setHistoryMenu).toHaveBeenLastCalledWith(null, null);
+    holdLibraryHistory(false);
+    expect(libraryHistoryHeld()).toBe(false);
+    expect(setHistoryMenu).toHaveBeenLastCalledWith(null, "Rename A");
   });
 
   it("falls back to library history for actions the deck cannot run", () => {

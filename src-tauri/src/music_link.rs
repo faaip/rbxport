@@ -25,6 +25,14 @@ use crate::music_firewall::code::{
 use crate::music_firewall::{build, check_change, AppleEvent, CheckedChange, Code, Context, Desc, Facts};
 use crate::music_shadow::{self, Ids, Known, LiveNode, Music, Outcome, Reads};
 
+/// Where a conflicting change most likely came from (Music's library syncs
+/// with the person's other devices), as text a message can be built from.
+macro_rules! elsewhere {
+    () => {
+        "perhaps in Music, on your iPhone or on another Mac"
+    };
+}
+
 /// Apple Music subscription playlists: listed among a folder's children,
 /// never written to.
 const SUBSCRIPTION_PLAYLIST: Code = *b"cSuP";
@@ -1501,7 +1509,7 @@ fn undo_precondition(request: &EditRequest, link: &LinkStore, ids: Option<&Ids>)
         }
         (Purpose::Undo(Precondition::Entries(left)), Some(ids)) => {
             let live = event_target(&request.edit).and_then(|pid| ids.entries.get(&pid));
-            if live == Some(left) { Ok(()) } else { Err("It changed in Music since that edit, so it can't be undone.") }
+            if live == Some(left) { Ok(()) } else { Err(concat!("It changed in Music since that edit, ", elsewhere!(), ", so it can't be undone.")) }
         }
         _ => Ok(()),
     }
@@ -1835,6 +1843,10 @@ impl<T: Into<String>> From<T> for Changed {
 }
 
 impl Changed {
+    fn moved(name: &str) -> Self {
+        Self { why: format!("\"{name}\" was renamed or moved in Music since rbxport showed it"), place: true }
+    }
+
     /// The edit refused for it. An undo of an Append or Remove depends on
     /// the entries alone (its precondition): a name or folder iTunesLibrary
     /// has not caught up on yet does not take it out of the history.
@@ -1842,11 +1854,12 @@ impl Changed {
         if self.place && matches!(purpose, Purpose::Undo(Precondition::Entries(_))) {
             return run.refuse("music state", "Music hasn't shown its new name or folder in rbxport yet. Try again in a moment.");
         }
-        run.stale("music state", format!("{}. The edit wasn't applied.", self.why))
+        run.stale("music state", format!("{}, {ELSEWHERE}. Try again once rbxport shows the change.", self.why))
     }
 }
 
-const MOVED: &str = "It was renamed or moved in Music since you started";
+/// Where the change most likely came from, said after a conflict.
+const ELSEWHERE: &str = elsewhere!();
 
 /// Music's live state against what the window showed (S5).
 /// With `identity` (`Reads::Identity`: a Create, Move or Rename), a folder's or the top level's
@@ -1864,24 +1877,24 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], i
                 let entries = ids.entries.get(id).ok_or("Music has no entries for it")?;
                 let live_count = ids.playlists.get(id).and_then(|i| facts.playlists.get(i)).map_or(0, |p| p.track_count);
                 if live_count != *count || entries.len() as u64 != *count || order_hash(entries.iter().map(|(_, t)| *t)) != *order {
-                    return Err("It changed in Music since you started".into());
+                    return Err(format!("\"{name}\" changed in Music since rbxport showed it").into());
                 }
                 let (live_name, live_parent) = named(*id)?;
                 if !same_name(&live_name, name) || live_parent != *parent {
-                    return Err(Changed { why: MOVED.into(), place: true });
+                    return Err(Changed::moved(name));
                 }
             }
             Expected::Folder { id, name, parent, children } => {
                 let (live_name, live_parent) = named(*id)?;
                 if !same_name(&live_name, name) || live_parent != *parent {
-                    return Err(Changed { why: MOVED.into(), place: true });
+                    return Err(Changed::moved(name));
                 }
                 if identity {
                     continue;
                 }
                 let nodes = tree.as_deref().ok_or("Music's folders were not read")?;
                 if !same_children(nodes, Some(*id), children) {
-                    return Err("What it holds changed in Music since you started".into());
+                    return Err(format!("What \"{name}\" holds changed in Music since rbxport showed it").into());
                 }
             }
             Expected::Top { .. } if identity => {}
@@ -1891,7 +1904,7 @@ fn compare(music: &dyn Music, facts: &Facts, ids: &Ids, expected: &[Expected], i
                 }
                 let nodes = tree.as_deref().unwrap_or(&[]);
                 if !same_children(nodes, None, children) {
-                    return Err("Music's top level changed since you started".into());
+                    return Err("Music's top level changed since rbxport showed it".into());
                 }
             }
         }
@@ -2021,7 +2034,7 @@ fn events(
                 Err(e) => return refused(next, e.full_message()),
             };
             if let Err(reason) = compare(env.music(), &facts, &ids, &request.expected, known.reads == Reads::Identity) {
-                return refused(next, format!("{} during the edit. Nothing more was checked.", reason.why));
+                return refused(next, format!("{}: it changed during the edit, {ELSEWHERE}. Nothing more was checked.", reason.why));
             }
             (facts, ids, at)
         };
@@ -2192,7 +2205,7 @@ fn read_again(
     };
     if !same {
         let what = target.map_or_else(|| "Music".into(), quoted);
-        return Err(format!("{what} changed in Music during the edit."));
+        return Err(format!("{what} changed in Music during the edit, {ELSEWHERE}."));
     }
     Ok((facts, ids, at))
 }
@@ -2606,6 +2619,7 @@ fn send_events(
         run.report.events.push(EventReport { what, aeprint: planned.aeprint, check: planned.check, outcome, tracks });
         let sent_at = env.now();
         let answer = env.send(&change);
+        let answer_ms = ms_since(env, sent_at);
         sent += 1;
         // What Music should hold now: a failed read-back ends the edit, so
         // `known` is never needed as it was.
@@ -2618,6 +2632,8 @@ fn send_events(
         }
         let back = read_back(env, step, target, (&facts, &ids), &answer, &known, steps.get(sent), &base, &request.expected);
         let rule = hard_rule(env.music(), &facts, &base, &title);
+        // Where an event's time goes: Music's own work, or the checks after.
+        tracing::info!(target: "music_speed", n = sent, answer_ms, checked_ms = ms_since(env, sent_at).saturating_sub(answer_ms), "Music event sent and read back");
         let line = JournalLine::Sent {
             request: request.request.clone(),
             n: sent,
@@ -3526,11 +3542,28 @@ pub mod app {
         }))
     }
 
-    /// What turning editing on starts in the background: S7's backup and the
-    /// drop file index.
+    /// What turning editing on starts in the background: S7's backup, the
+    /// drop file index, and a warm-up of Music's Apple Event path.
     fn editing_started(backups: PathBuf) {
         start_background_backup(backups);
         crate::itunes_link::prebuild();
+        once(&WARMING, warm_up);
+    }
+
+    static WARMING: AtomicBool = AtomicBool::new(false);
+
+    /// The reads an edit's first checks and a Create's read-back make, made
+    /// once in the background, so the first edit after launch doesn't pay
+    /// for Music's cold start (it took about 1 s, later ones 0.2 s). Reads
+    /// only, through the firewall; Music is never opened for it.
+    fn warm_up() {
+        let began = Instant::now();
+        let warmed = crate::music_shadow::read_facts(&RealMusic, &[], &[], &super::Known::default())
+            .and_then(|(facts, _)| crate::music_shadow::read_pids(&RealMusic, &facts));
+        match warmed {
+            Ok(pids) => tracing::info!(target: "music_speed", ms = rbl_core::time::millis(began.elapsed()), playlists = pids.len(), "Music's Apple Event path warmed"),
+            Err(e) => tracing::info!(target: "music_speed", "Music's Apple Event path not warmed: {}", e.message),
+        }
     }
 
     /// Takes S7's backup in the background once editing is on, so the first
@@ -4050,6 +4083,7 @@ pub mod app {
 
         fn sent(&self, done: usize, total: usize, expect: Option<Expectation>) {
             use tauri::Emitter as _;
+            crate::itunes_link::sent_just_now();
             if let Some(expect) = expect {
                 let mut expected = EXPECTED.lock();
                 expected.retain(|e| e.playlist != expect.playlist);

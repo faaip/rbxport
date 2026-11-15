@@ -555,6 +555,25 @@ pub(crate) static BACKGROUND_READ: parking_lot::Mutex<()> = parking_lot::Mutex::
 /// (an iCloud sync, say) still shows within this.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(700);
 const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long after a send of rbxport's own Music takes to write its library,
+/// which iTunesLibrary reads: a read sooner finds nothing new, and a read of
+/// the whole library takes about 6 s, which the read that does show the
+/// edit then waited behind.
+const WRITTEN_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+/// Until when a change heard waits for Music to write its library, after
+/// an event rbxport sent.
+static WRITING_UNTIL: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+/// An event rbxport sent was read back as meant: the read Music's notice
+/// starts waits until Music has written it to its library.
+pub(crate) fn sent_just_now() {
+    *WRITING_UNTIL.lock() = Some(std::time::Instant::now() + WRITTEN_AFTER);
+}
+
+/// How much longer a read must wait for Music's write, at `now`.
+fn still_writing(until: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Duration {
+    until.map_or(std::time::Duration::ZERO, |until| until.saturating_duration_since(now))
+}
 
 /// A change heard from Music. Music posts several for one edit, so one
 /// thread waits until they stop for 700 ms (5 s at most), then reads once;
@@ -574,6 +593,14 @@ fn heard<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             if HEARD.load(Ordering::SeqCst) == seen || started.elapsed() >= SETTLE_AT_MOST {
                 break;
             }
+        }
+        // Just after a send of rbxport's own, the notice comes before Music
+        // has written its library: one read once it has, not one too soon
+        // and another queued behind it. A few seconds at most.
+        let writing = still_writing(*WRITING_UNTIL.lock(), std::time::Instant::now());
+        if !writing.is_zero() {
+            tracing::info!(target: "music_speed", wait_ms = rbl_core::time::millis(writing), "Music read waits for Music to write an edit rbxport sent");
+            std::thread::sleep(writing);
         }
         // Cleared before the read, so a change made during it starts another.
         SETTLING.store(false, Ordering::SeqCst);
@@ -800,10 +827,34 @@ type FileIndex = HashMap<PathBuf, Vec<u64>>;
 
 /// The drop file index for one library generation: built once however many
 /// ask for it, a drop waiting for a build already under way.
+///
+/// A read that changed only playlists (an edit's, say) keeps the index: its
+/// `basis`, every playlist track's file, is unchanged. Building it loads the
+/// whole library a second time, which a read right after an edit competed
+/// with. A kept index lags only for a track in no playlist, so it is kept
+/// for at most [`CARRY_FOR`], and a drop that misses with one is matched
+/// again against a fresh build ([`file_index_fresh`]). A track the index
+/// names that Music no longer has is refused by the send path's live read.
 struct IndexCache {
     building: parking_lot::Mutex<()>,
-    held: parking_lot::Mutex<Option<(u64, Arc<FileIndex>)>>,
+    held: parking_lot::Mutex<Option<Held>>,
 }
+
+struct Held {
+    /// The generation it serves now.
+    generation: u64,
+    /// Kept across reads, so built for an older generation.
+    carried: bool,
+    basis: u64,
+    built_at: std::time::Instant,
+    index: Arc<FileIndex>,
+}
+
+/// How long an index is kept across reads that changed only playlists.
+const CARRY_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// An index and whether it was built for an older read (kept across reads).
+type Indexed = (Arc<FileIndex>, bool);
 
 impl IndexCache {
     const fn new() -> Self {
@@ -814,24 +865,40 @@ impl IndexCache {
         *self.held.lock() = None;
     }
 
-    fn held(&self, generation: u64) -> Option<Arc<FileIndex>> {
-        self.held.lock().as_ref().filter(|(at, _)| *at == generation).map(|(_, index)| Arc::clone(index))
+    /// The index for `generation`, held for it or kept from an older one
+    /// with the same `basis`, not yet [`CARRY_FOR`] old.
+    fn held(&self, generation: u64, basis: u64, keep: &impl Fn(u64) -> bool) -> Option<Indexed> {
+        let mut held = self.held.lock();
+        let h = held.as_mut()?;
+        if h.generation != generation {
+            if h.basis != basis || h.built_at.elapsed() >= CARRY_FOR || !keep(generation) {
+                return None;
+            }
+            tracing::info!(target: "music_speed", "drop file index kept: no playlist track's file changed");
+            h.generation = generation;
+            h.carried = true;
+        }
+        Some((Arc::clone(&h.index), h.carried))
     }
 
-    /// The index for `generation`, built from `files` if not held. Kept only
-    /// if `keep` still says so once it is built, so a build that outlives
-    /// the section, or its generation, holds no paths.
+    /// The index for `generation`, built from `files` if not held (or if
+    /// `fresh`, whatever is held). Kept only if `keep` still says so once it
+    /// is built, so a build that outlives the section, or its generation,
+    /// holds no paths.
     fn get(
         &self,
         generation: u64,
+        basis: u64,
+        fresh: bool,
         keep: impl Fn(u64) -> bool,
         files: impl FnOnce() -> AppResult<Vec<(u64, PathBuf)>>,
-    ) -> AppResult<Arc<FileIndex>> {
-        if let Some(index) = self.held(generation) {
+    ) -> AppResult<Indexed> {
+        let held_fresh = |held: Option<Indexed>| held.filter(|(_, carried)| !fresh || !carried);
+        if let Some(index) = held_fresh(self.held(generation, basis, &keep)) {
             return Ok(index);
         }
         let _one = self.building.lock();
-        if let Some(index) = self.held(generation) {
+        if let Some(index) = held_fresh(self.held(generation, basis, &keep)) {
             return Ok(index);
         }
         let began = std::time::Instant::now();
@@ -845,15 +912,31 @@ impl IndexCache {
         // before `forget` takes it, so no stale index lands after the clear.
         let mut held = self.held.lock();
         if keep(generation) {
-            *held = Some((generation, Arc::clone(&index)));
+            *held = Some(Held { generation, carried: false, basis, built_at: began, index: Arc::clone(&index) });
         }
-        Ok(index)
+        Ok((index, false))
     }
 }
 
 /// Every library track with a file here, by its file, NFC: read once per
-/// library generation, as matching a drop needs.
+/// library generation, as matching a drop needs, or kept across reads that
+/// changed only playlists.
 static FILES: IndexCache = IndexCache::new();
+
+/// The newest read's generation and the files its playlists' tracks have.
+fn generation_and_basis() -> (u64, u64) {
+    current().map_or((0, 0), |(g, snapshot)| (g, basis(&snapshot)))
+}
+
+/// Every playlist track's file, as one number: the same files give the same
+/// number, in any order. A sum of hashes: it catches a change by accident,
+/// not one made to collide, and needn't, since the send path reads every
+/// track live.
+fn basis(snapshot: &MusicSnapshot) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    snapshot.files.iter().fold(snapshot.files.len() as u64, |sum, entry| sum.wrapping_add(hasher.hash_one(entry)))
+}
 
 fn generation() -> u64 {
     current().map_or(0, |(g, _)| g)
@@ -864,8 +947,16 @@ fn still_current(built: u64) -> bool {
     ACTIVE.load(Ordering::SeqCst) && generation() == built
 }
 
-fn file_index() -> AppResult<Arc<FileIndex>> {
-    FILES.get(generation(), still_current, native::all_files)
+fn file_index() -> AppResult<Indexed> {
+    let (generation, basis) = generation_and_basis();
+    FILES.get(generation, basis, false, still_current, native::all_files)
+}
+
+/// Built for the newest read, never kept from an older one: for a drop that
+/// missed with a kept index.
+fn file_index_fresh() -> AppResult<Arc<FileIndex>> {
+    let (generation, basis) = generation_and_basis();
+    FILES.get(generation, basis, true, still_current, native::all_files).map(|(index, _)| index)
 }
 
 /// Builds the drop file index in the background for the newest read, while
@@ -881,7 +972,7 @@ pub(crate) fn prebuild() {
         // behind a backup's library export.
         let _one = BACKGROUND_READ.lock();
         // Read now, not when asked: a later read may have come meanwhile.
-        if let Err(e) = FILES.get(generation(), still_current, native::all_files) {
+        if let Err(e) = file_index() {
             tracing::warn!(target: "music_link", "the drop file index could not be built: {}", e.message);
         }
     });
@@ -964,10 +1055,17 @@ pub async fn itunes_match_tracks(state: State<'_, Arc<AppState>>, ids: Vec<Strin
             })
             .collect();
         let began = std::time::Instant::now();
-        let index = file_index()?;
+        let (index, carried) = file_index()?;
         let index_ms = rbl_core::time::millis(began.elapsed());
         let matching = std::time::Instant::now();
         let mut matches = match_files(&index, &paths);
+        // A kept index may lag for a track in no playlist: a miss is matched
+        // again against one built for this read.
+        if carried && matches.iter().any(|m| !matches!(m, TrackMatch::Track { .. })) {
+            let again = std::time::Instant::now();
+            matches = match_files(&*file_index_fresh()?, &paths);
+            tracing::info!(target: "music_speed", ms = rbl_core::time::millis(again.elapsed()), "drop matched again: a kept index missed");
+        }
         tracing::info!(target: "music_speed", index_ms, match_ms = rbl_core::time::millis(matching.elapsed()), files = paths.len(), "drop matched");
         // Which the playlist already holds, for the Add / Skip question.
         let held: HashSet<u64> = match (playlist, current()) {
@@ -1483,9 +1581,9 @@ mod tests {
             Ok(vec![(7, PathBuf::from("/Music/a.mp3"))])
         };
         std::thread::scope(|scope| {
-            let background = scope.spawn(|| cache.get(1, |_| true, slow).unwrap());
+            let background = scope.spawn(|| cache.get(1, 0, false, |_| true, slow).unwrap().0);
             building.recv().unwrap();
-            let dropped = scope.spawn(|| cache.get(1, |_| true, files).unwrap());
+            let dropped = scope.spawn(|| cache.get(1, 0, false, |_| true, files).unwrap().0);
             finish.send(()).unwrap();
             let dropped = dropped.join().unwrap();
             assert_eq!(dropped.get(&PathBuf::from("/Music/a.mp3")), Some(&vec![7]));
@@ -1494,14 +1592,55 @@ mod tests {
         assert_eq!(builds.load(Ordering::SeqCst), 1, "built once for both");
         // A newer generation builds again; one built after the section went
         // off, or after the generation moved on, is not kept.
-        cache.get(2, |_| false, files).unwrap();
-        cache.get(2, |_| true, files).unwrap();
+        cache.get(2, 1, false, |_| false, files).unwrap();
+        cache.get(2, 1, false, |_| true, files).unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 3);
-        cache.get(2, |_| true, files).unwrap();
+        cache.get(2, 1, false, |_| true, files).unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 3, "held");
         cache.clear();
-        cache.get(2, |_| true, files).unwrap();
+        cache.get(2, 1, false, |_| true, files).unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn a_read_that_changed_only_playlists_keeps_the_index_until_a_drop_misses() {
+        let cache = IndexCache::new();
+        let builds = std::sync::atomic::AtomicUsize::new(0);
+        let files = || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![(7, PathBuf::from("/Music/a.mp3"))])
+        };
+        let (_, carried) = cache.get(1, 50, false, |_| true, files).unwrap();
+        assert!(!carried);
+        // The next read changed a playlist, not a track's file: kept.
+        let (_, carried) = cache.get(2, 50, false, |_| true, files).unwrap();
+        assert!(carried);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        // A drop that missed asks for one built for this read.
+        cache.get(2, 50, true, |_| true, files).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        let (_, carried) = cache.get(2, 50, true, |_| true, files).unwrap();
+        assert!(!carried, "built for this read now");
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        // A file changed: built again.
+        cache.get(3, 51, false, |_| true, files).unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
+        // The section going off meanwhile keeps nothing.
+        assert!(!cache.get(4, 51, false, |_| false, files).unwrap().1);
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn the_basis_follows_playlist_tracks_files_in_any_order() {
+        let a = snapshot();
+        let mut b = snapshot();
+        b.playlists.pop();
+        assert_eq!(basis(&a), basis(&b), "a playlist change alone");
+        b.files.insert(2, Some(PathBuf::from("/m/moved.mp3")));
+        assert_ne!(basis(&a), basis(&b));
+        b.files.insert(2, Some(PathBuf::from("/m/b.mp3")));
+        b.files.insert(4, None);
+        assert_ne!(basis(&a), basis(&b), "a new track");
     }
 
     #[test]
@@ -1521,6 +1660,14 @@ mod tests {
         // A read that failed never ended well: a caller who asked while it
         // ran (asked 4, the last good read 3) reads for itself.
         assert!(!joined(4, 3));
+    }
+
+    #[test]
+    fn a_read_after_a_send_waits_only_until_music_has_written_it() {
+        let now = std::time::Instant::now();
+        assert_eq!(still_writing(None, now), std::time::Duration::ZERO);
+        assert_eq!(still_writing(Some(now + WRITTEN_AFTER), now), WRITTEN_AFTER);
+        assert_eq!(still_writing(Some(now), now + WRITTEN_AFTER), std::time::Duration::ZERO, "long past");
     }
 
     #[test]

@@ -67,8 +67,8 @@ describe("iTunes edits", () => {
     expect(editNote(report({ what: "add 25 songs to \"HOUSE\"", verdict: { kind: "sent", events: 25 } })).text).toBe(
       "Sent to Music: added 25 songs to \"HOUSE\". Checked.",
     );
-    const stopped = editNote(report({ verdict: { kind: "stopped", done: 7, total: 25, reason: "\"HOUSE\" changed in Music during the edit.", byYou: false } }));
-    expect(stopped.text).toBe("Stopped after 7 of 25: \"HOUSE\" changed in Music during the edit. The 7 sent are in Music, each checked.");
+    const stopped = editNote(report({ verdict: { kind: "stopped", done: 7, total: 25, reason: "\"HOUSE\" changed in Music during the edit, perhaps in Music, on your iPhone or on another Mac.", byYou: false } }));
+    expect(stopped.text).toBe("Stopped after 7 of 25: \"HOUSE\" changed in Music during the edit, perhaps in Music, on your iPhone or on another Mac. The 7 sent are in Music, each checked.");
     expect(stopped.failed).toBe(true);
     expect(editNote(report({ verdict: { kind: "stopped", done: 3, total: 9, reason: "You pressed Stop.", byYou: true } })).failed).toBe(false);
     const unknown = editNote(report({ verdict: { kind: "indeterminate", done: 1, total: 2, reason: "Music shows \"Deep\" in the top level, not the edit." } }));

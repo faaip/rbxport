@@ -5,12 +5,14 @@ export type HistoryAction = "undo" | "redo";
 const EVENT = "deck-edit-history";
 const available = new Map<symbol, { undo: string | null; redo: string | null }>();
 let library = { undo: null as string | null, redo: null as string | null };
+/** A library Undo or Redo is running: the menu greys both until it ends. */
+let held = false;
 
 function updateMenu(): void {
   const focused = [...available.values()].at(-1);
   const labels = {
-    undo: focused?.undo ?? library.undo,
-    redo: focused?.redo ?? library.redo,
+    undo: focused?.undo ?? (held ? null : library.undo),
+    redo: focused?.redo ?? (held ? null : library.redo),
   };
   const typing = isTyping(document.activeElement);
   void setHistoryMenu(typing ? null : labels.undo, typing ? null : labels.redo).catch(console.error);
@@ -27,6 +29,21 @@ if (typeof document !== "undefined") {
 export function setLibraryEditHistory(undo: string | null, redo: string | null): void {
   library = { undo, redo };
   updateMenu();
+}
+
+/**
+ * Holds the library stack while one of its steps runs (a Music Undo, which
+ * takes a moment): the menu greys Undo and Redo, and a key held down
+ * doesn't queue more steps. The labels set meanwhile show once it ends.
+ */
+export function holdLibraryHistory(on: boolean): void {
+  held = on;
+  updateMenu();
+}
+
+/** Whether a library step is running, so Undo and Redo wait for it. */
+export function libraryHistoryHeld(): boolean {
+  return held;
 }
 
 /** Whether a focused editor currently owns this history action. */
