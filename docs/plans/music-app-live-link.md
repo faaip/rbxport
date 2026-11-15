@@ -1624,7 +1624,7 @@ S5 for a Create no longer compares what its folder, or the top level, holds. It 
   - **S13, no queued edits:** a background queue replays intentions after the state they were made against may have changed (an iPhone edit, say). A queue would need each queued step to keep its own S5 precondition, built from the confirmed view (item 4, b2), and to stop visibly at the first mismatch, never retry. That relaxes S13 and is the user's call.
   - **The hard rule still holds:** a reorder removes entries from a playlist, never tracks from the library, and each remove keeps the per-event read-back and the "removed track still resolves" check.
 
-- **The user's choice (2026-11-15), after the research** (an Opus report; summary below): the order must live **in Music itself**. So the read-only sandbox tests come first: `move … to end of P`, `to beginning of`, `before`/`after` an entry, plus a hand drag in Music as the baseline. The research found:
+- **The user's choice (2026-11-15), after the research** (`docs/plans/reorder-research.md`; summary below): the order must live **in Music itself**. So the read-only sandbox tests come first: `move … to end of P`, `to beginning of`, `before`/`after` an entry, plus a hand drag in Music as the baseline. The research found:
   - Music 1.5.6's dictionary has no supported reorder. An undocumented `move` of an entry worked up to Catalina, and Music's binary has an internal item move.
   - With "to end" only, putting one song first costs n − 1 events, about 2–4 minutes for 900 songs. A working "before" makes it one event.
   - Remove-and-re-add resets "date added to playlist" and can lose Apple Music songs not in the library.
