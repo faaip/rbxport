@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MusicLibrary } from "@/ipc/types";
-import { ChoosePlaylists, sendAllQuestion, sendQuestion } from "./ChoosePlaylists";
+import { sendQuestion } from "@/lib/itunesEdit";
+import { ChoosePlaylists, sendAllQuestion } from "./ChoosePlaylists";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean;

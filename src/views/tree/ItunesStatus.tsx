@@ -1,7 +1,8 @@
 /**
  * The iTunes link's own bar, above the status bar: a long edit's progress
  * with Stop, and the holds and the suspension after an edit whose outcome
- * was not the one meant (docs/plans/music-app-live-link.md §9.13 item 6).
+ * was not the one meant (docs/plans/music-app-live-link.md §9.13 item 6),
+ * and an edit that was checked, not sent, until dismissed.
  * Nothing shows while there is nothing to say. Progress is heard here, not
  * in the app, so a long edit redraws only this bar.
  */
@@ -11,6 +12,7 @@ import { getBackend } from "@/ipc/client";
 import type { MusicLinkState, MusicSendProgress } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
 import { itunesLabel } from "@/lib/itunes";
+import type { EditNote } from "@/lib/itunesEdit";
 import styles from "./ItunesStatus.module.css";
 
 /** Long edits show their progress, with Stop (§9.13 item 6). */
@@ -28,9 +30,14 @@ export interface ItunesStatusProps {
   onThatWasMe: (id: string) => void;
   /** An Undo or Redo of a Music edit is running: what it is, for the bar. */
   working?: string | null;
+  /** The last edit was checked, not sent: said until OK. */
+  notSent?: EditNote | null;
+  onDismissNotSent?: () => void;
 }
 
-export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatWasMe, working = null }: ItunesStatusProps) {
+export function ItunesStatus({
+  link, busy, onStop, onShowLog, onChecked, onThatWasMe, working = null, notSent = null, onDismissNotSent,
+}: ItunesStatusProps) {
   const t = useTranslation();
   const [progress, setProgress] = useState<MusicSendProgress | null>(null);
   useEffect(() => {
@@ -65,7 +72,7 @@ export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatW
       : pending.length > 1
         ? t("Waiting for Music's library to show {count} edits…", { count: pending.length })
         : null;
-  if (!progress && !stuck && shrank.length === 0 && waiting === null) return null;
+  if (!progress && !stuck && shrank.length === 0 && waiting === null && notSent === null) return null;
   return (
     <div className={styles.bar}>
       {progress ? (
@@ -76,6 +83,13 @@ export function ItunesStatus({ link, busy, onStop, onShowLog, onChecked, onThatW
       ) : waiting !== null ? (
         <div className={`${styles.line} ${styles.waiting}`} role="status">
           <span>{waiting}</span>
+        </div>
+      ) : null}
+      {notSent ? (
+        <div className={`${styles.line} ${notSent.failed ? styles.alert : styles.notSent}`} role="alert">
+          <div className={styles.text}>{notSent.text}</div>
+          <button type="button" className={styles.button} onClick={onShowLog}>{t("Show Log")}</button>
+          <button type="button" className={styles.button} onClick={onDismissNotSent}>{t("OK")}</button>
         </div>
       ) : null}
       {stuck ? (

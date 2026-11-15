@@ -6,3 +6,6 @@
 
 /* Music has the edit; its library hasn't shown it yet. Quiet, not an alert. */
 .waiting { color: var(--c-text-dim); font-style: italic; }
+
+/* Checked, not sent: kept in view until OK, so it isn't missed. */
+.notSent { color: var(--c-text); font-weight: 600; }

@@ -82,6 +82,7 @@ import type { ConfirmLabels } from "@/ipc/confirmHost";
 import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
 import { ItunesStatus } from "@/views/tree/ItunesStatus";
 import { NamePrompt, type NamePromptState } from "@/views/tree/NamePrompt";
+import type { NameWarning } from "@/lib/itunesEdit";
 import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
 import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
@@ -1114,8 +1115,8 @@ function AppBody() {
 
   // The name of a new Music playlist or folder, asked before it is made.
   const [namePrompt, setNamePrompt] = useState<NamePromptState | null>(null);
-  const askName = useCallback(async (title: string, initial: string): Promise<string | null> => {
-    const name = await new Promise<string | null>((settle) => setNamePrompt({ title, initial, settle }));
+  const askName = useCallback(async (title: string, initial: string, warning?: NameWarning): Promise<string | null> => {
+    const name = await new Promise<string | null>((settle) => setNamePrompt({ title, initial, settle, warning }));
     setNamePrompt(null);
     return name;
   }, []);
@@ -3872,6 +3873,8 @@ function AppBody() {
         onChecked={itunesEdit.clearHolds}
         onThatWasMe={itunesEdit.clearShrink}
         working={itunesStep}
+        notSent={itunesEdit.notSent}
+        onDismissNotSent={itunesEdit.dismissNotSent}
       />
       <StatusBar
         jobs={jobList}

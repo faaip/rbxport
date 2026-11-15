@@ -6,7 +6,7 @@
  * An edit is sent to Music only where Send edits is on; elsewhere it is
  * checked and logged without sending, and the notes say which and why.
  */
-import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicTrackMatch } from "@/ipc/types";
+import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicLinkState, MusicTrackMatch } from "@/ipc/types";
 
 /** A node id (`music:…`) as the persistent ID an edit names. */
 export function musicHex(nodeId: string): string {
@@ -22,6 +22,37 @@ export function editRequest(
   return { request: crypto.randomUUID(), edit, expected: [...expected], confirmed: confirmed ?? null };
 }
 
+/** What turning a Send edits switch on asks first. */
+export function sendQuestion(name: string): string {
+  return `Edits to ${name} will change it in Music, your iPhone and other devices. Deleting stays off for now.`;
+}
+
+/**
+ * Said in the name prompt before a playlist or folder is made at the top
+ * level while editing is on and the top level's Send edits switch is off:
+ * the Create would only be checked. Null when it would be sent, or when
+ * editing is off (nothing is offered then).
+ */
+export function topLevelOff(link: MusicLinkState | null): string | null {
+  return link?.mode === "shadow" && !link.sendTop
+    ? "Send edits is off for the top level: this will only be checked, not made in Music."
+    : null;
+}
+
+/** A warning said in the name prompt, with a button that may resolve it. */
+export interface NameWarning {
+  text: string;
+  action: string;
+  /** Resolves to whether it took: the warning then goes. */
+  run: () => Promise<boolean>;
+}
+
+/** What the window says after an edit, and whether it went wrong. */
+export interface EditNote {
+  text: string;
+  failed: boolean;
+}
+
 /** "remove 2 entries from HOUSE" as done: "removed 2 entries from HOUSE". */
 function done(what: string): string {
   const [verb = "", ...rest] = what.split(" ");
@@ -30,7 +61,7 @@ function done(what: string): string {
 }
 
 /** What an edit's report says to the person: whether it was sent, what it did, and whether every check held. */
-export function editNote(report: MusicEditReport): { text: string; failed: boolean } {
+export function editNote(report: MusicEditReport): EditNote {
   const verdict = report.verdict;
   switch (verdict.kind) {
     case "refused":

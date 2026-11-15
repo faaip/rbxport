@@ -4,6 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MusicCanary, MusicEditReport, MusicLinkState, TreeNode } from "@/ipc/types";
+import { sendQuestion } from "@/lib/itunesEdit";
+import type { NameWarning } from "@/lib/itunesEdit";
 import type { Itunes } from "./useItunes";
 import { useItunesEditing, type ItunesEditing } from "./useItunesEditing";
 
@@ -14,7 +16,7 @@ declare global {
 /** The backend the hook reaches: what it answers, and what was called. */
 const held = vi.hoisted(() => {
   const answers: { verdict: unknown; canary: unknown[] } = { verdict: null, canary: [] };
-  return { calls: new Array<string>(), requests: new Array<unknown>(), ...answers };
+  return { calls: new Array<string>(), logged: new Array<string>(), requests: new Array<unknown>(), ...answers };
 });
 
 const LINK: MusicLinkState = {
@@ -29,6 +31,10 @@ vi.mock("@/ipc/client", () => ({
       return Promise.resolve<MusicEditReport>({ what: "rename \"HOUSE\" to \"x\"", verdict: held.verdict as MusicEditReport["verdict"], checks: [], events: [], journal: "/j" });
     },
     itunesLinkState: () => Promise.resolve(LINK),
+    logStatusMessage: (error: boolean, text: string) => {
+      held.logged.push(`${error}:${text}`);
+      return Promise.resolve();
+    },
     itunesCanary: () => {
       held.calls.push("canary");
       return Promise.resolve(held.canary.shift() as MusicCanary);
@@ -36,6 +42,10 @@ vi.mock("@/ipc/client", () => ({
     itunesCanarySetup: (folder: string, track: string) => {
       held.calls.push(`setup:${folder}:${track}`);
       return Promise.resolve(LINK);
+    },
+    itunesSetSend: (send: string[], top: boolean) => {
+      held.calls.push(`send:${send.join(",")}:${top}`);
+      return Promise.resolve({ ...LINK, send, sendTop: top });
     },
   }),
 }));
@@ -64,11 +74,13 @@ const libraryWith = (children: string[]) => ({
 });
 let shownLibrary = libraryWith([]);
 let nameTyped: Promise<string | null> = Promise.resolve(null);
+let shownLink: MusicLinkState = LINK;
+let warned: (NameWarning | undefined)[] = [];
 
 function Probe() {
   const itunes = {
     library: shownLibrary,
-    link: LINK,
+    link: shownLink,
     setLink: () => undefined,
   } as unknown as Itunes;
   editing = useItunesEditing({
@@ -80,7 +92,10 @@ function Probe() {
       return Promise.resolve(answers.shift() ?? false);
     },
     askDuplicates: () => Promise.resolve(false),
-    askName: () => nameTyped,
+    askName: (_title, _initial, warning) => {
+      warned.push(warning);
+      return nameTyped;
+    },
     untitled: { playlist: "Untitled Playlist", folder: "Untitled Folder" },
   });
   return null;
@@ -94,8 +109,11 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   shownLibrary = libraryWith([]);
   nameTyped = Promise.resolve(null);
+  shownLink = LINK;
+  warned = [];
   held.requests = [];
   held.calls = [];
+  held.logged = [];
   held.canary = [];
   said.reported = [];
   said.refused = [];
@@ -117,10 +135,10 @@ describe("the version check (§9.13 (b))", () => {
     answers = [true];
     act(() => editing.rename(node, "x"));
     await settle();
-    expect(said.reported[0]).toMatch(/^Checked, not sent \(check first:/);
+    expect(editing.notSent?.text).toMatch(/^Checked, not sent \(check first:/);
     expect(said.asked).toEqual(["Music was updated. Run a quick check on the sandbox playlist? (about 30 s)"]);
     expect(held.calls).toEqual(["edit", "canary"]);
-    expect(said.reported[1]).toBe("Music 1.5.7 on macOS 24G517 passed the check. Edits are sent again where Send edits is on.");
+    expect(said.reported[0]).toBe("Music 1.5.7 on macOS 24G517 passed the check. Edits are sent again where Send edits is on.");
     // Not asked again this session.
     act(() => editing.rename(node, "y"));
     await settle();
@@ -171,5 +189,61 @@ describe("a new playlist", () => {
     await settle();
     const sent = held.requests[0] as { expected: { children?: string[] }[] };
     expect(sent.expected[0]?.children).toEqual(["C1"]);
+  });
+});
+
+describe("an edit checked, not sent", () => {
+  it("stays said until dismissed or the next edit, and is not a passing note", async () => {
+    held.verdict = { ...checkFirst, checkFirst: false, notSent: "Send edits is off for \"HOUSE\"" };
+    act(() => editing.rename(node, "x"));
+    await settle();
+    expect(editing.notSent).toEqual({ text: expect.stringMatching(/^Checked, not sent \(Send edits is off/) as unknown, failed: false });
+    expect(said.reported).toEqual([]);
+    expect(held.logged).toEqual([`false:${editing.notSent?.text ?? ""}`]);
+    act(() => editing.dismissNotSent());
+    expect(editing.notSent).toBeNull();
+    act(() => editing.rename(node, "y"));
+    await settle();
+    expect(editing.notSent).not.toBeNull();
+    held.verdict = { kind: "sent", events: 1 };
+    act(() => editing.rename(node, "z"));
+    await settle();
+    expect(editing.notSent).toBeNull();
+    expect(said.reported).toEqual(["Sent to Music: renamed \"HOUSE\" to \"x\". Checked."]);
+  });
+});
+
+describe("a new playlist at the top level", () => {
+  const top = { id: "itunes", kind: "itunes", name: "iTunes" } as TreeNode;
+
+  it("says before the name is typed that it would only be checked, and offers to turn the top level on", async () => {
+    shownLink = { ...LINK, send: ["music:00000000000000F1"] };
+    act(() => root.render(<Probe />));
+    act(() => editing.newPlaylist(top, false));
+    await settle();
+    const warning = warned[0];
+    expect(warning?.text).toBe("Send edits is off for the top level: this will only be checked, not made in Music.");
+    expect(warning?.action).toBe("Turn on for the top level");
+    // Declined: nothing changes.
+    answers = [false];
+    await act(async () => expect(await warning?.run()).toBe(false));
+    expect(held.calls).toEqual([]);
+    // Agreed: the same question as Choose Playlists, and the other switches are kept.
+    answers = [true];
+    await act(async () => expect(await warning?.run()).toBe(true));
+    expect(said.asked).toEqual([sendQuestion("the top level"), sendQuestion("the top level")]);
+    expect(held.calls).toEqual(["send:music:00000000000000F1:true"]);
+  });
+
+  it("says nothing when it would be sent, inside a folder, or with editing off", async () => {
+    act(() => editing.newPlaylist(folder, true));
+    shownLink = { ...LINK, sendTop: true };
+    act(() => root.render(<Probe />));
+    act(() => editing.newPlaylist(top, true));
+    shownLink = { ...LINK, mode: "readOnly" };
+    act(() => root.render(<Probe />));
+    act(() => editing.newPlaylist(top, false));
+    await settle();
+    expect(warned).toEqual([undefined, undefined, undefined]);
   });
 });

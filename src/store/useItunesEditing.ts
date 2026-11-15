@@ -17,7 +17,8 @@ import type { ConfirmLabels } from "@/ipc/confirmHost";
 import type { MusicEdit, MusicExpected, MusicLinkState, TreeNode } from "@/ipc/types";
 import { errorMessage } from "@/lib/errorMessage";
 import {
-  appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, tracksToAppend,
+  appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, sendQuestion, topLevelOff, tracksToAppend,
+  type EditNote, type NameWarning,
 } from "@/lib/itunesEdit";
 import type { Itunes } from "./useItunes";
 
@@ -53,6 +54,12 @@ export interface ItunesEditing {
   runCheck: () => Promise<void>;
   /** Reads the link's state again: after an Undo or Redo of a Music edit. */
   refreshLink: () => void;
+  /**
+   * The last edit was checked, not sent: said until dismissed or the next
+   * edit, since it is easy to miss that Music was left as it was.
+   */
+  notSent: EditNote | null;
+  dismissNotSent: () => void;
 }
 
 export interface ItunesEditingDeps {
@@ -62,8 +69,8 @@ export interface ItunesEditingDeps {
   ask: (message: string, labels: ConfirmLabels) => Promise<boolean>;
   /** The Add / Skip question for tracks already in the playlist; null cancels. */
   askDuplicates: (held: number, total: number, name: string) => Promise<boolean | null>;
-  /** Asks for a new playlist's or folder's name; null when cancelled. */
-  askName: (title: string, initial: string) => Promise<string | null>;
+  /** Asks for a new playlist's or folder's name, saying `warning` first; null when cancelled. */
+  askName: (title: string, initial: string, warning?: NameWarning) => Promise<string | null>;
   untitled: { playlist: string; folder: string };
 }
 
@@ -71,6 +78,12 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const { library, link, setLink } = itunes;
   const editing = link?.mode === "shadow";
   const [busy, setBusy] = useState(false);
+  const [notSent, setNotSent] = useState<EditNote | null>(null);
+  const dismissNotSent = useCallback(() => setNotSent(null), []);
+  const linkNow = useRef(link);
+  useLayoutEffect(() => {
+    linkNow.current = link;
+  }, [link]);
   const running = useRef(false);
   /** The version check was offered once this session: not after every edit. */
   const offeredCheck = useRef(false);
@@ -140,6 +153,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     const shown = expected as MusicExpected[];
     running.current = true;
     setBusy(true);
+    setNotSent(null);
     try {
       const backend = await getBackend();
       let answer = await backend.itunesEdit(editRequest(edit, shown));
@@ -150,7 +164,13 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
         answer = await backend.itunesEdit(editRequest(edit, shown, { count }));
       }
       const note = editNote(answer);
-      (note.failed ? refuse : report)(note.text);
+      if (answer.verdict.kind === "checked") {
+        // Kept in view in the iTunes bar; in the Log window as the status bar's notes are.
+        setNotSent(note);
+        void backend.logStatusMessage(note.failed, note.text).catch(() => {});
+      } else {
+        (note.failed ? refuse : report)(note.text);
+      }
       // A sent edit may have held playlists, suspended sending or made a
       // playlist the link now ticks; Music's read follows its own notice.
       setLink(await backend.itunesLinkState());
@@ -172,18 +192,6 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
       }
     }
   }, [ask, refuse, report, runCheck, setLink]);
-
-  const newPlaylist = useCallback((parent: TreeNode, folder: boolean) => {
-    const inFolder = parent.kind === "itunesFolder";
-    const at = inFolder ? musicHex(parent.id) : null;
-    void (async () => {
-      const name = await askName(folder ? "New Folder" : "New Playlist", folder ? untitled.folder : untitled.playlist);
-      if (name === null) return;
-      // Taken after the name is typed, from the newest read.
-      const expected = inFolder ? expectedOf(parent.id) : latest.current?.top ?? null;
-      await send(folder ? { kind: "createFolder", parent: at, name } : { kind: "createPlaylist", parent: at, name }, [expected]);
-    })();
-  }, [askName, expectedOf, send, untitled]);
 
   const rename = useCallback((node: TreeNode, name: string) => {
     void send({ kind: "rename", id: musicHex(node.id), name }, [expectedOf(node.id)]);
@@ -254,6 +262,27 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const setMode = useCallback((mode: MusicLinkState["mode"]) => call((b) => b.itunesSetMode(mode)), [call]);
   const setTicks = useCallback((ticks: readonly string[]) => call((b) => b.itunesSetTicks(ticks)), [call]);
   const setSend = useCallback((ids: readonly string[], top: boolean) => call((b) => b.itunesSetSend(ids, top)), [call]);
+  /** Turns the top level's Send edits on, asking first as Choose Playlists does; the other switches as they are then. */
+  const sendTop = useCallback(async () => {
+    if (!(await ask(sendQuestion("the top level"), { yes: "Send Edits", no: "Cancel" }))) return false;
+    const now = linkNow.current;
+    return now !== null && setSend(now.send, true);
+  }, [ask, setSend]);
+  const newPlaylist = useCallback((parent: TreeNode, folder: boolean) => {
+    const inFolder = parent.kind === "itunesFolder";
+    const at = inFolder ? musicHex(parent.id) : null;
+    // A Create at the top level with its Send edits off is only checked: said before the name is typed.
+    const off = inFolder ? null : topLevelOff(linkNow.current);
+    const warning = off === null ? undefined : { text: off, action: "Turn on for the top level", run: sendTop };
+    void (async () => {
+      const name = await askName(folder ? "New Folder" : "New Playlist", folder ? untitled.folder : untitled.playlist, warning);
+      if (name === null) return;
+      // Taken after the name is typed, from the newest read.
+      const expected = inFolder ? expectedOf(parent.id) : latest.current?.top ?? null;
+      await send(folder ? { kind: "createFolder", parent: at, name } : { kind: "createPlaylist", parent: at, name }, [expected]);
+    })();
+  }, [askName, expectedOf, send, sendTop, untitled]);
+
   const pause = useCallback((on: boolean) => void call((b) => b.itunesPause(on)), [call]);
   const refreshLink = useCallback(() => {
     if (link) void call((b) => b.itunesLinkState());
@@ -269,7 +298,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   return useMemo(() => ({
     editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink,
+    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent,
   }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks,
-    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink]);
+    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent]);
 }

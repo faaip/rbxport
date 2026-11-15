@@ -49,6 +49,21 @@ describe("the iTunes status bar", () => {
     expect(host.textContent).toBe("Undoing in Music: Rename A…");
   });
 
+  it("keeps an edit checked, not sent, in view until OK", () => {
+    const onDismiss = vi.fn();
+    const onShowLog = vi.fn();
+    const notSent = { text: "Checked, not sent (Send edits is off for the top level). Music would make \"A\". All checks matched.", failed: false };
+    act(() => root.render(<ItunesStatus link={link({})} busy={false} onStop={noop} onShowLog={onShowLog} onChecked={noop} onThatWasMe={noop} notSent={notSent} onDismissNotSent={onDismiss} />));
+    expect(host.textContent).toContain(notSent.text);
+    act(() => button("Show Log")?.click());
+    act(() => button("OK")?.click());
+    expect(onShowLog).toHaveBeenCalled();
+    expect(onDismiss).toHaveBeenCalled();
+    // A check that failed is said as an alert.
+    act(() => root.render(<ItunesStatus link={link({})} busy={false} onStop={noop} onShowLog={noop} onChecked={noop} onThatWasMe={noop} notSent={{ ...notSent, failed: true }} onDismissNotSent={noop} />));
+    expect(host.querySelector("[role=alert]")?.className).toMatch(/alert/);
+  });
+
   it("shows a long edit's progress with Stop, and a short one's not", async () => {
     let hear: (p: { done: number; total: number }) => void = noop;
     __setBackend({ onItunesProgress: (listener: typeof hear) => { hear = listener; return noop; } } as unknown as Backend);

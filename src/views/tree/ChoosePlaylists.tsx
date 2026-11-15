@@ -16,6 +16,7 @@ import dialog from "@/components/ConfirmDialog.module.css";
 import type { MusicLibrary, MusicLinkState } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
 import { inSubtrees } from "@/lib/itunes";
+import { sendQuestion } from "@/lib/itunesEdit";
 import { toggle } from "@/lib/tree";
 import styles from "./ChoosePlaylists.module.css";
 
@@ -40,11 +41,6 @@ export interface ChoosePlaylistsProps {
   confirmSend: (question: string) => Promise<boolean>;
   onSave: (choice: PlaylistChoice) => void;
   onCancel: () => void;
-}
-
-/** What turning a Send edits switch on asks first. */
-export function sendQuestion(name: string): string {
-  return `Edits to ${name} will change it in Music, your iPhone and other devices. Deleting stays off for now.`;
 }
 
 /**
