@@ -32,6 +32,21 @@ export function useExportProgress() {
           return next.set(progress.path, progress);
         });
       });
+      // A finished result whose stick was formatted, ejected or pulled: the
+      // backend has dropped it, and so does every window. A newer job on
+      // that path has another id and stays.
+      const unforget = backend.onExportForgotten?.(({ path, jobId }) => {
+        // Nor does a snapshot read before this put it back.
+        updated.add(path);
+        if (live) setJobs(current => {
+          if (current.get(path)?.jobId !== jobId) return current;
+          const next = new Map(current);
+          next.delete(path);
+          return next;
+        });
+      });
+      const unprogress = stop;
+      stop = () => { unprogress?.(); unforget?.(); };
       void backend.exportProgress().then(jobs => {
         if (live) setJobs(current => {
           // A preparing event is newer than this startup snapshot. Merging

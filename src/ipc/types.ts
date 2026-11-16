@@ -639,6 +639,12 @@ export interface Backend {
   deleteBackup(path: string): Promise<void>;
   /** Called after each track of an export, while one runs. Returns its own unsubscribe. */
   onExportProgress(listener: (progress: ExportProgress) => void): () => void;
+  /**
+   * A finished export's result forgotten because its stick was formatted,
+   * ejected or is gone: every window drops it. Optional: a backend without
+   * it never forgets.
+   */
+  onExportForgotten?(listener: (forgotten: { path: string; jobId: string }) => void): () => void;
   exportProgress(): Promise<ExportProgress[]>;
   /** Called per track while an XML collection is being imported (done of total). */
   onImportProgress(listener: (progress: ExportProgress) => void): () => void;

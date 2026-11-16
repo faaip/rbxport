@@ -21,6 +21,7 @@ declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean;
 }
 let exportProgress: ((progress: ExportProgress) => void) | undefined;
+let exportForgotten: ((forgotten: { path: string; jobId: string }) => void) | undefined;
 const cancelExport = vi.fn((_path: string) => Promise.resolve());
 
 const TREE: TreeNode[] = [
@@ -166,6 +167,10 @@ beforeEach(async () => {
     onExportProgress: (listener: (progress: ExportProgress) => void) => {
       exportProgress = listener;
       return () => { exportProgress = undefined; };
+    },
+    onExportForgotten: (listener: (forgotten: { path: string; jobId: string }) => void) => {
+      exportForgotten = listener;
+      return () => { exportForgotten = undefined; };
     },
     exportProgress: () => Promise.resolve([]),
     importUsb,
@@ -405,6 +410,20 @@ describe("SyncManager", () => {
   it("has no right-click menu on a drive", () => {
     rightClick(box("USB B")?.closest("div") ?? null);
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it("drops a finished sync's result when the backend forgets it, and keeps a newer one", () => {
+    const failed: ExportProgress = { path: "/Volumes/USB A", state: "failed", jobId: "7", sequence: 3, done: 0, total: 0, title: "USB sync conflict: playlist '#35'" };
+    act(() => exportProgress?.(failed));
+    expect(host.textContent).toContain("USB sync conflict");
+    // Formatted, ejected or pulled: the backend forgets job 7.
+    act(() => exportForgotten?.({ path: "/Volumes/USB A", jobId: "7" }));
+    expect(host.textContent).not.toContain("USB sync conflict");
+    expect(host.textContent).not.toContain("Export failed");
+    // A newer job on that path is not the one forgotten.
+    act(() => exportProgress?.({ ...failed, jobId: "8", sequence: 1, title: "Something new" }));
+    act(() => exportForgotten?.({ path: "/Volumes/USB A", jobId: "7" }));
+    expect(host.textContent).toContain("Something new");
   });
 
   it("prevents manual ejection while an export is running in the background", () => {

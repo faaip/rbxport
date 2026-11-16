@@ -2514,13 +2514,45 @@ pub fn cancel_export(path: &str) {
     }
 }
 
+/// A finished export's result every window drops: its stick is gone,
+/// formatted or ejected.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportForgotten {
+    path: String,
+    job_id: String,
+}
+
+/// Forgets the finished result of each export whose stick `gone` says is
+/// gone, formatted or ejected, and tells every window: it was about that
+/// stick, not about what is at its mount point now. A running export is
+/// never forgotten.
+fn forget_finished_exports<R: tauri::Runtime>(app: Option<&tauri::AppHandle<R>>, gone: impl Fn(&str) -> bool) {
+    let forgotten: Vec<ExportForgotten> = match EXPORT_PROGRESS.lock() {
+        Ok(mut jobs) => {
+            let finished: Vec<String> = jobs
+                .iter()
+                .filter(|(path, job)| matches!(job.state, "done" | "failed" | "cancelled") && gone(path))
+                .map(|(path, _)| path.clone())
+                .collect();
+            finished.into_iter().filter_map(|path| jobs.remove(&path).map(|job| ExportForgotten { path, job_id: job.job_id })).collect()
+        }
+        Err(_) => Vec::new(),
+    };
+    if let Some(app) = app {
+        for gone in forgotten {
+            let _ = tauri::Emitter::emit(app, "export:forgotten", gone);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn export_progress() -> Vec<ExportProgressDto> {
     EXPORT_PROGRESS.lock().map(|jobs| jobs.values().cloned().collect()).unwrap_or_default()
 }
 
 #[tauri::command]
-pub async fn eject_device(state: State<'_, Arc<AppState>>, path: String) -> AppResult<()> {
+pub async fn eject_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String) -> AppResult<()> {
     let handle = Arc::clone(&state);
     blocking("eject_device", move || {
         // Keep new exports from starting until the OS has finished ejecting.
@@ -2533,6 +2565,7 @@ pub async fn eject_device(state: State<'_, Arc<AppState>>, path: String) -> AppR
             .map_err(|e| AppError::internal(e.to_string()));
         if result.is_ok() {
             handle.forget_device_assets(std::path::Path::new(&path));
+            forget_finished_exports(Some(&app), |done| done == path);
         }
         drop(jobs);
         result
@@ -2549,7 +2582,7 @@ pub enum FormatLayout {
 
 /// Erases every partition on the stick at `path` and formats it, keeping its name.
 #[tauri::command]
-pub async fn format_device(path: String, layout: FormatLayout) -> AppResult<()> {
+pub async fn format_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String, layout: FormatLayout) -> AppResult<()> {
     blocking("format_device", move || {
         // Keep new exports from starting until the stick has been formatted.
         let jobs = EXPORT_CANCEL.lock().map_err(|e| AppError::internal(e.to_string()))?;
@@ -2562,6 +2595,10 @@ pub async fn format_device(path: String, layout: FormatLayout) -> AppResult<()> 
         };
         let result = rbl_devices::format::format(std::path::Path::new(&path), layout)
             .map_err(|e| AppError::internal(e.to_string()));
+        // While no export can start here: its result is never the one forgotten.
+        if result.is_ok() {
+            forget_finished_exports(Some(&app), |done| done == path);
+        }
         drop(jobs);
         result
     }).await
@@ -2801,10 +2838,12 @@ fn log_disks_if_changed(current: &[rbl_devices::survey::DiskDecision]) {
 /// happens once per device here rather than on any timer. There is no polling
 /// behind this — the panel asks when it is opened.
 #[tauri::command]
-pub async fn list_devices() -> AppResult<Vec<DeviceDto>> {
-    blocking("list_devices", || {
+pub async fn list_devices<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> AppResult<Vec<DeviceDto>> {
+    blocking("list_devices", move || {
         let (devices, surveyed) = rbl_devices::list_surveyed();
         log_disks_if_changed(&surveyed);
+        let present: std::collections::HashSet<String> = devices.iter().map(|d| d.mount_point.to_string_lossy().into_owned()).collect();
+        forget_finished_exports(Some(&app), |path| !present.contains(path));
         Ok(devices
             .into_iter()
             .map(|device| {
@@ -5674,6 +5713,25 @@ mod tests {
         // Shown and unticked: it comes off.
         let (_, dto) = music_sync(&state, &location, &stick, &[], &[0x30], Some(music_read(dir.path(), 1, &[])), &picks());
         assert_eq!(dto.unwrap().removed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Disco"]);
+    }
+
+    /// A finished export's result is forgotten once its stick is gone,
+    /// formatted or ejected; a running one never is.
+    #[test]
+    fn a_finished_exports_result_is_forgotten_with_its_stick_and_a_running_one_is_not() {
+        let job = |path: &str, state: &'static str| super::ExportProgressDto { path: path.into(), state, job_id: "1".into(), ..Default::default() };
+        let (failed, running, other) = ("/Volumes/forget-test failed", "/Volumes/forget-test running", "/Volumes/forget-test other");
+        {
+            let mut jobs = super::EXPORT_PROGRESS.lock().unwrap();
+            jobs.insert(failed.into(), job(failed, "failed"));
+            jobs.insert(running.into(), job(running, "copying"));
+            jobs.insert(other.into(), job(other, "done"));
+        }
+        super::forget_finished_exports::<tauri::test::MockRuntime>(None, |path| path == failed || path == running);
+        let jobs = super::EXPORT_PROGRESS.lock().unwrap();
+        assert!(!jobs.contains_key(failed), "the formatted stick's old failure is gone");
+        assert!(jobs.contains_key(running), "a running export stays");
+        assert!(jobs.contains_key(other), "another stick's result stays");
     }
 
     /// Whether the library's playlist `playlist` holds track `id`.
