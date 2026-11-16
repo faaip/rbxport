@@ -256,7 +256,20 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
   const [missingPrompt, setMissingPrompt] = useState<{ files: MissingExportFile[]; resolve: (proceed: boolean) => void } | null>(null);
   const [formatTarget, setFormatTarget] = useState<Device | null>(null);
-  const busy = operation !== null || [...exportJobs.values()].some(isExportActive);
+  // Sticks being written now: by an export anywhere (its progress), or by a
+  // sync this window started that has not answered yet. Each locks only its
+  // own row: another stick can be ticked and synced meanwhile.
+  const [writingPaths, setWritingPaths] = useState<ReadonlySet<string>>(new Set());
+  const syncingKey = [...new Set([...[...exportJobs.values()].filter(isExportActive).map((job) => job.path), ...writingPaths])].sort().join("\n");
+  const syncingPaths = useMemo<ReadonlySet<string>>(() => new Set(syncingKey === "" ? [] : syncingKey.split("\n")), [syncingKey]);
+  // Something this window is doing that the rest must wait for: an import,
+  // a format, an eject, the questions before a sync writes.
+  const locked = operation !== null;
+  const busy = locked || syncingPaths.size > 0;
+  // Each stick's last result line (an error, not ejected, ejected; none when
+  // it simply synced), kept across overlapping syncs so one finishing never
+  // hides another's.
+  const results = useRef(new Map<string, string | null>());
   const [ejectAfterSync, setEjectAfterSync] = useState(false);
   /** What is happening now, or what happened: one line, or one per stick. */
   const [status, setStatus] = useState<string[]>([]);
@@ -570,7 +583,6 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // stick's row, ticked or not. Once it ends, the stick is read again and
   // the list refreshed, so its space and record are the new ones. Nothing is
   // ticked for it: the next sync goes only where the person ticks.
-  const syncingKey = [...exportJobs.values()].filter(isExportActive).map((job) => job.path).sort().join("\n");
   const syncing = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
     const now = new Set(syncingKey === "" ? [] : syncingKey.split("\n"));
@@ -763,7 +775,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     })();
   }, [itunes, canImportItunes, itunesNodes, itunesTicked, t]);
 
-  const canSync = rekordboxOpen === false && pickedCount > 0 && tickedDevices.size > 0 && !busy && !loadingDevices;
+  // Another stick may be syncing: this sync goes to the ticked ones that are not.
+  const canSync = rekordboxOpen === false && pickedCount > 0 && [...tickedDevices].some((path) => !syncingPaths.has(path)) && !locked && !loadingDevices;
 
   /** Formatting needs diskutil, so only macOS offers it. */
   const canFormat = useMemo(() => detectPlatform().mac, []);
@@ -797,7 +810,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   };
 
   const ejectDevice = async (device: Device) => {
-    if (busy || loadingDevices) return;
+    if (locked || syncingPaths.has(device.path) || loadingDevices) return;
     setOperation("eject");
     setEjectingPath(device.path);
     setStatus([`Ejecting ${device.name}…`]);
@@ -809,6 +822,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       setExpandedDevices(current => new Set([...current].filter(path => path !== device.path)));
       setStates(current => { const next = new Map(current); next.delete(device.path); return next; });
       setDeviceErrors(current => { const next = new Map(current); next.delete(device.path); return next; });
+      results.current.delete(device.path);
       setStatus([`${device.name}: Safely ejected.`]);
       onSynced?.();
     } catch (e) {
@@ -859,24 +873,34 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
 
   const sync = useCallback(() => {
     if (!canSync) return;
+    // Every stick's result so far stays above what this sync says, so a
+    // sync that ends while this one asks, is cancelled or fails is never
+    // hidden by it.
+    const show = (lines: string[]) => setStatus([...[...results.current.values()].filter((line): line is string => line !== null), ...lines]);
     // In tree order, so the playlists land on the stick as they are filed.
     const playlists = nodes.filter((n) => isExportablePlaylist(n) && ticked.has(n.id)).map((n) => n.id);
     setOperation("sync");
-    setCompletedReports(new Map());
-    setStatus([t("Preparing for export…")]);
+    // Results shown before this click are read; a sync still writing adds
+    // its own when it ends.
+    results.current.clear();
+    show([t("Preparing for export…")]);
     setStatusDetail([]);
     void (async () => {
       let stop = () => {};
+      // Until the sticks are handed to the writer, the window waits for this
+      // sync; while they are written, only their rows do.
+      let preparing = true;
+      let handed: string[] = [];
       try {
         const backend = await getBackend();
         // The device list can go stale between the last mount notification and
         // this click. Read it immediately before any import or export so a
         // stale /Volumes/name path cannot be handed to the sync workers.
         const currentDevices = await refreshDevices();
-        const destinations = currentDevices.filter((d) => tickedDevices.has(d.path)).map((d) => d.path);
+        const destinations = currentDevices.filter((d) => tickedDevices.has(d.path) && !syncingPaths.has(d.path)).map((d) => d.path);
         const nameOf = (path: string) => currentDevices.find((d) => d.path === path)?.name ?? path;
         if (destinations.length === 0) {
-          setStatus(["The selected USB device is no longer connected. Refresh and select it again."]);
+          show(["The selected USB device is no longer connected. Refresh and select it again."]);
           return;
         }
         // Close the interval between the last poll and the click: rekordbox
@@ -884,7 +908,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         const summary = await backend.librarySummary();
         setRekordboxOpen(summary.readOnly);
         if (summary.readOnly) {
-          setStatus([t("Quit rekordbox to enable synchronization.")]);
+          show([t("Quit rekordbox to enable synchronization.")]);
           return;
         }
         const missing = await backend.validateExportFiles(playlists);
@@ -892,7 +916,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           const proceed = await new Promise<boolean>(resolve => setMissingPrompt({ files: missing, resolve }));
           setMissingPrompt(null);
           if (!proceed) {
-            setStatus([t("Export cancelled because files are missing.")]);
+            show([t("Export cancelled because files are missing.")]);
             return;
           }
         }
@@ -920,9 +944,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             if (asked === "cancel") return null;
             return asked === "asked" ? estimateNow() : found;
           };
-          setStatus([t("Reading Music…")]);
+          show([t("Reading Music…")]);
           const first = await settle(await estimateNow());
-          if (!first) { setStatus([t("Sync cancelled.")]); return; }
+          if (!first) { show([t("Sync cancelled.")]); return; }
           sized = first;
           const toAdd = filesToAdd([...sized.values()].map((e) => e.music));
           if (toAdd.length > 0) {
@@ -931,16 +955,16 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             const cannotAdd: CannotAdd = protectLibrary ? "protection" : summary.testMode ? "testMode" : null;
             const choice = await new Promise<"add" | "without" | null>((resolve) => setAddPrompt({ paths: toAdd, cannotAdd, resolve }));
             setAddPrompt(null);
-            if (!choice) { setStatus([t("Sync cancelled.")]); return; }
+            if (!choice) { show([t("Sync cancelled.")]); return; }
             if (choice === "add") {
               const added = await addSongs(toAdd);
-              if (added === "stopped") { setStatus([t("Stopped: nothing was synced. The songs added so far stay in your Collection.")]); return; }
+              if (added === "stopped") { show([t("Stopped: nothing was synced. The songs added so far stay in your Collection.")]); return; }
               // The added songs are the Collection's now: plan again, and ask
               // only about what wasn't asked before. Never ask to add again.
               const after = await settle(await estimateNow());
-              if (!after) { setStatus([t("Sync cancelled.")]); return; }
+              if (!after) { show([t("Sync cancelled.")]); return; }
               sized = after;
-              setStatusDetail(added.problems);
+              setStatusDetail((before) => [...before, ...added.problems]);
             }
           }
         }
@@ -952,7 +976,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         }
         const eligible = destinations.filter(path => !ineligible.has(path));
         if (eligible.length === 0) {
-          setStatus([...ineligible].map(([path, message]) => `${nameOf(path)}: ${message}`));
+          show([...ineligible].map(([path, message]) => `${nameOf(path)}: ${message}`));
           return;
         }
         // Each stick is told the picks only if it still holds the record the
@@ -965,18 +989,30 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         // What this sync was given, so the next window opens on it.
         saveLastSync({ playlists, music: [...musicTicked] });
         stop = backend.onSyncProgress((progress) => {
-          if (progress.state === "writing") setStatus([t("Writing to {device}…", { device: nameOf(progress.path) })]);
-          if (progress.state === "ejecting") setStatus([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
+          // Only this sync's sticks: another sync has its own listener.
+          if (!eligible.includes(progress.path)) return;
+          if (progress.state === "writing") show([t("Writing to {device}…", { device: nameOf(progress.path) })]);
+          if (progress.state === "ejecting") show([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
         });
+        handed = eligible;
+        setWritingPaths((current) => new Set([...current, ...eligible]));
+        setCompletedReports((current) => new Map([...current].filter(([path]) => !destinations.includes(path))));
+        preparing = false;
+        setOperation(null);
         const reports: SyncDeviceReport[] = [
           ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, musicFor(eligible.filter((path) => stillRead.has(path)), answers)),
           ...[...ineligible].map(([path, error]) => ({ path, error })),
         ];
-        setCompletedReports(new Map(reports.flatMap(r => r.report ? [[r.path, r.report] as const] : [])));
-        const outcomes = reports.flatMap(r => r.error
-          ? [`${nameOf(r.path)}: ${r.error}`]
-          : r.ejected ? [`${nameOf(r.path)}: Safely ejected.`]
-          : r.ejectError ? [`${nameOf(r.path)}: Not ejected: ${r.ejectError}`] : []);
+        setCompletedReports((current) => new Map([...current, ...reports.flatMap(r => r.report ? [[r.path, r.report] as const] : [])]));
+        for (const r of reports) {
+          results.current.set(r.path, r.error
+            ? `${nameOf(r.path)}: ${r.error}`
+            : r.ejected ? `${nameOf(r.path)}: Safely ejected.`
+            : r.ejectError ? `${nameOf(r.path)}: Not ejected: ${r.ejectError}` : null);
+        }
+        // Every stick's result, this sync's and any other that finished
+        // meanwhile: a failure or an unejected stick is never hidden.
+        const outcomes = [...results.current.values()].filter((line): line is string => line !== null);
         const hasWarnings = reports.some(r => r.report && ((r.report.warnings?.length ?? 0) + r.report.skipped.length + r.report.failed.length > 0));
         setStatus(outcomes.length > 0 ? outcomes : [hasWarnings ? t("Sync complete with warnings.") : t("Sync complete.")]);
         setStatusDetail((before) => [...before, ...reports.flatMap(r => [
@@ -1008,13 +1044,17 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         await Promise.all(reports.filter(r => !r.ejected).map(({ path }) => readDevice(path, false).catch(() => {})));
         onSynced?.();
       } catch (e) {
-        setStatus([e instanceof Error || (e && typeof e === "object" && "message" in e) || typeof e === "string" ? errorMessage(e) : t("The sync could not be written.")]);
+        // A write that failed as a whole fails each of its sticks.
+        const failure = e instanceof Error || (e && typeof e === "object" && "message" in e) || typeof e === "string" ? errorMessage(e) : t("The sync could not be written.");
+        for (const path of handed) results.current.set(path, `${devices.find((d) => d.path === path)?.name ?? path}: ${failure}`);
+        show(handed.length > 0 ? [] : [failure]);
       } finally {
         stop();
-        setOperation(null);
+        if (handed.length > 0) setWritingPaths((current) => new Set([...current].filter((path) => !handed.includes(path))));
+        if (preparing) setOperation(null);
       }
     })();
-  }, [canSync, nodes, ticked, tickedDevices, estimates, musicShown, musicFor, musicReady, musicTicked, protectLibrary, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
+  }, [canSync, nodes, ticked, tickedDevices, devices, syncingPaths, estimates, musicShown, musicFor, musicReady, musicTicked, protectLibrary, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
 
   /** One line for a cue import: what changed, and what already matched. */
   const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number }) => {
@@ -1202,7 +1242,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         <section className={styles.column} aria-label="rekordbox">
           <div className={styles.headingRow}>
             <div><h2 className={styles.heading}>rekordbox</h2><p className={styles.columnNote}>{selectedCount} of {playlists.length} playlists selected</p></div>
-            <button type="button" className={styles.textButton} disabled={busy || pickedCount === 0}
+            <button type="button" className={styles.textButton} disabled={locked || pickedCount === 0}
               onClick={() => { setTicked(new Set()); setMusicTicked(new Set()); }}>Clear selection</button>
           </div>
           <div className={styles.search}>
@@ -1232,7 +1272,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                 <label className={styles.rowSelection}>
                   <FolderIcon className={styles.icon} />
                   <span className={styles.name}>{t("Playlists")}</span>
-                  <TickBox state={allState} label={t("Playlists")} disabled={busy || playlists.length === 0}
+                  <TickBox state={allState} label={t("Playlists")} disabled={locked || playlists.length === 0}
                     onChange={(on) => setTicked(on ? new Set(playlists.map((n) => n.id)) : new Set())} />
                 </label>
               </div>
@@ -1264,7 +1304,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                     : node.kind === "smartPlaylist" ? <SmartListIcon className={styles.icon} />
                     : <ListIcon className={styles.icon} />}
                   <span className={styles.name}>{node.name}</span>
-                  <TickBox state={state} label={node.name} disabled={busy} onChange={(on) => tickNode(node, on)} />
+                  <TickBox state={state} label={node.name} disabled={locked} onChange={(on) => tickNode(node, on)} />
                   </label>
                 </div>
               );
@@ -1304,7 +1344,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                       {folder ? <FolderIcon className={styles.icon} /> : node.kind === "itunesSmartPlaylist" ? <SmartListIcon className={styles.icon} /> : <ListIcon className={styles.icon} />}
                       <span className={styles.name}>{node.name}</span>
                       {detail ? <span className={styles.columnNote}>{detail}</span> : null}
-                      <TickBox state={state} label={node.name} disabled={busy} onChange={(on) => musicTickNode(node, on)} />
+                      <TickBox state={state} label={node.name} disabled={locked} onChange={(on) => musicTickNode(node, on)} />
                     </label>
                   </div>
                 );
@@ -1340,7 +1380,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           </button>
           </div>
           <label className={styles.option}>
-            <input type="checkbox" className={styles.tick} checked={ejectAfterSync} disabled={busy}
+            <input type="checkbox" className={styles.tick} checked={ejectAfterSync} disabled={locked}
               aria-label="Eject after syncing" onChange={e => setEjectAfterSync(e.currentTarget.checked)} />
             Eject after syncing
           </label>
@@ -1377,7 +1417,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               type="button"
               className={styles.refresh}
               onClick={() => void refreshDevices().catch(() => {})}
-              disabled={busy || loadingDevices}
+              disabled={locked || loadingDevices}
             >
               {loadingDevices ? "Refreshing…" : "Refresh"}
             </button>
@@ -1413,17 +1453,17 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               return <div key={device.path} className={styles.device} role="treeitem" aria-expanded={expanded} data-ticked={on || undefined}>
                 <div className={styles.row}>
                   <button type="button" className={styles.twisty} data-open={expanded ? "" : undefined}
-                    aria-label={`${expanded ? "Collapse" : "Expand"} ${device.name}`} disabled={busy} onClick={() => {
+                    aria-label={`${expanded ? "Collapse" : "Expand"} ${device.name}`} disabled={locked || syncingPaths.has(device.path)} onClick={() => {
                       setExpandedDevices(current => toggle(current, device.path));
                       if (!expanded) void readDevice(device.path, false).catch(e => setDeviceErrors(current => new Map(current).set(device.path, e instanceof Error ? e.message : "Could not read this USB device.")));
                     }} />
                   <label className={styles.rowSelection}>
                   <span className={styles.name} title={device.path}>{device.name}</span>
-                  <TickBox state={on ? "on" : "off"} label={device.name} disabled={busy} onChange={(next) => tickDevice(device.path, next)} />
+                  <TickBox state={on ? "on" : "off"} label={device.name} disabled={locked || syncingPaths.has(device.path)} onChange={(next) => tickDevice(device.path, next)} />
                   </label>
                   <button type="button" className={styles.ejectButton}
                     aria-label={`Eject ${device.name}`} title={`Safely eject ${device.name}`}
-                    disabled={busy || loadingDevices} aria-busy={ejectingPath === device.path || undefined}
+                    disabled={locked || syncingPaths.has(device.path) || loadingDevices} aria-busy={ejectingPath === device.path || undefined}
                     onClick={() => void ejectDevice(device)}>
                     {ejectingPath === device.path
                       ? <LoaderCircle size={14} className={styles.spinner} aria-hidden="true" />

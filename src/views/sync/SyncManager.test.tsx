@@ -1368,3 +1368,94 @@ it("shows a background sync's progress without ticking its stick, and reads the 
   expect(listDevices.mock.calls.length).toBeGreaterThan(lists);
   expect(box("USB B")?.checked).toBe(false);
 });
+
+it("syncs another stick while one is being written, and locks only the one being written", async () => {
+  // USB B is being written in the background.
+  act(() => exportProgress?.({ path: "/Volumes/USB B", state: "copying", jobId: "5", sequence: 2, done: 1, total: 10, title: "Track" }));
+  await settle();
+  expect(box("USB B")?.disabled).toBe(true);
+  expect(box("USB A")?.disabled).toBe(false);
+  click(box("Closing"));
+  click(box("USB A"));
+  await settle();
+  expect(syncButton()?.disabled).toBe(false);
+  click(syncButton());
+  await settle();
+  expect(syncDevices).toHaveBeenCalledTimes(1);
+  expect(syncDevices.mock.calls[0]?.[1]).toEqual(["/Volumes/USB A"]);
+});
+
+it("while this window's own sync is still writing, starts another for a different stick and never the same one twice", async () => {
+  let finish: (reports: SyncDeviceReport[]) => void = () => {};
+  syncDevices.mockImplementationOnce((_p: string[], destinations: string[]) => new Promise<SyncDeviceReport[]>((resolve) => { finish = () => resolve(destinations.map((path) => report(path, 10))); }));
+  click(box("Closing"));
+  click(box("USB A"));
+  await settle();
+  click(syncButton());
+  await settle();
+  expect(syncDevices).toHaveBeenCalledTimes(1);
+  // USB A is still being written: its box is locked, the rest is not.
+  expect(box("USB A")?.disabled).toBe(true);
+  expect(box("Closing")?.disabled).toBe(false);
+  click(box("USB B"));
+  await settle();
+  click(syncButton());
+  await settle();
+  expect(syncDevices).toHaveBeenCalledTimes(2);
+  expect(syncDevices.mock.calls[1]?.[1]).toEqual(["/Volumes/USB B"]);
+  act(() => finish([]));
+  await settle();
+  expect(box("USB A")?.disabled).toBe(false);
+});
+
+it("a sync that fails while another is writing keeps its result: the other's 'Sync complete.' never hides it", async () => {
+  let failA: () => void = () => {};
+  let finishB: () => void = () => {};
+  syncDevices.mockImplementationOnce((_p: string[], destinations: string[]) => new Promise<SyncDeviceReport[]>((resolve) => {
+    failA = () => resolve(destinations.map((path) => ({ path, error: "Quit rekordbox before syncing this USB." })));
+  }));
+  syncDevices.mockImplementationOnce((playlists: string[], destinations: string[]) => new Promise<SyncDeviceReport[]>((resolve) => {
+    finishB = () => resolve(destinations.map((path) => report(path, playlists.length * 10)));
+  }));
+  click(box("Closing"));
+  click(box("USB A"));
+  await settle();
+  click(syncButton());
+  await settle();
+  click(box("USB B"));
+  await settle();
+  click(syncButton());
+  await settle();
+  expect(syncDevices).toHaveBeenCalledTimes(2);
+  act(() => failA());
+  await settle();
+  act(() => finishB());
+  await settle();
+  expect(status()).toContain("USB A: Quit rekordbox before syncing this USB.");
+  expect(status()).not.toContain("Sync complete.");
+});
+
+it("a sync that fails while another is still asking keeps its result when that one is cancelled", async () => {
+  let failA: () => void = () => {};
+  syncDevices.mockImplementationOnce((_p: string[], destinations: string[]) => new Promise<SyncDeviceReport[]>((resolve) => {
+    failA = () => resolve(destinations.map((path) => ({ path, error: "Quit rekordbox before syncing this USB." })));
+  }));
+  click(box("Closing"));
+  click(box("USB A"));
+  await settle();
+  click(syncButton());
+  await settle();
+  // The second sync stops at its missing-files question...
+  validateExportFiles.mockImplementationOnce(() => Promise.resolve([{ playlist: "Closing", path: "/m/x.mp3" }]));
+  click(box("USB B"));
+  await settle();
+  click(syncButton());
+  await settle();
+  // ...the first fails meanwhile, and the second is cancelled.
+  act(() => failA());
+  await settle();
+  click([...document.body.querySelectorAll<HTMLButtonElement>("dialog button")].find((b) => b.textContent === "Cancel"));
+  await settle();
+  expect(status()).toContain("USB A: Quit rekordbox before syncing this USB.");
+  expect(status()).toContain("Export cancelled because files are missing.");
+});
