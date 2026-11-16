@@ -23,7 +23,8 @@ pub struct SyncPlan {
 
 pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>) -> Result<SyncPlan> {
     let _inspection = incremental::Inspection::new();
-    let _lease = rbl_core::durable::read_lease(destination)?;
+    // An estimate never waits out a sync of the same stick.
+    let _lease = rbl_core::durable::try_read_lease(destination)?;
     if destination.join(crate::PUBLICATION).exists() {
         return Err(crate::ExportError::Conflict("This USB requires recovery before its space can be estimated. Sync it to recover.".into()));
     }

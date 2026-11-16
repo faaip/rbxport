@@ -1767,7 +1767,9 @@ pub async fn device_sync_state(state: State<'_, Arc<AppState>>, path: String) ->
     let state = Arc::clone(&state);
     blocking("device_sync_state", move || {
         let mount = std::path::Path::new(&path);
-        let _lease = rbl_core::durable::read_lease(mount).map_err(|e| AppError::internal(e.to_string()))?;
+        // Answers at once while the stick is being synced, rather than
+        // holding the window until the sync ends.
+        let _lease = rbl_core::durable::try_read_lease(mount).map_err(|e| AppError::internal(e.to_string()))?;
         if rbl_export::recovery_pending(mount) { return Err(AppError::internal("This USB needs recovery. Sync it before browsing or ejecting it.")); }
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));

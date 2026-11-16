@@ -565,6 +565,24 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     if (restore) restoreSelection(read);
   }, [restoreSelection]);
 
+  // A sync running in the background (the window was closed and opened
+  // again, or one started from the main window) shows its progress in its
+  // stick's row, ticked or not. Once it ends, the stick is read again and
+  // the list refreshed, so its space and record are the new ones. Nothing is
+  // ticked for it: the next sync goes only where the person ticks.
+  const syncingKey = [...exportJobs.values()].filter(isExportActive).map((job) => job.path).sort().join("\n");
+  const syncing = useRef<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    const now = new Set(syncingKey === "" ? [] : syncingKey.split("\n"));
+    const ended = [...syncing.current].filter((path) => !now.has(path));
+    syncing.current = now;
+    if (ended.length === 0) return;
+    for (const path of ended) {
+      void readDevice(path, false).catch((e) => setDeviceErrors((current) => new Map(current).set(path, e instanceof Error ? e.message : "Could not read this USB device.")));
+    }
+    void refreshDevices().catch(() => {});
+  }, [syncingKey, readDevice, refreshDevices]);
+
   const tickDevice = useCallback((path: string, on: boolean) => {
     setTickedDevices((current) => {
       const next = new Set(current);

@@ -1063,6 +1063,22 @@ pub fn read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
     Ok(Some(file))
 }
 
+/// [`read_lease`] that never waits: `Err` of kind `WouldBlock` while our
+/// writer holds the stick, so a look at it (discovery, its record, an
+/// estimate) answers at once during a sync instead of waiting it out.
+pub fn try_read_lease(root: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = match std::fs::File::open(root.join(".rbxport-write.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.raw_os_error().is_some() && e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "This USB is being synced.")),
+        Err(e) => Err(e),
+    }
+}
+
 fn lock(root: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1079,6 +1095,21 @@ fn lock(root: &Path) -> std::io::Result<std::fs::File> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A look at a stick never waits for our writer: while the write lock is
+    /// held it answers at once that the stick is being synced, and leases as
+    /// soon as the lock is let go. A stick with no lock file leases freely.
+    #[test]
+    fn a_try_read_lease_answers_at_once_while_the_stick_is_being_written() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(try_read_lease(root.path()).unwrap().is_none(), "no lock file: nothing to wait for");
+        let writer = lock(root.path()).unwrap();
+        let busy = try_read_lease(root.path()).unwrap_err();
+        assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(busy.to_string(), "This USB is being synced.");
+        drop(writer);
+        assert!(try_read_lease(root.path()).unwrap().is_some());
+    }
 
     #[test]
     fn an_unchanged_destination_keeps_its_identity_while_files_are_written() {

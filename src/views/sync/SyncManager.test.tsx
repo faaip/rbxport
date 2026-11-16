@@ -1351,3 +1351,20 @@ it("opens on the playlists the last sync was given, with no stick ticked, and Cl
   click([...host.querySelectorAll("button")].find((b) => b.textContent === "Clear selection"));
   expect(box("Closing")?.checked).toBe(false);
 });
+
+it("shows a background sync's progress without ticking its stick, and reads the stick and the list again when it ends", async () => {
+  const backend = await getBackend();
+  const reads = vi.spyOn(backend, "deviceSyncState");
+  const job: ExportProgress = { path: "/Volumes/USB B", state: "copying", jobId: "5", sequence: 2, done: 4, total: 10, title: "Track" };
+  act(() => exportProgress?.(job));
+  await settle();
+  expect(host.querySelector('progress[aria-label="Exporting USB B"]')).not.toBeNull();
+  expect(box("USB B")?.checked).toBe(false);
+  const before = reads.mock.calls.filter(([path]) => path === "/Volumes/USB B").length;
+  const lists = listDevices.mock.calls.length;
+  act(() => exportProgress?.({ ...job, state: "done", sequence: 3, done: 10 }));
+  await settle();
+  expect(reads.mock.calls.filter(([path]) => path === "/Volumes/USB B").length).toBeGreaterThan(before);
+  expect(listDevices.mock.calls.length).toBeGreaterThan(lists);
+  expect(box("USB B")?.checked).toBe(false);
+});
