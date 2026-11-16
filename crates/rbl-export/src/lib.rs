@@ -209,7 +209,8 @@ pub struct SourcePlaylist {
 /// Which Music node a [`SourcePlaylist`] is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct MusicSource {
-    /// Music's persistent ID; 0 for the stick's "iTunes" folder.
+    /// Music's persistent ID (0 only in records an earlier build wrote, for
+    /// its "iTunes" folder).
     pub pid: u64,
     /// The count the next sync judges a drop against (§6): for a node kept
     /// as the stick has it, what its manifest recorded. `None` for a node
@@ -1093,6 +1094,13 @@ pub struct ExportOptions<'a> {
     /// their place, instead of being taken off. Export Playlist and Export
     /// Track add to a device as rekordbox's do; a SYNC leaves this off.
     pub keep_unlisted: bool,
+    /// Keep every track the stick holds, as it has it, though no playlist
+    /// names it any more: an unticked playlist comes off and its songs stay
+    /// on the stick in no playlist, carried as the stick's copy and still
+    /// recorded as the export's, so a later sync with this off takes them
+    /// off. Off ("Delete music not in any playlist"), the songs only it
+    /// named go with it.
+    pub keep_tracks: bool,
     pub db_id_override: Option<u64>,
     pub my_tag_master_db_id_override: Option<u32>,
 }
@@ -1142,7 +1150,7 @@ fn export_cancellable_inner(
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
     let requested_tracks = tracks;
-    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, keep_music: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override } = options;
+    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, keep_tracks: _, keep_music: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override } = options;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
@@ -1319,6 +1327,10 @@ fn export_cancellable_inner(
         .as_ref()
         .map(|m| m.tracks.iter().map(|entry| (entry.key(), entry)).collect())
         .unwrap_or_default();
+    // The stick's own copies carried as they are (by device id and audio
+    // path): their record entries are keyed by the library, not by the
+    // copy, so they are matched here and are neither added nor removed.
+    let mut carried_copies: BTreeSet<(u32, String)> = BTreeSet::new();
 
     let mut report = ExportReport::default();
     let mut analysis_recipes = BTreeMap::new();
@@ -1530,9 +1542,12 @@ fn export_cancellable_inner(
             }
         } else { 0 };
         let carried = stale.remove(&key);
+        if retained_audio {
+            if let Some(device) = &track.device { carried_copies.insert((device.id, path_key(&place.audio))); }
+        }
         // A track kept without its audio writes nothing, so adds nothing;
         // nor does one whose copy the stick already holds.
-        if carried.is_none() && !absent && !adopted { report.tracks_added += 1; }
+        if carried.is_none() && !absent && !adopted && !retained_audio { report.tracks_added += 1; }
         // Otherwise the copy was written since this export recorded it, or
         // the record predates `copy_stamp`. Hash the USB copy once against
         // the recorded hash and the source: a same-size rewrite on the stick
@@ -1984,7 +1999,9 @@ fn export_cancellable_inner(
         report.tracks += 1;
     }
 
-    // Whatever the previous export left that this one does not name.
+    // Whatever the previous export left that this one does not name, but
+    // what it carried as the stick has it.
+    stale.retain(|_, entry| !carried_copies.contains(&(entry.export_id, path_key(&entry.audio))));
     for entry in stale.values() {
         // A track the export only carried is the stick's, files and all.
         if carried_entry(destination, entry) { continue; }

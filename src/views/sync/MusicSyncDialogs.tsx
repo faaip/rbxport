@@ -17,8 +17,8 @@ function useModal() {
 }
 
 /**
- * The Music playlists that dropped a lot, or went from Music several at
- * once, before anything is written (docs/plans/music-to-usb.md §6): one row
+ * The Music playlists that dropped a lot, or went from Music, before
+ * anything is written (docs/plans/music-to-usb.md §6): one row
  * per playlist and stick, each starting on keeping the stick's version.
  */
 export function MusicQuestionsDialog({ questions, deviceName, onChoose }: {
@@ -33,15 +33,15 @@ export function MusicQuestionsDialog({ questions, deviceName, onChoose }: {
   const several = new Set(questions.map((q) => q.path)).size > 1;
   const set = (at: number, choice: MusicAnswer["choice"]) => setChoices((current) => current.map((c, i) => (i === at ? choice : c)));
   const label = (q: StickQuestion, go: boolean) => q.question.kind === "gone"
-    ? (go ? t("Remove Them") : t("Keep Them on the Stick"))
+    ? (go ? t("Remove from the Stick") : t("Keep on the Stick"))
     : (go ? t("Sync Anyway") : t("Keep the Stick's Version"));
   return (
     <dialog ref={dialog} className={styles.dialog} aria-labelledby="music-questions-title"
       onCancel={(event) => { event.preventDefault(); onChoose(null); }}
       onKeyDown={(event) => event.stopPropagation()}>
-      <h2 id="music-questions-title" className={styles.title}>{t("Some Music playlists changed a lot")}</h2>
+      <h2 id="music-questions-title" className={styles.title}>{t("Check these Music playlists")}</h2>
       <p className={styles.summary}>
-        {t("Music shows far fewer songs, or several playlists gone, since this stick was last synced. Keep the stick's version unless you made these changes.")}
+        {t("Music shows far fewer songs, or playlists gone, since this stick was last synced. Keep the stick's version unless you made these changes.")}
       </p>
       <ul className={styles.list} aria-label={t("Music playlists to check")}>
         {questions.map((q, at) => (
@@ -71,14 +71,23 @@ export function MusicQuestionsDialog({ questions, deviceName, onChoose }: {
   );
 }
 
+/** Why songs can't be added to the Collection now, if they can't. */
+export type CannotAdd = "protection" | "testMode" | null;
+
+const CANNOT_ADD: Record<Exclude<CannotAdd, null>, string> = {
+  protection: "{count} songs from Music aren't in your Collection, and Library Protection is on, so they can't be added. Sync without them?",
+  testMode: "{count} songs from Music aren't in your Collection, and rbxport was started in test mode (RBXPORT_TEST), which never writes to your library, so they can't be added. Sync without them?",
+};
+
 /**
  * Songs of the Music playlists that aren't in the Collection yet: added and
- * analysed before the sync (§4). With Library Protection on, adding is not
- * offered.
+ * analysed before the sync (§4). When rbxport may not write to the library
+ * (Library Protection, test mode), the sheet says why and offers only Sync
+ * Without Them.
  */
-export function AddSongsDialog({ paths, protectedLibrary, onChoose }: {
+export function AddSongsDialog({ paths, cannotAdd, onChoose }: {
   paths: readonly string[];
-  protectedLibrary: boolean;
+  cannotAdd: CannotAdd;
   onChoose: (choice: "add" | "without" | null) => void;
 }) {
   const t = useTranslation();
@@ -90,8 +99,8 @@ export function AddSongsDialog({ paths, protectedLibrary, onChoose }: {
       onKeyDown={(event) => event.stopPropagation()}>
       <h2 id="add-songs-title" className={styles.title}>{t("Songs not in your Collection")}</h2>
       <p className={styles.summary}>
-        {protectedLibrary
-          ? t("{count} songs from Music aren't in your Collection, and Library Protection is on, so they can't be added. Sync without them?", { count: paths.length })
+        {cannotAdd
+          ? t(CANNOT_ADD[cannotAdd], { count: paths.length })
           : paths.length === 1
             ? t("1 song from Music will be added to your Collection and analysed before syncing.")
             : t("{count} songs from Music will be added to your Collection and analysed before syncing.", { count: paths.length })}
@@ -104,7 +113,7 @@ export function AddSongsDialog({ paths, protectedLibrary, onChoose }: {
       <div className={styles.buttons}>
         <button type="button" onClick={() => onChoose(null)}>{t("Cancel")}</button>
         <button type="button" onClick={() => onChoose("without")}>{t("Sync Without Them")}</button>
-        {protectedLibrary ? null : <button type="button" className={styles.primary} autoFocus onClick={() => onChoose("add")}>{t("Add and Sync")}</button>}
+        {cannotAdd ? null : <button type="button" className={styles.primary} autoFocus onClick={() => onChoose("add")}>{t("Add and Sync")}</button>}
       </div>
     </dialog>
   );

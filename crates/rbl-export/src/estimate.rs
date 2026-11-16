@@ -107,9 +107,27 @@ pub(crate) fn estimate_inspected(
     let mut result = Estimate::default();
     let mut seen = HashSet::new();
 
+    // The stick's own copy a sync carries as it is (`preserve`: a kept
+    // playlist's song, one a player added, one no playlist names any more
+    // with cleanup off): already there, so neither copied nor taken off. Its
+    // record entry is keyed by the library, not by this copy, so it is
+    // found by device id and audio path, as the export matches it.
+    let recorded_by_device: HashMap<(u32, String), String> = previous.iter().flat_map(|m| &m.tracks).map(|t| ((t.export_id, path_key(&t.audio)), t.key())).collect();
+
     for (index, track) in tracks.iter().enumerate() {
         let key = track_key(track.id, &track.source_path.to_string_lossy());
         seen.insert(key.clone());
+        if let Some(device) = track.device.as_ref().filter(|d| d.preserve) {
+            if let Some(meta) = std::fs::metadata(under(destination, &device.audio)).ok().filter(std::fs::Metadata::is_file) {
+                if let Some(recorded) = recorded_by_device.get(&(device.id, path_key(&device.audio))) {
+                    seen.insert(recorded.clone());
+                }
+                result.tracks_kept += 1;
+                result.reuse_bytes += meta.len();
+                result.actions.insert(key, AudioAction::Reuse);
+                continue;
+            }
+        }
         let Ok(meta) = std::fs::metadata(&track.source_path) else {
             result.tracks_missing += 1;
             result.actions.insert(key, AudioAction::Missing);

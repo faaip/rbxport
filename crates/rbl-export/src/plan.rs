@@ -58,7 +58,7 @@ pub(crate) fn from_baseline(destination: &Path, before: &Snapshot, previous: Opt
 fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Manifest>, tracks: &[SourceTrack], playlists: &[SourcePlaylist], options: &ExportOptions<'_>, record: Option<&crate::sync_record::SyncRecord>, unit: u64) -> Result<SyncPlan> {
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
-    let crate::reconcile::Prepared { tracks, playlists, device_additions, music_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, options.keep_music, record)?;
+    let crate::reconcile::Prepared { tracks, playlists, device_additions, music_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, crate::reconcile::Keep { unlisted: options.keep_unlisted, tracks: options.keep_tracks, music: options.keep_music }, record)?;
     let estimate = crate::estimate::estimate_inspected(destination, db_id, &tracks, false, options.compatibility, Some(before), options.cache, unit);
     let trusted = incremental::trusted_paths(destination, previous)?;
     let recorded: std::collections::HashMap<_, _> = previous.into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
@@ -93,7 +93,9 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
             incremental::analysis_recipe(track, &c.audio).is_ok_and(|r| previous.and_then(|m| m.generation.as_ref()).is_some_and(|g| g.analysis_recipes.get(&key) == Some(&r)))
                 && c.analysis_extensions.iter().all(|e| trusted.contains(&format!("{}/ANLZ0000.{e}", c.anlz_dir.trim_start_matches('/'))))
         });
-        if !unchanged {
+        // The stick's own copy, carried as it is, writes no analysis.
+        let carried = track.device.as_ref().is_some_and(|d| d.preserve);
+        if !unchanged && !carried {
             if let Some(base) = &track.analysis_source {
                 for ext in ["DAT", "EXT", "2EX"] {
                     if let Ok(m) = std::fs::metadata(base.with_extension(ext)) { asset_bytes += on_disk(m.len() + 256); new_files += 1; }

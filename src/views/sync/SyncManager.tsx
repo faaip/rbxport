@@ -31,7 +31,8 @@ import {
   MUSIC_NOTE_KEY, SYNC_PICK_KEY, filesToAdd, isMusicPlaylist, musicGroup, musicRequest, musicResultLines, questionsOf, recordedPicks, withAnswers,
   type MusicShown, type StickQuestion,
 } from "@/lib/musicSync";
-import { AddSongsDialog, MusicQuestionsDialog } from "./MusicSyncDialogs";
+import { AddSongsDialog, MusicQuestionsDialog, type CannotAdd } from "./MusicSyncDialogs";
+import { readLastSync, saveLastSync } from "@/lib/syncMemory";
 import { formatSpace } from "@/lib/devices";
 import { errorMessage } from "@/lib/errorMessage";
 import { detectPlatform } from "@/lib/shortcuts";
@@ -193,7 +194,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // rekordbox's column is one tree under a [Playlists] row that can be
   // closed like any folder; it opens open.
   const [allOpen, setAllOpen] = useState(true);
-  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
+  // Opens on what the last sync was given (a playlist since deleted drops
+  // off when the tree is read); a ticked stick adds its own to these.
+  const [lastSync] = useState(readLastSync);
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(() => new Set(lastSync.playlists));
   const [tickedDevices, setTickedDevices] = useState<ReadonlySet<string>>(new Set());
   // Every stick starts closed, so several fit without scrolling; what it
   // holds is still read as soon as it is listed (#178). These are the ones
@@ -222,10 +226,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // sources (docs/plans/music-to-usb.md §7). Null while the section is off
   // or not yet read: then every stick keeps its Music playlists.
   const [music, setMusic] = useState<MusicShown | null>(null);
-  const [musicTicked, setMusicTicked] = useState<ReadonlySet<string>>(new Set());
+  // By id, shown or not, as a stick's record ticks them back.
+  const [musicTicked, setMusicTicked] = useState<ReadonlySet<string>>(() => new Set(lastSync.music));
   const [musicCollapsed, setMusicCollapsed] = useState<ReadonlySet<string>>(new Set());
   const [musicPrompt, setMusicPrompt] = useState<{ questions: StickQuestion[]; resolve: (choices: MusicAnswer["choice"][] | null) => void } | null>(null);
-  const [addPrompt, setAddPrompt] = useState<{ paths: string[]; resolve: (choice: "add" | "without" | null) => void } | null>(null);
+  const [addPrompt, setAddPrompt] = useState<{ paths: string[]; cannotAdd: CannotAdd; resolve: (choice: "add" | "without" | null) => void } | null>(null);
   // The sticks whose own Music playlists have been read and ticked back, by
   // what that read said: only these are told the picks. Any other (its read
   // failed or hasn't landed, or another stick now answers at its path)
@@ -293,6 +298,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     : t("Import {kinds} from the selected USB devices.", { kinds: IMPORT_KINDS.filter(({ kind }) => importKinds.includes(kind)).map(({ noun }) => t(noun)).join(", ") });
 
   const deleteUnlistedMusic = preferences.usbExport.deleteUnlistedMusic;
+  const protectLibrary = preferences.advanced.protectLibrary;
   const compatibilityFormat = preferences.usbExport.maximumCompatibility ? preferences.usbExport.conversionFormat : undefined;
   const verifyAll = preferences.usbExport.verifyAllFiles;
 
@@ -873,7 +879,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           }
         }
         // Music first (docs/plans/music-to-usb.md §6, §4): the questions
-        // about a big drop or several gone, then the songs to add, then the
+        // about a big drop or one gone, then the songs to add, then the
         // estimate again, which the space check uses.
         let answers = new Map<string, MusicAnswer[]>();
         let sized: ReadonlyMap<string, SyncEstimate> = estimates;
@@ -902,7 +908,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           sized = first;
           const toAdd = filesToAdd([...sized.values()].map((e) => e.music));
           if (toAdd.length > 0) {
-            const choice = await new Promise<"add" | "without" | null>((resolve) => setAddPrompt({ paths: toAdd, resolve }));
+            // Asked before the sheet opens: one that can't add says why.
+            // rekordbox running stopped the sync above.
+            const cannotAdd: CannotAdd = protectLibrary ? "protection" : summary.testMode ? "testMode" : null;
+            const choice = await new Promise<"add" | "without" | null>((resolve) => setAddPrompt({ paths: toAdd, cannotAdd, resolve }));
             setAddPrompt(null);
             if (!choice) { setStatus([t("Sync cancelled.")]); return; }
             if (choice === "add") {
@@ -935,6 +944,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           if (!musicShown || !musicReady.has(path)) return null;
           try { return musicRecord(await backend.deviceSyncState(path)) === musicReady.get(path) ? path : null; } catch { return null; }
         }))).filter((path) => path !== null));
+        // What this sync was given, so the next window opens on it.
+        saveLastSync({ playlists, music: [...musicTicked] });
         stop = backend.onSyncProgress((progress) => {
           if (progress.state === "writing") setStatus([t("Writing to {device}…", { device: nameOf(progress.path) })]);
           if (progress.state === "ejecting") setStatus([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
@@ -985,7 +996,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         setOperation(null);
       }
     })();
-  }, [canSync, nodes, ticked, tickedDevices, estimates, musicShown, musicFor, musicReady, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
+  }, [canSync, nodes, ticked, tickedDevices, estimates, musicShown, musicFor, musicReady, musicTicked, protectLibrary, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
 
   /** One line for a cue import: what changed, and what already matched. */
   const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number }) => {
@@ -1173,8 +1184,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         <section className={styles.column} aria-label="rekordbox">
           <div className={styles.headingRow}>
             <div><h2 className={styles.heading}>rekordbox</h2><p className={styles.columnNote}>{selectedCount} of {playlists.length} playlists selected</p></div>
-            <button type="button" className={styles.textButton} disabled={busy || selectedCount === 0}
-              onClick={() => setTicked(new Set())}>Clear selection</button>
+            <button type="button" className={styles.textButton} disabled={busy || pickedCount === 0}
+              onClick={() => { setTicked(new Set()); setMusicTicked(new Set()); }}>Clear selection</button>
           </div>
           <div className={styles.search}>
             <Search size={14} aria-hidden="true" />
@@ -1490,7 +1501,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} /> : null}
     {musicPrompt ? <MusicQuestionsDialog questions={musicPrompt.questions}
       deviceName={(path) => devices.find((d) => d.path === path)?.name ?? path} onChoose={musicPrompt.resolve} /> : null}
-    {addPrompt ? <AddSongsDialog paths={addPrompt.paths} protectedLibrary={preferences.advanced.protectLibrary} onChoose={addPrompt.resolve} /> : null}
+    {addPrompt ? <AddSongsDialog paths={addPrompt.paths} cannotAdd={addPrompt.cannotAdd} onChoose={addPrompt.resolve} /> : null}
     {formatTarget ? <FormatDeviceDialog
       device={formatTarget}
       onFormat={layout => formatDevice(formatTarget, layout)}

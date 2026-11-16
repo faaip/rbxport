@@ -1,5 +1,5 @@
 //! Music playlists on a stick (`docs/plans/music-to-usb.md` §5): their own
-//! ids in the "iTunes" folder, named across syncs by their persistent ID
+//! ids at the stick's top beside the library's, named across syncs by their persistent ID
 //! alone, kept as the stick has them when asked, and taken off only when
 //! the instruction says so.
 //!
@@ -64,15 +64,15 @@ fn music(n: u64, pid: u64, parent: Option<u64>, name: &str, folder: bool, tracks
     }
 }
 
-/// The iTunes folder (n 0), Music's folder DJ (1) with HOUSE (2), and Disco
-/// (3) at the iTunes folder's top, holding what `house` and `disco` say.
+/// Music's folder DJ (1) with HOUSE (2), and Disco (3), at the stick's
+/// top, holding what `house` and `disco` say.
 fn music_nodes(house: Option<Vec<usize>>, disco: Option<Vec<usize>>) -> Vec<SourcePlaylist> {
-    let mut out = vec![music(0, 0, None, "iTunes", true, Vec::new()), music(1, DJ, Some(0), "DJ", true, Vec::new())];
+    let mut out = vec![music(1, DJ, None, "DJ", true, Vec::new())];
     if let Some(house) = house {
         out.push(music(2, HOUSE, Some(1), "HOUSE", false, house));
     }
     if let Some(disco) = disco {
-        out.push(music(3, DISCO, Some(0), "Disco", false, disco));
+        out.push(music(3, DISCO, None, "Disco", false, disco));
     }
     out
 }
@@ -144,15 +144,14 @@ fn a_rekordbox_and_a_music_playlist_of_one_name_keep_their_own_identity_across_s
     let empty = BTreeSet::new();
     sync(dest.path(), &tracks, &playlists, Some(&empty), false);
     let first = both(dest.path());
-    assert_eq!(names(&first), ["HOUSE", "iTunes", "iTunes/Warm", "iTunes", "iTunes/DJ", "iTunes/DJ/HOUSE", "iTunes/Disco"]);
+    assert_eq!(names(&first), ["HOUSE", "iTunes", "iTunes/Warm", "DJ", "DJ/HOUSE", "Disco"], "Music's at the top, beside the library's");
     assert_eq!(titles(&first, "HOUSE"), ["Track 1", "Track 2"]);
-    assert_eq!(titles(&first, "iTunes/DJ/HOUSE"), ["Track 3", "Track 4", "Track 3"], "copies stay copies");
+    assert_eq!(titles(&first, "DJ/HOUSE"), ["Track 3", "Track 4", "Track 3"], "copies stay copies");
     let recorded = Manifest::load(dest.path()).unwrap();
     let ids: Vec<u32> = recorded.playlists.iter().map(|p| p.export_id).collect();
     assert_eq!(
         manifest_music(dest.path()),
         [
-            (Some(0), "iTunes".into(), None, false, 0),
             (Some(DJ), "DJ".into(), None, false, 0),
             (Some(HOUSE), "HOUSE".into(), Some(3), false, 0),
             (Some(DISCO), "Disco".into(), Some(1), false, 0),
@@ -171,7 +170,6 @@ fn a_rekordbox_and_a_music_playlist_of_one_name_keep_their_own_identity_across_s
     }
     for node in &mut nodes {
         node.parent_id = match node.name.as_str() {
-            "DJ" | "Disco" => MUSIC_ID_BASE + 13,
             "HOUSE" => MUSIC_ID_BASE + 12,
             _ => 0,
         };
@@ -179,14 +177,14 @@ fn a_rekordbox_and_a_music_playlist_of_one_name_keep_their_own_identity_across_s
     again.extend(nodes);
     sync(dest.path(), &tracks, &again, Some(&empty), false);
     let second = both(dest.path());
-    assert_eq!(titles(&second, "iTunes/DJ/HOUSE"), ["Track 3", "Track 4"]);
+    assert_eq!(titles(&second, "DJ/HOUSE"), ["Track 3", "Track 4"]);
     assert_eq!(titles(&second, "HOUSE"), ["Track 1", "Track 2"]);
     let after: Vec<u32> = Manifest::load(dest.path()).unwrap().playlists.iter().map(|p| p.export_id).collect();
     assert_eq!(ids.iter().collect::<BTreeSet<_>>(), after.iter().collect::<BTreeSet<_>>(), "every node kept its device id");
 }
 
 #[test]
-fn unticked_music_playlists_come_off_and_no_empty_itunes_folder_is_left() {
+fn unticked_music_playlists_come_off_and_no_empty_music_folder_is_left() {
     let src = tempfile::tempdir().unwrap();
     let dest = tempfile::tempdir().unwrap();
     let tracks = tracks(src.path());
@@ -195,7 +193,7 @@ fn unticked_music_playlists_come_off_and_no_empty_itunes_folder_is_left() {
     sync(dest.path(), &tracks, &playlists, None, false);
     let empty = BTreeSet::new();
     sync(dest.path(), &tracks, &library_playlists(), Some(&empty), false);
-    assert_eq!(names(&both(dest.path())), ["HOUSE", "iTunes", "iTunes/Warm"], "only the rekordbox folder named iTunes stays");
+    assert_eq!(names(&both(dest.path())), ["HOUSE", "iTunes", "iTunes/Warm"], "only the library's stay, its folder named iTunes too");
     assert_eq!(manifest_music(dest.path()), []);
 }
 
@@ -210,10 +208,10 @@ fn no_instruction_keeps_every_music_node_owned_and_a_later_sync_can_still_take_i
     // The link off, a failed read, Windows: no Music node, no instruction.
     sync(dest.path(), &tracks, &library_playlists(), None, false);
     let kept = both(dest.path());
-    assert_eq!(names(&kept), ["HOUSE", "iTunes", "iTunes/Warm", "iTunes", "iTunes/DJ", "iTunes/DJ/HOUSE", "iTunes/Disco"]);
-    assert_eq!(titles(&kept, "iTunes/DJ/HOUSE"), ["Track 3", "Track 4"]);
+    assert_eq!(names(&kept), ["HOUSE", "iTunes", "iTunes/Warm", "DJ", "DJ/HOUSE", "Disco"]);
+    assert_eq!(titles(&kept, "DJ/HOUSE"), ["Track 3", "Track 4"]);
     let recorded = manifest_music(dest.path());
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), 3);
     assert!(recorded.iter().all(|(_, _, _, device_only, library)| !device_only && *library == 0), "still rbxport's: {recorded:?}");
     assert_eq!(recorded.iter().find(|m| m.0 == Some(HOUSE)).unwrap().2, Some(2), "the count it was written with");
     // Once more: still kept, and still once.
@@ -241,18 +239,18 @@ fn a_kept_playlist_stays_as_the_stick_has_it_while_its_neighbour_syncs_in_one_fo
     let keep = BTreeSet::from([HOUSE]);
     sync(dest.path(), &tracks, &playlists, Some(&keep), false);
     let after = both(dest.path());
-    assert_eq!(names(&after), ["HOUSE", "iTunes", "iTunes/Warm", "iTunes", "iTunes/DJ", "iTunes/DJ/HOUSE", "iTunes/Disco"], "one iTunes folder, one DJ, HOUSE in it");
-    assert_eq!(titles(&after, "iTunes/DJ/HOUSE"), ["Track 1", "Track 2", "Track 3", "Track 4"], "the stick's version");
-    assert_eq!(titles(&after, "iTunes/Disco"), ["Track 5", "Track 3"]);
+    assert_eq!(names(&after), ["HOUSE", "iTunes", "iTunes/Warm", "DJ", "DJ/HOUSE", "Disco"], "one DJ, HOUSE in it");
+    assert_eq!(titles(&after, "DJ/HOUSE"), ["Track 1", "Track 2", "Track 3", "Track 4"], "the stick's version");
+    assert_eq!(titles(&after, "Disco"), ["Track 5", "Track 3"]);
     let house = manifest_music(dest.path()).into_iter().find(|m| m.0 == Some(HOUSE)).unwrap();
     assert_eq!((house.2, house.3), (Some(4), false), "its count from before, so the next sync asks again");
-    // Kept with nothing of Music's in the selection at all: the iTunes
-    // folder and DJ come along as Music's, never the stick's own.
+    // Kept with nothing of Music's in the selection at all: DJ comes
+    // along as Music's, never the stick's own.
     sync(dest.path(), &tracks, &library_playlists(), Some(&keep), false);
     let only = both(dest.path());
-    assert_eq!(names(&only), ["HOUSE", "iTunes", "iTunes/Warm", "iTunes", "iTunes/DJ", "iTunes/DJ/HOUSE"]);
+    assert_eq!(names(&only), ["HOUSE", "iTunes", "iTunes/Warm", "DJ", "DJ/HOUSE"]);
     let recorded = manifest_music(dest.path());
-    assert_eq!(recorded.iter().map(|m| m.0).collect::<BTreeSet<_>>(), BTreeSet::from([Some(0), Some(DJ), Some(HOUSE)]));
+    assert_eq!(recorded.iter().map(|m| m.0).collect::<BTreeSet<_>>(), BTreeSet::from([Some(DJ), Some(HOUSE)]));
     assert!(recorded.iter().all(|m| !m.3));
     // And the next SYNC that picks it again writes Music's, in place.
     let mut playlists = library_playlists();
@@ -260,8 +258,8 @@ fn a_kept_playlist_stays_as_the_stick_has_it_while_its_neighbour_syncs_in_one_fo
     let empty = BTreeSet::new();
     sync(dest.path(), &tracks, &playlists, Some(&empty), false);
     let back = both(dest.path());
-    assert_eq!(names(&back), ["HOUSE", "iTunes", "iTunes/Warm", "iTunes", "iTunes/DJ", "iTunes/DJ/HOUSE"]);
-    assert_eq!(titles(&back, "iTunes/DJ/HOUSE"), ["Track 1"]);
+    assert_eq!(names(&back), ["HOUSE", "iTunes", "iTunes/Warm", "DJ", "DJ/HOUSE"]);
+    assert_eq!(titles(&back, "DJ/HOUSE"), ["Track 1"]);
 }
 
 #[test]
@@ -276,11 +274,11 @@ fn export_playlist_keeps_music_nodes_and_the_next_sync_does_not_duplicate_them()
     let empty = BTreeSet::new();
     sync(dest.path(), &tracks, &library_playlists()[..1], Some(&empty), true);
     let added = both(dest.path());
-    assert!(names(&added).contains(&"iTunes/DJ/HOUSE"), "{added:?}");
+    assert!(names(&added).contains(&"DJ/HOUSE"), "{added:?}");
     sync(dest.path(), &tracks, &playlists, Some(&empty), false);
     let synced = both(dest.path());
-    assert_eq!(names(&synced).iter().filter(|n| **n == "iTunes/DJ/HOUSE").count(), 1);
-    assert_eq!(names(&synced).iter().filter(|n| **n == "iTunes/DJ").count(), 1);
+    assert_eq!(names(&synced).iter().filter(|n| **n == "DJ/HOUSE").count(), 1);
+    assert_eq!(names(&synced).iter().filter(|n| **n == "DJ").count(), 1);
 }
 
 #[test]
@@ -301,11 +299,11 @@ fn songs_a_player_added_to_a_music_playlist_are_listed_and_stay_on_the_stick() {
     let empty = BTreeSet::new();
     let report = sync(dest.path(), &tracks, &playlists, Some(&empty), false);
     assert_eq!(report.music_stick_additions, [("HOUSE".to_owned(), 1)]);
-    assert_eq!(titles(&both(dest.path()), "iTunes/DJ/HOUSE"), ["Track 3"], "written from Music");
+    assert_eq!(titles(&both(dest.path()), "DJ/HOUSE"), ["Track 3"], "written from Music");
 }
 
 #[test]
-fn the_format_conversion_keeps_the_itunes_folder_and_every_pid() {
+fn the_format_conversion_keeps_music_s_tree_and_every_pid() {
     let src = tempfile::tempdir().unwrap();
     let dest = tempfile::tempdir().unwrap();
     let tracks = tracks(src.path());
@@ -327,7 +325,7 @@ fn the_format_conversion_keeps_the_itunes_folder_and_every_pid() {
 }
 
 #[test]
-fn adding_files_in_place_keeps_the_itunes_folder_and_every_pid() {
+fn adding_files_in_place_keeps_music_s_tree_and_every_pid() {
     let src = tempfile::tempdir().unwrap();
     let dest = tempfile::tempdir().unwrap();
     let tracks = tracks(src.path());
@@ -348,8 +346,86 @@ fn adding_files_in_place_keeps_the_itunes_folder_and_every_pid() {
     let after = both(dest.path());
     assert_eq!(titles(&after, "HOUSE"), ["Track 1", "Track 2", "Track 9"]);
     let others = |tree: &[(String, Vec<String>)]| tree.iter().filter(|(n, _)| n != "HOUSE").cloned().collect::<Vec<_>>();
-    assert_eq!(others(&after), others(&before), "the iTunes folder's tree as it was");
+    assert_eq!(others(&after), others(&before), "Music's tree as it was");
     let mut now = manifest_music(dest.path());
     now.sort();
     assert_eq!(now, recorded, "every pid, and its count");
+}
+
+/// "Delete music not in any playlist" off (`keep_tracks`): an unticked
+/// playlist's songs stay on the stick, and the plan neither copies them
+/// again nor counts them as removed, so the space check never refuses the
+/// sync for them.
+#[test]
+fn an_unticked_playlist_s_kept_songs_are_neither_copied_nor_counted_removed() {
+    let src = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let tracks = tracks(src.path());
+    let source = sync_source();
+    let options = |keep_tracks| ExportOptions { sync: Some(&source), keep_tracks, ..Default::default() };
+    let warm = SourcePlaylist { id: 21, name: "Warm".into(), track_indices: vec![2, 3], ..Default::default() };
+    let house = library_playlists()[0].clone();
+    rbl_export::export_with_options(dest.path(), &tracks[..4], &[house.clone(), warm], &[], &options(true), &mut |_| {}).unwrap();
+    let before = audio(dest.path());
+    // Warm unticked: only HOUSE's songs (1 and 2) in the selection.
+    let plan = rbl_export::plan::preview(dest.path(), &tracks[..2], std::slice::from_ref(&house), &[], &options(true)).unwrap();
+    assert_eq!((plan.estimate.tracks_new, plan.estimate.tracks_removed), (0, 0), "{:?}", plan.estimate);
+    assert_eq!((plan.estimate.copy_bytes, plan.estimate.free_bytes), (0, 0));
+    assert_eq!(plan.estimate.tracks_kept, 4);
+    let report = rbl_export::export_with_options(dest.path(), &tracks[..2], std::slice::from_ref(&house), &[], &options(true), &mut |_| {}).unwrap();
+    assert_eq!((report.tracks_added, report.removed), (0, 0), "what the sync says matches the plan");
+    assert_eq!(audio(dest.path()), before, "Warm's songs stay");
+    // The next plan is quiet too.
+    let plan = rbl_export::plan::preview(dest.path(), &tracks[..2], std::slice::from_ref(&house), &[], &options(true)).unwrap();
+    assert_eq!((plan.estimate.tracks_new, plan.estimate.tracks_removed, plan.estimate.copy_bytes), (0, 0, 0));
+    // Cleanup on: they are counted as removed, and go.
+    let plan = rbl_export::plan::preview(dest.path(), &tracks[..2], std::slice::from_ref(&house), &[], &options(false)).unwrap();
+    assert_eq!(plan.estimate.tracks_removed, 2);
+    rbl_export::export_with_options(dest.path(), &tracks[..2], std::slice::from_ref(&house), &[], &options(false), &mut |_| {}).unwrap();
+    assert_eq!(audio(dest.path()).len(), 2);
+}
+
+/// The audio files under the stick's `Contents`, by name.
+fn audio(dest: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { walk(&path, out); } else if let Some(name) = path.file_name() { out.insert(name.to_string_lossy().into_owned()); }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(&dest.join("Contents"), &mut out);
+    out
+}
+
+/// The user's test stick, written by b1f154f9 with Music's nodes in an
+/// "iTunes" folder (pid 0): a sync with the picks writes them at the top and
+/// takes the old folder off, with every song still there. No migration
+/// code: the old folder is an unticked Music node like any other.
+#[test]
+fn a_stick_with_the_old_itunes_folder_gets_music_s_at_the_top_from_a_sync_with_picks() {
+    let src = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let tracks = tracks(src.path());
+    let mut old = vec![music(0, 0, None, "iTunes", true, Vec::new())];
+    for mut node in music_nodes(Some(vec![2, 3]), Some(vec![4])) {
+        if node.parent_id == 0 {
+            node.parent_id = MUSIC_ID_BASE;
+        }
+        node.id += 10;
+        if node.parent_id > MUSIC_ID_BASE {
+            node.parent_id += 10;
+        }
+        old.push(node);
+    }
+    sync(dest.path(), &tracks, &old, None, false);
+    assert_eq!(names(&both(dest.path())), ["iTunes", "iTunes/DJ", "iTunes/DJ/HOUSE", "iTunes/Disco"]);
+    let files = audio(dest.path());
+    let empty = BTreeSet::new();
+    sync(dest.path(), &tracks, &music_nodes(Some(vec![2, 3]), Some(vec![4])), Some(&empty), false);
+    let after = both(dest.path());
+    assert_eq!(names(&after), ["DJ", "DJ/HOUSE", "Disco"]);
+    assert_eq!(titles(&after, "DJ/HOUSE"), ["Track 3", "Track 4"]);
+    assert_eq!(audio(dest.path()), files, "every song still there");
+    assert!(manifest_music(dest.path()).iter().all(|m| m.0 != Some(0)));
 }

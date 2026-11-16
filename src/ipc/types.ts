@@ -225,6 +225,8 @@ export interface LibrarySummary {
   playlistCount: number;
   /** True when rekordbox is running, i.e. writes are refused. */
   readOnly: boolean;
+  /** `RBXPORT_TEST` is set on the real library: every write to it is refused. */
+  testMode?: boolean;
   /** rekordbox's own DB schema version, e.g. 6000. */
   dbVersion: number | null;
 }

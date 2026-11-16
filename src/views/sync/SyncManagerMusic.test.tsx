@@ -53,6 +53,7 @@ let syncDevices: ReturnType<typeof vi.fn>;
 let importPathsSlice: ReturnType<typeof vi.fn>;
 let analyseTrack: ReturnType<typeof vi.fn>;
 let musicChanged: () => void;
+let testMode: boolean;
 
 const settle = () => act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
 const box = (label: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
@@ -79,9 +80,10 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   HTMLDialogElement.prototype.showModal = vi.fn();
   HTMLDialogElement.prototype.close = vi.fn();
-  try { localStorage.setItem("rbxport.syncMusicNoteSeen", "1"); } catch { /* the note shows */ }
+  try { localStorage.setItem("rbxport.syncMusicNoteSeen", "1"); localStorage.removeItem("rbxport.lastSync"); } catch { /* the note shows */ }
   shown = LIBRARY;
   musicChanged = () => {};
+  testMode = false;
   states = {
     "/Volumes/A": { selected: [], onDevice: [], automatic: false, music: [{ pid: "0000000000000011", name: "HOUSE" }] },
   };
@@ -94,7 +96,7 @@ beforeEach(() => {
   importPathsSlice = vi.fn((paths: string[]): Promise<ImportReport> => Promise.resolve({ imported: paths.length, skipped: [], tracks: paths.map((p, i) => ({ id: `t${i}`, title: p })), existing: [] }));
   analyseTrack = vi.fn(() => Promise.resolve({}));
   __setBackend({
-    librarySummary: () => Promise.resolve({ trackCount: 1, playlistCount: 1, readOnly: false, dbVersion: 6000 }),
+    librarySummary: () => Promise.resolve({ trackCount: 1, playlistCount: 1, readOnly: false, testMode, dbVersion: 6000 }),
     playlistTree: () => Promise.resolve(TREE.map((n) => ({ ...n }))),
     onLibraryChanged: () => () => {},
     listDevices: () => Promise.resolve([stick("A"), stick("B")]),
@@ -243,6 +245,31 @@ describe("SyncManager with Music", () => {
     await click(button("Sync Without Them"));
     expect(importPathsSlice).not.toHaveBeenCalled();
     expect(syncDevices).toHaveBeenCalledTimes(1);
+  });
+
+  it("in test mode says adding can't happen, offers only Sync Without Them, and syncs", async () => {
+    music = () => ({ ...empty(), toAdd: ["/m/new.mp3"] });
+    testMode = true;
+    await render();
+    await click(button("Sync to USB"));
+    expect(host.textContent).toContain("rbxport was started in test mode (RBXPORT_TEST)");
+    expect(button("Add and Sync")).toBeUndefined();
+    await click(button("Sync Without Them"));
+    expect(importPathsSlice).not.toHaveBeenCalled();
+    expect(syncDevices).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens on the Music playlists the last sync was given, shown or not, and sends them", async () => {
+    localStorage.setItem("rbxport.lastSync", JSON.stringify({ playlists: [], music: [DISCO, "music:00000000000000FF"] }));
+    states = {};
+    await render();
+    expect(box("Disco")?.checked).toBe(true);
+    await click(box("A"));
+    await click(button("Sync to USB"));
+    const request = syncDevices.mock.calls[0]?.[8] as MusicSyncRequest;
+    expect(request.picks).toEqual([DISCO]);
+    // The one Music doesn't show stays remembered, neither picked nor offered.
+    expect(JSON.parse(localStorage.getItem("rbxport.lastSync") ?? "{}").music).toContain("music:00000000000000FF");
   });
 
   it("Stop while adding syncs nothing", async () => {

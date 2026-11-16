@@ -27,10 +27,19 @@ the live link). It also uses §8a item 22 (USB export identity) and §8b R9
   shrink, the sync asks about that playlist: *Sync Anyway* / *Keep the Stick's
   Version*. A playlist that grew syncs without a question.
 - **Unticked or gone from Music:** like rekordbox's Sync Manager, it comes off
-  the stick on the next sync, with the song files only it put there, exactly
-  as an unticked rekordbox playlist does in rbxport today ("Delete music not
-  in any playlist" is about Export Track's loose songs; found in U2's review,
-  see the as-built note).
+  the stick on the next sync. Its songs stay on the stick in no playlist
+  unless "Delete music not in any playlist" is on, for a rekordbox playlist
+  as for a Music one (changed after U2–U4 by the user's decision: the
+  option now means what it says). Gone from Music asks first (§6).
+- **No "iTunes" folder** (the user's decision after U2–U4): Music's folders
+  and playlists sit at the stick's top, after the library's, in Music's
+  order. A stick an earlier build wrote with the folder has them moved up
+  and the folder taken off at its next sync with picks (no migration: only
+  the user's test stick has one).
+- **The last sync's playlists are ticked** when the Sync manager opens
+  (kept on the Mac): rekordbox's and Music's, with no stick, a new one or
+  any other. A ticked stick still adds its own recorded playlists; the
+  memory never unticks one.
 - **The XML route on the Mac** leaves the Sync manager and becomes File ›
   Import › iTunes Library XML…. On Windows it stays where it is: the live link
   is Mac-only (`ITUNES_AVAILABLE`, `src/lib/itunes.ts`).
@@ -227,16 +236,19 @@ dropped).
 
 **What comes off.** A SYNC makes the stick hold exactly the ticked set plus
 its `keep` list (`keep_unlisted = false`, as today). A Music playlist the
-person unticked, or one a successful read shows gone, comes off with the
-song files only it put there, as an unticked rekordbox playlist does (§1).
+person unticked, or one gone that they chose to remove, comes off. Its song
+files stay in no playlist (`ExportOptions::keep_tracks`, every track the
+stick holds carried as it has it) unless "Delete music not in any playlist"
+is on, for rekordbox playlists alike (§1).
 
-**The iTunes folder** is one folder named "iTunes" at the stick's root,
-after the library's playlists (Music nodes sort after the tree,
-`commands.rs:2059`); the stick's own playlists (made on a player) follow it,
-as `retain_device_only` appends them. A kept Music playlist moves to the end
-of its folder, as a kept library playlist does under a SYNC
-(`keep_stick_order` runs only with `keep_unlisted`). A rekordbox folder the
-person named "iTunes" is a library folder, and never confused with it.
+**Where Music's go:** at the stick's root, after the library's playlists
+(Music nodes sort after the tree); the stick's own playlists (made on a
+player) follow them, as `retain_device_only` appends them. A kept Music
+playlist moves to the end of its folder, as a kept library playlist does
+under a SYNC (`keep_stick_order` runs only with `keep_unlisted`). Same names
+side by side are fine: identity is the pid. The "iTunes" folder that
+b1f154f9 (unreleased) wrote has no migration: a sync with picks takes it
+off as an unticked Music node; only the user's test stick has one.
 
 **Songs added on the stick to a Music playlist** (on a CDJ): the playlist
 is rewritten from Music, so they come off it. `device_additions` skips Music
@@ -266,12 +278,11 @@ finds them by its manifest.
   its entries, files and `music_count` stay, so the next sync asks again
   until Music recovers or the person chooses *Sync Anyway*.
 - **No question** when a playlist grew, or is new to the stick.
-- **Gone from Music.** One synced Music playlist gone from a successful read
-  comes off, as decided. When **more than one** synced Music playlist of a
-  stick is gone in one read, that looks like September's iCloud loss, not
-  deletes: it asks once, "3 Music playlists on this stick are gone from
-  Music: HOUSE, Disco, Techno." *Remove Them* / *Keep Them on the Stick*
-  (default), with the kept ones in `keep`.
+- **Gone from Music** asks, one playlist or many (changed after U2–U4 by the
+  user's decision: iCloud can drop one playlist, or re-create it under a new
+  persistent ID, as easily as several): "Disco is gone from Music."
+  *Remove from the Stick* / *Keep on the Stick* (default), the kept ones in
+  `keep`. Remove stands while it is still gone; Keep asks again next sync.
 - **One answer for all.** The questions come together in one sheet, one row
   per playlist and stick, with *Same for all*.
 - **The facts the checks need** travel with the selection:
@@ -324,8 +335,11 @@ finds them by its manifest.
   Music is changed."
 - **After a sync,** per Music playlist: "HOUSE: 61 songs on the stick, 3 left
   out (not downloaded) [Show]".
-- **"Delete unlisted music"** reads "Delete song files no longer used on this
-  stick".
+- **"Delete music not in any playlist"** decides whether an unticked
+  playlist's songs stay on the stick.
+- **Songs that can't be added** (Library Protection, test mode, rekordbox
+  running, which stops the sync before it): the add sheet says why before it
+  opens and offers only *Sync Without Them* (`LibrarySummary.testMode`).
 - **A note once on the Mac,** the first time the Sync manager opens after
   this ships: "iTunes playlists now come straight from Music. Tick them here
   and they stay up to date on every sync. To import a Library.xml once, use
@@ -527,3 +541,25 @@ U2 and U3 can be one batch, as the reorder batches were.
   it), tested. NITs left: exactly one playlist gone from both reads comes
   off unasked (§6 decision 3, for the user to confirm); a hidden playlist's
   tick stays for the session (the safe side); the same-record stick.
+- **After U2–U4, the user's decisions (one batch).** No "iTunes" folder:
+  Music's at the stick's top. "Delete music not in any playlist"
+  off keeps an unticked playlist's songs on the stick
+  (`ExportOptions::keep_tracks`). Every playlist gone from Music asks. The
+  add sheet knows up front why it can't add. The Sync manager opens on the
+  last sync's playlists (`src/lib/syncMemory.ts`), and Clear selection
+  clears Music's too.
+  `keep_tracks` keeps the stick's own copy, not a re-read from the
+  Collection (the `add_loose` route), so a song deleted from rekordbox stays
+  on the stick too until the option is on: nothing goes unless asked.
+- **That batch's review: round 1 and 2 CHANGES NEEDED, round 3
+  GREENLIGHT.** R1-B1: the estimate counted the stick's carried copies as
+  both new and removed (a space refusal on the default untick path); a
+  carried `preserve` copy whose file is there is now Reuse and its record
+  entry seen, matched by device id and audio path. R2-B1: the export's own
+  report did the same ("N added, N removed"); carried copies are now matched
+  to their record entries before the stale pass. NITs fixed: no analysis
+  bytes planned for carried copies, stale comments, the sheet's title, a
+  test for the old-folder stick. Left: carried tracks are recorded with
+  library id 0 (an adoption byte-compare if re-ticked), plan.rs passes
+  `delete_unlisted_music = false` to the estimate (older), an empty old
+  "iTunes" folder may linger under KeepAll (test stick only).

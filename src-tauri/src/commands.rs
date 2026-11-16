@@ -77,6 +77,8 @@ pub async fn library_summary(state: State<'_, Arc<AppState>>) -> AppResult<Libra
             track_count: u32::try_from(library.len()).unwrap_or(u32::MAX),
             playlist_count: u32::try_from(library.playlists().len()).unwrap_or(u32::MAX),
             read_only,
+            // The writer's own rule, rekordbox aside (that is `read_only`).
+            test_mode: rbl_db::write_refusal_reason(is_real_install, rbl_db::test_mode(), false).is_some(),
             db_version,
             load_ms,
         })
@@ -1415,7 +1417,8 @@ fn playlist_export_selection(
     let mut selection = ExportSelection::from_playlists(state, library, share, &playlists, automatic)?;
     selection.keep_unlisted = true;
     // Export Playlist adds to the stick: its Music playlists stay as they are.
-    let kept = selection.for_stick(state, library, share, stick, delete_unlisted_music, &crate::music_sync::MusicOnStick::KeepAll)?.selection;
+    selection.delete_unlisted_music = delete_unlisted_music;
+    let kept = selection.for_stick(state, library, share, stick, &crate::music_sync::MusicOnStick::KeepAll)?.selection;
     Ok(match kept {
         std::borrow::Cow::Owned(kept) => kept,
         std::borrow::Cow::Borrowed(_) => selection,
@@ -1467,7 +1470,7 @@ pub async fn sync_devices<R: tauri::Runtime>(
         })).collect();
         // Music read again first, once for every stick (§3).
         let side = music_part(&library, music.as_ref(), || crate::itunes_link::read_for_export(&app));
-        let selection = ExportSelection::for_sync(&state, &library, &share, &playlists, automatic.unwrap_or(false), side)?;
+        let selection = ExportSelection::for_sync(&state, &library, &share, &playlists, automatic.unwrap_or(false), delete_unlisted_music.unwrap_or(false), side)?;
         let selection = Arc::new(selection);
         // Workers share lazy source descriptors; reservation failures belong
         // only to their destination, not the other sticks in the batch.
@@ -1489,7 +1492,7 @@ pub async fn sync_devices<R: tauri::Runtime>(
                     },
                     Ok(mut reservation) => sync_one_device(
                     &app, &state, &library, &share, &selection, destination,
-                    defaults.as_ref(), delete_unlisted_music.unwrap_or(false),
+                    defaults.as_ref(),
                     eject_after_sync.unwrap_or(false), compatibility_format,
                     &mut reservation, &on_stick,
                     ),
@@ -1539,7 +1542,7 @@ pub async fn validate_export_files(
 fn sync_one_device<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>, state: &AppState, library: &rbl_index::Library,
     share: &std::path::Path, selection: &ExportSelection, destination: String,
-    defaults: Option<&crate::device_settings::StickDefaultsDto>, delete_unlisted_music: bool,
+    defaults: Option<&crate::device_settings::StickDefaultsDto>,
     eject_after_sync: bool, compatibility_format: Option<rbl_export::CompatibilityFormat>,
     reservation: &mut ExportReservation<R>, music: &crate::music_sync::MusicOnStick,
 ) -> SyncDeviceReportDto {
@@ -1548,7 +1551,7 @@ fn sync_one_device<R: tauri::Runtime>(
     };
     progress("writing");
     let stick = std::path::Path::new(&destination);
-    let written = reservation.check(stick).and_then(|()| selection.for_stick(state, library, share, stick, delete_unlisted_music, music))
+    let written = reservation.check(stick).and_then(|()| selection.for_stick(state, library, share, stick, music))
         .and_then(|chosen| {
             let report = write_export_registered(app, stick, &chosen.selection, chosen.keep_music.as_ref(), defaults, compatibility_format, reservation)?;
             Ok((report, chosen.music))
@@ -1637,7 +1640,7 @@ pub async fn estimate_sync(
         // rejection of the whole command that the interface can only report
         // as a generic failure (#781).
         let side = music_part(&library, music.as_ref(), crate::itunes_link::latest_for_export);
-        let selection = ExportSelection::for_sync(&state, &library, &share, &playlists, false, side);
+        let selection = ExportSelection::for_sync(&state, &library, &share, &playlists, false, delete_unlisted_music.unwrap_or(false), side);
         let available: std::collections::HashMap<_, _> = rbl_devices::list().into_iter().filter(|d| d.total_bytes > 0).map(|d| (d.mount_point.to_string_lossy().into_owned(), d.free_bytes)).collect();
         Ok(destinations
             .into_iter()
@@ -1649,10 +1652,10 @@ pub async fn estimate_sync(
                     Ok(selection) => {
                         let options = rbl_export::ExportOptions { sync: Some(&selection.sync), compatibility: compatibility_format,
                             cache: Some(&EXPORT_CACHE), ..Default::default() };
-                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), delete_unlisted_music.unwrap_or(false), false, &on_stick)
+                        selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), false, &on_stick)
                             .map_err(|e| rbl_export::ExportError::Conflict(e.to_string()))
                             .and_then(|chosen| {
-                                let options = rbl_export::ExportOptions { keep_music: chosen.keep_music.as_ref(), ..options };
+                                let options = rbl_export::ExportOptions { keep_music: chosen.keep_music.as_ref(), keep_tracks: !chosen.selection.delete_unlisted_music, ..options };
                                 let selection = &chosen.selection;
                                 rbl_export::plan::preview(std::path::Path::new(&path), &selection.tracks, &selection.playlists, &selection.my_tags, &options)
                                     .map(|plan| (plan, chosen.music))
@@ -1864,6 +1867,10 @@ pub(crate) struct ExportSelection {
     /// than make it hold exactly this (a SYNC): see
     /// [`rbl_export::ExportOptions::keep_unlisted`].
     pub keep_unlisted: bool,
+    /// "Delete music not in any playlist": on, the songs no playlist names
+    /// any more come off (Export Track's too); off (the default), they stay
+    /// ([`rbl_export::ExportOptions::keep_tracks`]).
+    pub delete_unlisted_music: bool,
     /// What the sync read of Music, shared by every stick.
     pub music: MusicSide,
 }
@@ -1992,14 +1999,16 @@ impl ExportSelection {
         Self::from_playlists_and_tracks(state, library, share, playlist_ids, &[], automatic, None)
     }
 
-    /// A SYNC's selection: these library playlists, and what `music` puts
-    /// in the stick's "iTunes" folder.
+    /// A SYNC's selection: these library playlists, and Music's that
+    /// `music` puts beside them. `delete_unlisted_music` off, every song
+    /// the stick holds stays, an unticked playlist's in no playlist.
     pub(crate) fn for_sync(
         state: &AppState,
         library: &rbl_index::Library,
         share: &std::path::Path,
         playlist_ids: &[String],
         automatic: bool,
+        delete_unlisted_music: bool,
         music: MusicSide,
     ) -> AppResult<Self> {
         let export = match &music {
@@ -2008,6 +2017,7 @@ impl ExportSelection {
         };
         let mut selection = Self::from_playlists_and_tracks(state, library, share, playlist_ids, &[], automatic, export)?;
         selection.music = music;
+        selection.delete_unlisted_music = delete_unlisted_music;
         Ok(selection)
     }
 
@@ -2022,7 +2032,7 @@ impl ExportSelection {
         playlist_ids: &[String],
         loose: &[u64],
         automatic: bool,
-        // Written after the library's playlists, in an "iTunes" folder.
+        // Written after the library's playlists, beside them.
         music: Option<&crate::music_export::MusicExport>,
     ) -> AppResult<Self> {
         let _editing = state.edit_gate.lock();
@@ -2159,23 +2169,16 @@ impl ExportSelection {
         // the ancestors were gathered in id order (#315).
         let rank = tree_rank(&tree_view);
         source_playlists.sort_by_key(|p| rank.get(&p.id).copied().unwrap_or(usize::MAX));
-        // Music's, after the library's tree: one "iTunes" folder at the
-        // stick's top, and Music's folders and playlists in its tree order
-        // under it (`music-to-usb.md` §5).
-        if let Some(music) = music.filter(|m| !m.nodes.is_empty()) {
+        // Music's, after the library's tree: Music's folders and playlists
+        // in its tree order, its top ones at the stick's top beside the
+        // library's (`music-to-usb.md` §5).
+        if let Some(music) = music {
             let base = rbl_export::MUSIC_ID_BASE;
             let ids: std::collections::HashMap<u64, u64> = music.nodes.iter().zip(1..).map(|(n, i)| (n.pid, base + i)).collect();
-            source_playlists.push(rbl_export::SourcePlaylist {
-                id: base,
-                name: "iTunes".to_owned(),
-                folder: true,
-                music: Some(rbl_export::MusicSource { pid: 0, count: None }),
-                ..Default::default()
-            });
             for (node, track_indices) in music.nodes.iter().zip(music_indices) {
                 source_playlists.push(rbl_export::SourcePlaylist {
                     id: ids[&node.pid],
-                    parent_id: node.parent.and_then(|parent| ids.get(&parent).copied()).unwrap_or(base),
+                    parent_id: node.parent.and_then(|parent| ids.get(&parent).copied()).unwrap_or(0),
                     name: node.name.clone(),
                     folder: node.folder,
                     track_indices,
@@ -2187,7 +2190,7 @@ impl ExportSelection {
                 });
             }
         }
-        Ok(Self { tracks, playlists: source_playlists, my_tags, sync, keep_unlisted: false, music: MusicSide::NotAsked })
+        Ok(Self { tracks, playlists: source_playlists, my_tags, sync, keep_unlisted: false, delete_unlisted_music: false, music: MusicSide::NotAsked })
     }
 
     /// This selection for one stick: its Music playlists as `music` and
@@ -2203,18 +2206,17 @@ impl ExportSelection {
         library: &rbl_index::Library,
         share: &std::path::Path,
         destination: &std::path::Path,
-        delete_unlisted_music: bool,
         music: &crate::music_sync::MusicOnStick,
     ) -> AppResult<ForStick<'a>> {
-        self.for_stick_inspected(state, library, share, destination, delete_unlisted_music, true, music)
+        self.for_stick_inspected(state, library, share, destination, true, music)
     }
 
-    #[allow(clippy::too_many_arguments, reason = "shared read-only preview and recovering execution selection")]
     fn for_stick_inspected<'a>(
         &'a self, state: &AppState, library: &rbl_index::Library, share: &std::path::Path,
-        destination: &std::path::Path, delete_unlisted_music: bool, recover_device: bool,
+        destination: &std::path::Path, recover_device: bool,
         music: &crate::music_sync::MusicOnStick,
     ) -> AppResult<ForStick<'a>> {
+        let delete_unlisted_music = self.delete_unlisted_music;
         if delete_unlisted_music && matches!(self.music, MusicSide::NotAsked) {
             return Ok(ForStick { selection: std::borrow::Cow::Borrowed(self), keep_music: None, music: None });
         }
@@ -2780,6 +2782,7 @@ fn write_export_with_phase(
             compatibility: compatibility_format,
             root: preferred_root,
             keep_unlisted: selection.keep_unlisted,
+            keep_tracks: !selection.delete_unlisted_music,
             keep_music,
             db_id_override: None,
             my_tag_master_db_id_override: None,
@@ -5499,11 +5502,11 @@ mod tests {
         read: Option<crate::itunes_link::MusicSnapshot>,
         music: &crate::music_sync::MusicOnStick,
     ) -> (super::ExportSelection, Option<crate::music_sync::MusicStickDto>) {
-        music_sync_offered(state, location, stick, playlists, picks, &[0x11, 0x20, 0x30], read, music)
+        music_sync_offered(state, location, stick, playlists, picks, &[0x11, 0x20, 0x30], read, music, false)
     }
 
     /// `music_sync` from a window that showed only the Music playlists
-    /// `offered`.
+    /// `offered`, with "Delete music not in any playlist" as `delete` says.
     #[allow(clippy::too_many_arguments, reason = "a test helper")]
     fn music_sync_offered(
         state: &crate::state::AppState,
@@ -5514,13 +5517,14 @@ mod tests {
         offered: &[u64],
         read: Option<crate::itunes_link::MusicSnapshot>,
         music: &crate::music_sync::MusicOnStick,
+        delete: bool,
     ) -> (super::ExportSelection, Option<crate::music_sync::MusicStickDto>) {
         let library = state.library().unwrap();
         let ids = |pids: &[u64]| pids.iter().map(|p| crate::itunes_link::node_id(*p)).collect();
         let request = crate::music_sync::MusicRequest { picks: ids(picks), offered: ids(offered), ..Default::default() };
         let side = super::music_part(&library, Some(&request), || read.map(std::sync::Arc::new));
-        let selection = super::ExportSelection::for_sync(state, &library, &location.share_root, playlists, false, side).unwrap();
-        let chosen = selection.for_stick(state, &library, &location.share_root, stick, false, music).unwrap();
+        let selection = super::ExportSelection::for_sync(state, &library, &location.share_root, playlists, false, delete, side).unwrap();
+        let chosen = selection.for_stick(state, &library, &location.share_root, stick, music).unwrap();
         let (keep, dto) = (chosen.keep_music, chosen.music);
         let selection = chosen.selection.into_owned();
         super::write_export_with_phase(stick, &selection, keep.as_ref(), None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
@@ -5548,9 +5552,9 @@ mod tests {
     }
 
     /// `music-to-usb.md` §5 and §6, end to end on a stick: Music playlists
-    /// written in an iTunes folder, a big drop kept until answered, *Sync
-    /// Anyway*, the link off and a failed read keeping them, Export Track's
-    /// loose tracks keeping them, several gone asking, unticked coming off.
+    /// written at its top, a big drop kept until answered, *Sync Anyway*,
+    /// the link off and a failed read keeping them, Export Track's loose
+    /// tracks keeping them, every one gone asking, unticked coming off.
     #[test]
     fn music_playlists_on_a_stick_follow_the_picks_and_the_answers() {
         use crate::music_sync::{Answer, Choice, MusicOnStick, QuestionKind};
@@ -5562,7 +5566,7 @@ mod tests {
 
         let (_, dto) = music_sync(&state, &location, &stick, &rekordbox, &[0x10, 0x20], Some(music_read(dir.path(), 5, &[])), &picks());
         let dto = dto.unwrap();
-        assert_eq!(music_on_stick(&stick), [("iTunes".into(), 0), ("DJ".into(), 0), ("HOUSE".into(), 5), ("Disco".into(), 2)]);
+        assert_eq!(music_on_stick(&stick), [("DJ".into(), 0), ("HOUSE".into(), 5), ("Disco".into(), 2)], "at the stick's top");
         let disco = dto.playlists.iter().find(|p| p.name == "Disco").unwrap();
         assert_eq!(disco.not_downloaded, [0x1FF], "listed, left out");
         let library_ids: Vec<String> = on_stick(&stick).into_iter().map(|(id, _)| id).collect();
@@ -5590,26 +5594,32 @@ mod tests {
         export_track_to(&state, &location, &stick, &rbl_db::fixture::track_id(39));
         let (selection, _) = music_sync(&state, &location, &stick, &rekordbox, &[0x10, 0x20], Some(music_read(dir.path(), 1, &[])), &picks());
         assert!(selection.tracks.iter().any(|t| t.id.to_string() == rbl_db::fixture::track_id(39)));
-        assert_eq!(music_on_stick(&stick).len(), 4);
+        assert_eq!(music_on_stick(&stick).len(), 3);
 
         // The link off or Windows (KeepAll), and a failed read: kept.
         music_sync(&state, &location, &stick, &rekordbox, &[], Some(music_read(dir.path(), 1, &[])), &MusicOnStick::KeepAll);
-        assert_eq!(music_on_stick(&stick).len(), 4);
+        assert_eq!(music_on_stick(&stick).len(), 3);
         let (_, dto) = music_sync(&state, &location, &stick, &rekordbox, &[0x10, 0x20], None, &picks());
         assert!(dto.unwrap().unreadable);
-        assert_eq!(music_on_stick(&stick).len(), 4);
+        assert_eq!(music_on_stick(&stick).len(), 3);
 
         // HOUSE and Disco both gone from Music in one read: asked, kept.
         let (_, dto) = music_sync(&state, &location, &stick, &rekordbox, &[0x10, 0x20], Some(music_read(dir.path(), 1, &[0x11, 0x20])), &picks());
         assert_eq!(dto.unwrap().questions.iter().filter(|q| q.kind == QuestionKind::Gone).count(), 2);
         let mut kept: Vec<String> = music_on_stick(&stick).into_iter().map(|(n, _)| n).collect();
         kept.sort();
-        assert_eq!(kept, ["DJ", "Disco", "HOUSE", "iTunes"]);
+        assert_eq!(kept, ["DJ", "Disco", "HOUSE"]);
 
-        // One gone (Disco) comes off; HOUSE unticked comes off: nothing of
-        // Music's is left, not even the iTunes folder.
+        // One gone (Disco) asks too, and is kept until answered; HOUSE
+        // unticked comes off.
         let (_, dto) = music_sync(&state, &location, &stick, &rekordbox, &[], Some(music_read(dir.path(), 1, &[0x20])), &picks());
-        assert_eq!(dto.unwrap().removed.len(), 2);
+        let dto = dto.unwrap();
+        assert_eq!(dto.questions.iter().map(|q| (q.name.as_str(), q.kind)).collect::<Vec<_>>(), [("Disco", QuestionKind::Gone)]);
+        assert_eq!(dto.removed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["HOUSE"]);
+        // Remove: nothing of Music's is left.
+        let remove = MusicOnStick::Picks { answers: vec![Answer { pid: 0x20, choice: Choice::Remove, after: 0 }] };
+        let (_, dto) = music_sync(&state, &location, &stick, &rekordbox, &[], Some(music_read(dir.path(), 1, &[0x20])), &remove);
+        assert_eq!(dto.unwrap().removed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Disco"]);
         assert_eq!(music_on_stick(&stick), []);
         assert!(on_stick(&stick).iter().any(|(id, _)| *id == a), "the rekordbox playlist stays");
     }
@@ -5661,30 +5671,37 @@ mod tests {
         assert_eq!(audio_on(&b), files_before, "the kept playlist's files as they were");
     }
 
-    /// An unticked Music playlist comes off with the songs only it put on
-    /// the stick, exactly as an unticked rekordbox playlist does here (the
-    /// cleanup option is about Export Track's loose songs); songs another
-    /// playlist names stay.
+    /// "Delete music not in any playlist" off (the default), an unticked
+    /// playlist comes off and its songs stay on the stick in no playlist,
+    /// still rbxport's, so every later sync keeps them too: a Music playlist
+    /// and a rekordbox playlist alike. Turned on, the songs only it named go.
     #[test]
-    fn an_unticked_music_playlist_goes_as_an_unticked_rekordbox_playlist_does() {
+    fn an_unticked_playlist_s_songs_stay_unless_delete_music_not_in_any_playlist_is_on() {
         let dir = tempfile::tempdir().unwrap();
         let (state, location, stick_dir) = export_rig(dir.path(), |_| {});
         let stick = stick_dir.path().to_path_buf();
         let (a, b) = (rbl_db::fixture::playlist_id(0), rbl_db::fixture::playlist_id(1));
-        // Spare (song 7, in no rekordbox playlist here) from Music, and a
-        // rekordbox playlist (songs 0 to 4).
-        music_sync(&state, &location, &stick, std::slice::from_ref(&a), &[0x30], Some(music_read(dir.path(), 1, &[])), &picks());
+        let read = || Some(music_read(dir.path(), 1, &[]));
+        let sync = |playlists: &[String], chosen: &[u64], delete: bool| {
+            music_sync_offered(&state, &location, &stick, playlists, chosen, &[0x11, 0x20, 0x30], read(), &picks(), delete)
+        };
+        // Spare (song 7, in no rekordbox playlist here) from Music, and two
+        // rekordbox playlists.
+        sync(&[a.clone(), b.clone()], &[0x30], false);
         let everything = audio_on(&stick);
-        let (_, dto) = music_sync(&state, &location, &stick, std::slice::from_ref(&a), &[], Some(music_read(dir.path(), 1, &[])), &picks());
+        let (_, dto) = sync(std::slice::from_ref(&a), &[], false);
         assert_eq!(dto.unwrap().removed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["Spare"]);
-        let without_spare = audio_on(&stick);
-        assert_eq!(music_on_stick(&stick), []);
-        assert_eq!(everything.difference(&without_spare).collect::<Vec<_>>(), [&"7.mp3".to_owned()], "only Spare's own song");
-        // The same rule for an unticked rekordbox playlist.
-        music_sync(&state, &location, &stick, &[a.clone(), b], &[], Some(music_read(dir.path(), 1, &[])), &picks());
-        let both = audio_on(&stick);
-        music_sync(&state, &location, &stick, &[a], &[], Some(music_read(dir.path(), 1, &[])), &picks());
-        assert!(audio_on(&stick).len() < both.len());
+        assert_eq!(music_on_stick(&stick), [], "the playlist comes off");
+        assert_eq!(audio_on(&stick), everything, "every song stays, Spare's and b's");
+        // And once more: still there.
+        sync(std::slice::from_ref(&a), &[], false);
+        assert_eq!(audio_on(&stick), everything);
+        // Turned on: the songs no playlist names go.
+        sync(std::slice::from_ref(&a), &[], true);
+        let tidied = audio_on(&stick);
+        assert!(tidied.len() < everything.len());
+        assert!(!tidied.contains("7.mp3"), "Spare's own song");
+        assert_eq!(rbl_export::Manifest::load(&stick).unwrap().loose, Vec::<u64>::new());
     }
 
     /// A Music playlist iCloud hid when the window read Music was never
@@ -5704,7 +5721,7 @@ mod tests {
         };
         let before = held(&stick);
         // The window showed only Spare (Disco hidden) and Spare is ticked.
-        let (_, dto) = music_sync_offered(&state, &location, &stick, &[], &[0x30], &[0x11, 0x30], Some(music_read(dir.path(), 1, &[])), &picks());
+        let (_, dto) = music_sync_offered(&state, &location, &stick, &[], &[0x30], &[0x11, 0x30], Some(music_read(dir.path(), 1, &[])), &picks(), false);
         let dto = dto.unwrap();
         assert_eq!(dto.removed, []);
         assert_eq!(dto.kept.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Disco"]);

@@ -28,7 +28,7 @@ pub struct MusicExport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MusicNode {
     pub pid: u64,
-    /// The written folder it is in; `None` at the top of the stick's iTunes folder.
+    /// The written folder it is in; `None` at the top of the stick.
     pub parent: Option<u64>,
     pub name: String,
     pub folder: bool,

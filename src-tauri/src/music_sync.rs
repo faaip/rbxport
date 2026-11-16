@@ -128,14 +128,14 @@ pub struct OnStick {
     pub count: Option<u32>,
 }
 
-/// The Music playlists (not folders, not the iTunes folder) `manifest`
+/// The Music playlists (not folders) `manifest`
 /// names, in its order.
 pub fn on_stick(manifest: &rbl_export::Manifest) -> Vec<OnStick> {
     manifest
         .playlists
         .iter()
         .filter(|p| !p.folder && !p.device_only)
-        .filter_map(|p| p.music.filter(|pid| *pid != 0).map(|pid| OnStick { pid, name: p.name.clone(), count: p.music_count }))
+        .filter_map(|p| p.music.map(|pid| OnStick { pid, name: p.name.clone(), count: p.music_count }))
         .collect()
 }
 
@@ -162,8 +162,7 @@ pub enum QuestionKind {
     /// Far fewer songs than the stick has: *Sync Anyway* / *Keep the
     /// Stick's Version*.
     Drop,
-    /// One of several gone from Music in one read: *Remove Them* / *Keep
-    /// Them on the Stick*.
+    /// Gone from Music: *Remove* / *Keep on the Stick*.
     Gone,
 }
 
@@ -179,16 +178,14 @@ pub struct Judgement {
 }
 
 /// §6's checks for one stick: the drop rule and a hold against the stick's
-/// counts, and more than one gone at once, each settled by an answer that
+/// counts, and every one gone from Music, each settled by an answer that
 /// still holds. A playlist neither picked nor gone comes off when the
-/// window showed it (unticked), and is kept when it didn't;
-/// exactly one gone comes off; more are kept until answered.
+/// window showed it (unticked), and is kept when it didn't. One gone is
+/// kept until answered, however many went with it: iCloud can drop one
+/// playlist, or bring it back under a new persistent ID, as easily as
+/// several.
 pub fn judge(stick: &[OnStick], read: &MusicRead, answers: &[Answer]) -> Judgement {
     let mut out = Judgement::default();
-    let mut gone: Vec<&OnStick> = Vec::new();
-    // Every one gone in this read, answered or not: a loss that grows while
-    // the person answers is still more than one.
-    let gone_now = stick.iter().filter(|p| !read.pids.contains(&p.pid)).count();
     for p in stick {
         let answer = answers.iter().find(|a| a.pid == p.pid);
         if answer.is_some_and(|a| a.choice == Choice::Keep) || read.unplaced.contains(&p.pid) {
@@ -198,7 +195,8 @@ pub fn judge(stick: &[OnStick], read: &MusicRead, answers: &[Answer]) -> Judgeme
         if !read.pids.contains(&p.pid) {
             // *Remove* stands while it is still gone.
             if !answer.is_some_and(|a| a.choice == Choice::Remove) {
-                gone.push(p);
+                out.keep.insert(p.pid);
+                out.questions.push(Question { pid: p.pid, name: p.name.clone(), kind: QuestionKind::Gone, before: p.count.unwrap_or(0), after: 0, held: false });
             }
             continue;
         }
@@ -221,14 +219,6 @@ pub fn judge(stick: &[OnStick], read: &MusicRead, answers: &[Answer]) -> Judgeme
         }
         out.keep.insert(p.pid);
         out.questions.push(Question { pid: p.pid, name: p.name.clone(), kind: QuestionKind::Drop, before: p.count.unwrap_or(0), after, held });
-    }
-    // One gone is a delete in Music; several at once look like iCloud's
-    // loss of September 2026, and ask about each not answered yet.
-    if gone_now > 1 {
-        for p in gone {
-            out.keep.insert(p.pid);
-            out.questions.push(Question { pid: p.pid, name: p.name.clone(), kind: QuestionKind::Gone, before: p.count.unwrap_or(0), after: 0, held: false });
-        }
     }
     out
 }
@@ -403,10 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn one_gone_comes_off_and_more_ask() {
+    fn every_one_gone_asks_and_is_kept_until_answered() {
         let mut read = read();
         read.pids.remove(&2);
-        assert_eq!(judge(&stick(), &read, &[]), Judgement::default(), "one gone: a delete in Music");
+        let one = judge(&stick(), &read, &[]);
+        assert_eq!(one.keep, BTreeSet::from([2]), "one gone asks too: iCloud can drop or re-create one");
+        assert_eq!(one.questions.iter().map(|q| (q.pid, q.kind)).collect::<Vec<_>>(), [(2, QuestionKind::Gone)]);
+        assert_eq!(judge(&stick(), &read, &[answer(2, Choice::Remove, 0)]), Judgement::default(), "Remove takes it off");
         read.pids.remove(&3);
         let judged = judge(&stick(), &read, &[]);
         assert_eq!(judged.keep, BTreeSet::from([2, 3]));
@@ -414,15 +407,15 @@ mod tests {
         // Remove Them stands while they are still gone.
         assert_eq!(judge(&stick(), &read, &[answer(2, Choice::Remove, 0), answer(3, Choice::Remove, 0)]), Judgement::default());
         assert_eq!(judge(&stick(), &read, &[answer(2, Choice::Keep, 0), answer(3, Choice::Keep, 0)]).keep, BTreeSet::from([2, 3]));
-        // A loss that grows while the person answers: the third gone is
-        // still one of several, and asks.
+        // A loss that grows while the person answers: the third gone asks.
         let mut more = read.clone();
         more.pids.remove(&4);
         let judged = judge(&stick(), &more, &[answer(2, Choice::Remove, 0), answer(3, Choice::Remove, 0)]);
         assert_eq!((judged.keep, judged.questions.len()), (BTreeSet::from([4]), 1));
-        // Back in Music after Remove: written as any other pick.
+        // Back in Music after Remove: written as any other pick; Techno,
+        // still gone, still removed.
         read.pids.insert(2);
-        assert_eq!(judge(&stick(), &read, &[answer(2, Choice::Remove, 0)]), Judgement::default());
+        assert_eq!(judge(&stick(), &read, &[answer(2, Choice::Remove, 0), answer(3, Choice::Remove, 0)]), Judgement::default());
     }
 
     #[test]

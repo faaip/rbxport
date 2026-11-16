@@ -110,6 +110,8 @@ beforeEach(async () => {
   Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
   HTMLDialogElement.prototype.showModal = vi.fn();
   HTMLDialogElement.prototype.close = vi.fn();
+  // Each test opens on no last sync, unless it says otherwise.
+  try { localStorage.removeItem("rbxport.lastSync"); } catch { /* none kept */ }
   cancelExport.mockClear();
   devicesChanged = undefined;
   libraryChanged = undefined;
@@ -1261,6 +1263,7 @@ it("SYNC imports nothing whatever Import is set to bring back, even under Librar
   for (const protectLibrary of [false, true]) {
     importUsb.mockClear();
     syncDevices.mockClear();
+    localStorage.removeItem("rbxport.lastSync");
     await renderWith(ALL_IMPORTS, protectLibrary);
     click(box("Closing"));
     click(box("USB B"));
@@ -1329,4 +1332,22 @@ it("excludes only a stick without enough temporary space, even when the final fi
   click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]')); await settle();
   expect(syncDevices.mock.calls[0]?.[1]).toEqual(["/Volumes/USB B"]);
   expect(status()).toContain("USB A: Not enough temporary space to sync safely");
+});
+
+it("opens on the playlists the last sync was given, with no stick ticked, and Clear selection clears them", async () => {
+  click(box("Closing"));
+  click(box("USB B"));
+  await settle();
+  click(syncButton());
+  await settle();
+  expect(syncDevices).toHaveBeenCalledTimes(1);
+  // A new window, as after a restart: the same playlist ticked, though no
+  // stick is.
+  act(() => root.unmount());
+  root = createRoot(host);
+  await renderWith({});
+  expect(box("Closing")?.checked).toBe(true);
+  expect(box("USB B")?.checked).toBe(false);
+  click([...host.querySelectorAll("button")].find((b) => b.textContent === "Clear selection"));
+  expect(box("Closing")?.checked).toBe(false);
 });

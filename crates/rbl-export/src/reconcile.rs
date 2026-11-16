@@ -13,9 +13,8 @@ pub(crate) const DEVICE_PLAYLIST_ID_BASE: u64 = 1 << 63;
 
 /// Where the ids of Music playlists and folders start (`music-to-usb.md`
 /// §5): below the stick's own (`DEVICE_PLAYLIST_ID_BASE`), above any
-/// library id. `MUSIC_ID_BASE` itself is the stick's "iTunes" folder; the
-/// rest are numbered each export, and only `SourcePlaylist::music` names a
-/// Music node from one sync to the next.
+/// library id, numbered from `MUSIC_ID_BASE + 1` each export; only
+/// `SourcePlaylist::music` names a Music node from one sync to the next.
 pub const MUSIC_ID_BASE: u64 = 1 << 62;
 
 /// Whether `id` is a library playlist's: not a Music node's, not the
@@ -91,8 +90,7 @@ pub fn prepare(
     tracks: &[SourceTrack],
     playlists: &[SourcePlaylist],
     db_id: u64,
-    keep_unlisted: bool,
-    keep_music: Option<&BTreeSet<u64>>,
+    keep: Keep<'_>,
     record: Option<&SyncRecord>,
 ) -> Result<Prepared> {
     // The library's entries, by track key, before any track is tied to the
@@ -129,23 +127,26 @@ pub fn prepare(
     }
     let music_additions = music_stick_edits(before, previous, &playlists, &mut additions, &mut dropped);
     let kept: BTreeSet<u32> = additions.values().flatten().flatten().copied().collect();
-    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, Keep { unlisted: keep_unlisted, music: keep_music }, &kept, &dropped)?;
+    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, keep, &kept, &dropped)?;
     keep_device_additions(&tracks, &mut playlists, &additions)?;
-    if keep_unlisted {
+    if keep.unlisted {
         keep_stick_order(&mut playlists, previous);
     }
     Ok(Prepared { tracks, playlists, device_additions: additions.into_keys().collect(), music_additions })
 }
 
-/// What a sync keeps of the playlists an earlier export put on the stick
-/// that this selection does not name.
+/// What a sync keeps of what an earlier export put on the stick that this
+/// selection does not name.
 #[derive(Clone, Copy)]
-struct Keep<'a> {
-    /// Every one ([`crate::ExportOptions::keep_unlisted`]).
-    unlisted: bool,
+pub(crate) struct Keep<'a> {
+    /// Every playlist ([`crate::ExportOptions::keep_unlisted`]).
+    pub(crate) unlisted: bool,
+    /// Every track, in no playlist if none names it
+    /// ([`crate::ExportOptions::keep_tracks`]).
+    pub(crate) tracks: bool,
     /// Of the Music nodes: these pids, or every one when `None`
     /// ([`crate::ExportOptions::keep_music`]).
-    music: Option<&'a BTreeSet<u64>>,
+    pub(crate) music: Option<&'a BTreeSet<u64>>,
 }
 
 impl Keep<'_> {
@@ -621,12 +622,13 @@ fn retain_device_only(
     // Tracks that arrived through another writer belong to the USB, not to our
     // previous selection. Retain them even when no playlist references them,
     // as rekordbox does: its export only adds and updates the tracks it is
-    // given and never revisits the rest of the device library.
+    // given and never revisits the rest of the device library. With
+    // `keep.tracks`, our own too: an unticked playlist's songs stay.
     needed.extend(
         current
             .tracks
             .iter()
-            .filter(|t| !previously_owned.contains(&t.id))
+            .filter(|t| keep.tracks || !previously_owned.contains(&t.id))
             .map(|t| t.id),
     );
     let mut positions: BTreeMap<u32, usize> = tracks
@@ -679,23 +681,12 @@ fn retain_device_only(
     // in the stick's order), so they never take a library id or the
     // stick's-own shape.
     let selected_music = playlists.iter().filter(|p| p.music.is_some()).map(|p| p.id.saturating_sub(MUSIC_ID_BASE)).max();
-    let mut next_music = selected_music.map_or(1, |n| n + 1);
     let music_ids: BTreeMap<u32, u64> = current
         .playlists
         .iter()
         .filter(|p| retained_ids.contains(&p.id) && kept_music.contains(&p.id))
-        .map(|p| {
-            // The iTunes folder keeps `MUSIC_ID_BASE` when the selection has
-            // no Music node of its own.
-            let itunes = music_owned.get(&p.id).and_then(|m| m.music) == Some(0);
-            let n = if itunes && selected_music.is_none() {
-                0
-            } else {
-                next_music += 1;
-                next_music - 1
-            };
-            (p.id, MUSIC_ID_BASE + n)
-        })
+        .zip(selected_music.map_or(1, |n| n + 1)..)
+        .map(|(p, n)| (p.id, MUSIC_ID_BASE + n))
         .collect();
     let retained_id = |device: u32| {
         music_ids.get(&device).or_else(|| kept_owned.get(&device)).or_else(|| identities.get(&device)).copied().unwrap_or(DEVICE_PLAYLIST_ID_BASE + u64::from(device))
@@ -989,7 +980,7 @@ pub fn all(
     let tracks = sources.into_values().collect();
     let recorded = |id: u32| manifest.and_then(|m| m.playlists.iter().find(|n| n.export_id == id));
     // A Music node keeps its pid and is numbered in its own range, in the
-    // stick's order, so the iTunes folder's tree survives (`music-to-usb.md`
+    // stick's order, so Music's tree survives (`music-to-usb.md`
     // §5). The numbers only link parents: the pid is what names a node.
     let mut music = MUSIC_ID_BASE;
     let ids: BTreeMap<u32, u64> = current

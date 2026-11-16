@@ -64,8 +64,8 @@ pub struct ManifestPlaylist {
     /// playlist that is not the library's, and in older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_entries: Option<Vec<String>>,
-    /// A Music folder or playlist's persistent ID (0 for the stick's
-    /// "iTunes" folder), with `library_id` 0: what names it from one sync
+    /// A Music folder or playlist's persistent ID (0 only in records an
+    /// earlier build wrote, for its "iTunes" folder), with `library_id` 0: what names it from one sync
     /// to the next (`music-to-usb.md` §5). Absent for every other node and
     /// in older records, which read as holding no Music playlists.
     #[serde(default, skip_serializing_if = "Option::is_none")]

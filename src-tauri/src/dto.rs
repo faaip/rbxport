@@ -182,6 +182,10 @@ pub struct LibrarySummaryDto {
     pub track_count: u32,
     pub playlist_count: u32,
     pub read_only: bool,
+    /// `RBXPORT_TEST` is set on the real library, so every write to it is
+    /// refused whether rekordbox runs or not: what adding songs before a
+    /// sync checks before it is offered.
+    pub test_mode: bool,
     pub db_version: Option<i64>,
     /// Milliseconds the library took to open and index; shown in diagnostics.
     pub load_ms: u64,
