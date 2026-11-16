@@ -581,7 +581,7 @@ async function realBackend(): Promise<Backend> {
       await invoke<void>("open_sync_window");
       return true;
     },
-    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll) =>
+    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, music) =>
       invoke<SyncDeviceReport[]>("sync_devices", {
         playlists,
         destinations,
@@ -591,13 +591,15 @@ async function realBackend(): Promise<Backend> {
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
         verifyAll: verifyAll ?? false,
+        music: music ?? null,
       }),
-    estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat) =>
+    estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat, music) =>
       invoke<SyncEstimate[]>("estimate_sync", {
         playlists,
         destinations,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
+        music: music ?? null,
       }),
     validateExportFiles: (playlists) => invoke<MissingExportFile[]>("validate_export_files", { playlists }),
     importUsb: (path, cues, history, settings, ratings) => invoke("import_usb", { path, cues, history, settings, ratings }),
@@ -615,6 +617,7 @@ async function realBackend(): Promise<Backend> {
     explorerRoots: () => invoke<ExplorerRoot[]>("explorer_roots"),
     explorerChildren: (path) => invoke<ExplorerChildren>("explorer_children", { path }),
     itunesLibrary: (reload) => invoke<MusicLibrary>("itunes_library", { reload }),
+    itunesLibraryShown: () => invoke<MusicLibrary | null>("itunes_library_shown"),
     itunesWatch: (on) => invoke<boolean>("itunes_watch", { on }),
     onItunesChanged: (listener) => subscribe<number>("itunes:changed", listener),
     itunesLinkOpen: (legacyTicks) => invoke<MusicLinkState>("itunes_link_open", { legacyTicks: [...legacyTicks] }),

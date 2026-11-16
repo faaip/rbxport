@@ -208,7 +208,7 @@ describe("SyncManager", () => {
     click(box("Closing"));
     click(box("USB B"));
     await settle();
-    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]');
+    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]');
     expect(sync?.disabled).toBe(true);
     expect(sync?.title).toBe("Quit rekordbox to enable synchronization.");
     expect(status()).toContain("Quit rekordbox to enable synchronization.");
@@ -245,7 +245,7 @@ describe("SyncManager", () => {
     click(box("Closing"));
     click(box("USB B"));
     await settle();
-    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]');
+    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]');
     expect(sync?.disabled).toBe(false);
 
     // rekordbox launches after the most recent background check but before
@@ -265,7 +265,7 @@ describe("SyncManager", () => {
     // The selected path disappeared after the last device refresh. SYNC must
     // not pass that stale mount point to either the import or export command.
     listDevices.mockResolvedValueOnce([stick("USB A")]);
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
 
     expect(importUsb).not.toHaveBeenCalled();
@@ -280,7 +280,7 @@ describe("SyncManager", () => {
     click(box("Closing"));
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(validateExportFiles).toHaveBeenCalledWith(["p3"]);
     const dialog = document.body.querySelector("dialog");
@@ -299,7 +299,7 @@ describe("SyncManager", () => {
     click(box("Closing"));
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(document.body.querySelector("dialog")?.textContent).toContain("1 selected track has a missing audio file");
     click([...document.body.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Keep available copies and sync"));
@@ -328,7 +328,7 @@ describe("SyncManager", () => {
     expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A");
     expect(eject?.disabled).toBe(true);
     expect(status()).toBe("Ejecting USB A…");
-    expect(host.querySelector('button[aria-label="SYNC"]')).toHaveProperty("disabled", true);
+    expect(host.querySelector('button[aria-label="Sync to USB"]')).toHaveProperty("disabled", true);
     act(() => finish());
     await settle();
     expect(box("USB A")).toBeNull();
@@ -447,22 +447,23 @@ describe("SyncManager", () => {
     click(box("Sets"));
     click(box("USB A"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
-    expect(syncDevices.mock.calls[0]?.slice(5)).toEqual([true, "mp3", false]);
+    // No Music request while the iTunes section isn't shown: every stick keeps its Music playlists.
+    expect(syncDevices.mock.calls[0]?.slice(5)).toEqual([true, "mp3", false, undefined]);
   });
 
   it("lists the playlists and folders under rekordbox's [Playlists] row, not All Tracks", () => {
     const names = [...host.querySelectorAll('[aria-label="Playlists"] > [role="treeitem"]')].map((row) => row.textContent?.trim());
     expect(names).toEqual(["Playlists", "Sets", "Warm Up", "Main Set", "Peak Time", "Closing"]);
-    expect(host.querySelector('button[aria-label="SYNC"]')).toHaveProperty("disabled", true);
+    expect(host.querySelector('button[aria-label="Sync to USB"]')).toHaveProperty("disabled", true);
   });
 
   it("selects an intelligent playlist and sends it to sync", async () => {
     click(box("Peak Time"));
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(validateExportFiles).toHaveBeenCalledWith(["s1"]);
     expect(syncDevices.mock.calls[0]?.[0]).toEqual(["s1"]);
@@ -473,7 +474,7 @@ describe("SyncManager", () => {
     expect(box("Peak Time")?.checked).toBe(true);
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(syncDevices.mock.calls[0]?.[0]).toEqual(["p1", "p2", "s1"]);
   });
@@ -581,7 +582,7 @@ describe("SyncManager", () => {
     expect(host.querySelector('button[aria-label="Import selected iTunes playlists"]')).toBeNull();
     expect(host.textContent).not.toContain("iTunes");
     expect(itunesDefault).not.toHaveBeenCalled();
-    expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rbxport", "Device"]);
+    expect([...host.querySelectorAll("section")].map((c) => c.getAttribute("aria-label"))).toEqual(["rekordbox", "Device"]);
   });
 
   it("imports only the ticked iTunes playlists and refreshes the library column", async () => {
@@ -673,7 +674,7 @@ describe("SyncManager", () => {
     click(box("USB A"));
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(status()).toContain("The USB ran out of space.");
   });
@@ -685,7 +686,7 @@ describe("SyncManager", () => {
     click(box("Closing"));
     click(box("USB A"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(tell).toHaveBeenCalledTimes(1);
     expect(tell.mock.calls[0]?.[0]).toContain("Move For Me: Could not copy it to the USB: unsupported audio");
@@ -703,7 +704,7 @@ describe("SyncManager", () => {
     click(box("USB B"));
     click(box("Eject after syncing"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     expect(box("Eject after syncing")?.disabled).toBe(true);
     await settle();
     expect(syncDevices.mock.calls[0]?.[4]).toBe(true);
@@ -792,7 +793,7 @@ describe("SyncManager", () => {
     click(box("Playlists"));
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(validateExportFiles).toHaveBeenCalledWith(["p1", "p2", "s1", "p3"]);
     expect(syncDevices.mock.calls[0]?.[0]).toEqual(["p1", "p2", "s1", "p3"]);
@@ -831,7 +832,7 @@ describe("SyncManager", () => {
     expect(host.querySelector('[aria-label="USB A library"]')?.textContent).toContain("Closing");
     expect(host.querySelector('[aria-label="USB B library"]')?.textContent).toContain("No playlists on this device yet.");
     expect(box("Closing")?.checked).toBe(false);
-    expect(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')?.disabled).toBe(true);
+    expect(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]')?.disabled).toBe(true);
   });
 
   it("opens on the first stick with a record from this library, with its selection ticked, as rekordbox does (#178)", async () => {
@@ -887,7 +888,7 @@ describe("SyncManager", () => {
     click(box("USB A"));
     click(box("USB B"));
     await settle();
-    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]');
+    const sync = host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]');
     expect(sync?.disabled).toBe(false);
     click(sync);
     await settle();
@@ -919,7 +920,7 @@ describe("SyncManager", () => {
     click(box("USB A"));
     click(box("USB B"));
     await settle();
-    click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]'));
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     expect(host.querySelector('[aria-label="USB A export report"]')?.textContent).toContain("5 tracks added");
     expect(status()).toContain("USB B: That device is no longer connected.");
@@ -937,7 +938,7 @@ describe("SyncManager", () => {
 
 const importButton = () => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Import")!;
 const importPreferencesButton = () => host.querySelector<HTMLButtonElement>('button[aria-label="Change import preferences"]');
-const syncButton = () => host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]');
+const syncButton = () => host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]');
 const renderWith = async (usbExport: Partial<typeof DEFAULT_PREFERENCES.usbExport>, protectLibrary = false, onOpenPreferences?: (target: UsbExportTarget) => void) => {
   const preferences = {
     ...DEFAULT_PREFERENCES,
@@ -1087,7 +1088,7 @@ it("Change sync preferences beside SYNC opens USB Export at its Sync section", a
 
 it("Import is drawn as SYNC is", async () => {
   await renderWith(ALL_IMPORTS);
-  const sync = host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')!;
+  const sync = host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]')!;
   expect(importButton().className).toBe(sync.className);
 });
 
@@ -1291,7 +1292,7 @@ it("passes the full integrity check set in Preferences to the backend", async ()
   await renderWith({ verifyAllFiles: true });
   click(box("Closing")); click(box("USB B")); await settle();
   expect(box("Verify all files (slower)")).toBeNull();
-  click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')); await settle();
+  click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]')); await settle();
   expect(syncDevices.mock.calls[0]?.[7]).toBe(true);
 });
 
@@ -1306,7 +1307,7 @@ it("excludes only a stick without enough temporary space, even when the final fi
   click(box("Closing")); click(box("USB A")); click(box("USB B")); await settle();
   await act(async () => { await vi.advanceTimersByTimeAsync(250); });
   expect(host.textContent).toContain("Needs 26.0 GB free while syncing");
-  click(host.querySelector<HTMLButtonElement>('button[aria-label="SYNC"]')); await settle();
+  click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]')); await settle();
   expect(syncDevices.mock.calls[0]?.[1]).toEqual(["/Volumes/USB B"]);
   expect(status()).toContain("USB A: Not enough temporary space to sync safely");
 });

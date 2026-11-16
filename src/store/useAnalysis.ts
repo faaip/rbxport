@@ -10,7 +10,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getBackend } from "@/ipc/client";
 import { usePreferences } from "./usePreferences";
 import type { AnalysisResult } from "@/ipc/types";
-import { bpmRangeLimits, type AnalysisPreferences } from "@/lib/preferences";
+import { preferredAnalysis, type AnalysisPreferences } from "@/lib/preferences";
 import {
   cancel as cancelQueue,
   emptyQueue,
@@ -118,7 +118,7 @@ export function useAnalysis(
 
   // The preferred settings, for a track queued without the dialog.
   const preferred = useCallback(
-    (): NonNullable<QueueItem["analysis"]> => ({ mode, bpmGrid: true, key: detectKey, highPrecision: true, ...bpmRangeLimits(bpmRange), firstBeatCue }),
+    (): NonNullable<QueueItem["analysis"]> => preferredAnalysis({ mode, bpmRange, firstBeatCue, detectKey }),
     [mode, firstBeatCue, bpmRange, detectKey],
   );
   const add = useCallback((items: readonly QueueItem[], settings?: QueueItem["analysis"]) => {

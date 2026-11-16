@@ -48,8 +48,8 @@ mod music_link;
 mod music_pending;
 #[allow(dead_code, reason = "the reorder pipeline (plan R4) uses it; until then only its tests do")]
 mod music_reorder;
-#[allow(dead_code, reason = "U1 of music-to-usb.md: the sync takes it up in U2")]
 mod music_export;
+mod music_sync;
 mod device_library;
 mod link;
 mod rx3_link;
@@ -744,6 +744,7 @@ pub fn run() {
             explorer::explorer_roots,
             explorer::explorer_children,
             itunes_link::itunes_library,
+            itunes_link::itunes_library_shown,
             itunes_link::itunes_watch,
             music_link::app::itunes_backup,
             itunes_link::itunes_view_entries,

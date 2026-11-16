@@ -153,6 +153,11 @@ pub fn plan_in(snapshot: &MusicSnapshot, picks: &[u64], library: &rbl_index::Lib
     plan(snapshot, picks, &|path| library.row_for_path(path).and_then(|row| library.ids.get(row as usize).copied()))
 }
 
+/// What the sync path must never name (§2, rule 1), spelled in parts:
+/// `music_link`'s own test allows the sender's name in one file only.
+#[cfg(test)]
+pub(crate) const NO_SEND: [&str; 5] = [concat!("music_", "sender"), "music_link::run", concat!("send_", "change"), "music_firewall", "step_music"];
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test fixtures")]
 mod tests {
@@ -273,9 +278,7 @@ mod tests {
         // A sync reads Music and never writes it (music-to-usb.md §2 rule 1).
         let source = include_str!("music_export.rs");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
-        // Spelled in parts: `music_link`'s own test allows the sender's
-        // name in one file only.
-        for forbidden in [concat!("music_", "sender"), "music_link::run", concat!("send_", "change"), "music_firewall"] {
+        for forbidden in NO_SEND {
             assert!(!code.contains(forbidden), "music_export names {forbidden}");
         }
     }

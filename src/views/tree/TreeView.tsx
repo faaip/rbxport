@@ -26,6 +26,7 @@ import type { TreeExpansion } from "@/lib/session";
 import { useCommands } from "@/store/useCommands";
 import { publishTreeMenuState } from "@/lib/menuBar";
 import { deviceDropPath } from "@/lib/deviceLibrary";
+import { SYNC_PICK_KEY } from "@/lib/musicSync";
 
 /**
  * The drag type a playlist or folder carries its id in while it is picked up,
@@ -812,6 +813,12 @@ export const TreeView = memo(function TreeView({
               if (action === "itunesChoose") onChooseItunesPlaylists?.();
               else if (action === "itunesReload") onReloadItunes?.();
               else if (action === "itunesRename") beginRename(menu.node);
+              else if (action === "itunesSyncToUsb") {
+                // The Sync manager may be a window of its own: it reads the
+                // pick from the storage both windows share.
+                try { localStorage.setItem(SYNC_PICK_KEY, `${menu.node.id}|${Date.now()}`); } catch { /* opens with nothing ticked */ }
+                onOpenSync?.();
+              }
               else onItunesAction?.(action, menu.node);
             }}
             onClose={() => setMenu(null)}

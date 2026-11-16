@@ -23,7 +23,15 @@ import { ArrowLeft, ArrowRight, LoaderCircle, Search, Settings2, X } from "lucid
 
 import { EjectIcon, FolderIcon, ListIcon, SmartListIcon } from "@/components/icons";
 import { getBackend } from "@/ipc/client";
-import type { Device, DeviceSyncState, ExportReport, FormatLayout, ItunesLibrary, MissingExportFile, SyncDeviceReport, SyncEstimate, TreeNode } from "@/ipc/types";
+import type { Device, DeviceSyncState, ExportReport, FormatLayout, ItunesLibrary, MissingExportFile, MusicAnswer, MusicStickReport, MusicSyncRequest, SyncDeviceReport, SyncEstimate, TreeNode } from "@/ipc/types";
+import { importInSlices } from "@/lib/bulkJobs";
+import { ITUNES_AVAILABLE } from "@/lib/itunes";
+import { preferredAnalysis } from "@/lib/preferences";
+import {
+  MUSIC_NOTE_KEY, SYNC_PICK_KEY, filesToAdd, isMusicPlaylist, musicGroup, musicRequest, musicResultLines, questionsOf, recordedPicks, withAnswers,
+  type MusicShown, type StickQuestion,
+} from "@/lib/musicSync";
+import { AddSongsDialog, MusicQuestionsDialog } from "./MusicSyncDialogs";
 import { formatSpace } from "@/lib/devices";
 import { errorMessage } from "@/lib/errorMessage";
 import { detectPlatform } from "@/lib/shortcuts";
@@ -91,13 +99,57 @@ function isExportablePlaylist(node: TreeNode): boolean {
 }
 
 /** Every playlist under `folder`, itself excluded. */
-function playlistsUnder(nodes: readonly TreeNode[], folder: TreeNode, byId: ReadonlyMap<string, TreeNode>): string[] {
+function playlistsUnder(nodes: readonly TreeNode[], folder: TreeNode, byId: ReadonlyMap<string, TreeNode>, isLeaf = isExportablePlaylist): string[] {
   const out: string[] = [];
   for (const id of subtreeIds(nodes, folder)) {
     const node = byId.get(id);
-    if (id !== folder.id && node && isExportablePlaylist(node)) out.push(id);
+    if (id !== folder.id && node && isLeaf(node)) out.push(id);
   }
   return out;
+}
+
+/**
+ * Ticking over one tree: a folder stands for every playlist under it, and
+ * is part-way when some of them are ticked.
+ */
+function ticker(
+  nodes: readonly TreeNode[],
+  byId: ReadonlyMap<string, TreeNode>,
+  ticked: ReadonlySet<string>,
+  setTicked: (update: (current: ReadonlySet<string>) => ReadonlySet<string>) => void,
+  folderKind: TreeNode["kind"],
+  isLeaf: (node: TreeNode) => boolean,
+) {
+  const under = (node: TreeNode) => playlistsUnder(nodes, node, byId, isLeaf);
+  return {
+    state: (node: TreeNode): Tick => {
+      if (node.kind !== folderKind) return ticked.has(node.id) ? "on" : "off";
+      const ids = under(node);
+      const on = ids.filter((id) => ticked.has(id)).length;
+      return ids.length === 0 || on === 0 ? "off" : on === ids.length ? "on" : "some";
+    },
+    set: (node: TreeNode, on: boolean) => {
+      const ids = node.kind === folderKind ? under(node) : [node.id];
+      setTicked((current) => {
+        const next = new Set(current);
+        for (const id of ids) {
+          if (on) next.add(id);
+          else next.delete(id);
+        }
+        return next;
+      });
+    },
+  };
+}
+
+/** What a stick's read says of its Music playlists, to tell one stick's read from another's. */
+function musicRecord(state: DeviceSyncState | undefined): string | null {
+  return state ? JSON.stringify(state.music ?? []) : null;
+}
+
+/** A value from the storage both windows share, or null. */
+function stored(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
 }
 
 /**
@@ -166,6 +218,23 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   // Unknown is locked: do not briefly enable SYNC before the first check.
   const [rekordboxOpen, setRekordboxOpen] = useState<boolean | null>(null);
   const [operation, setOperation] = useState<"sync" | "import" | "eject" | "format" | "itunes" | null>(null);
+  // Music's playlists, read live through the iTunes section, as sync
+  // sources (docs/plans/music-to-usb.md §7). Null while the section is off
+  // or not yet read: then every stick keeps its Music playlists.
+  const [music, setMusic] = useState<MusicShown | null>(null);
+  const [musicTicked, setMusicTicked] = useState<ReadonlySet<string>>(new Set());
+  const [musicCollapsed, setMusicCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const [musicPrompt, setMusicPrompt] = useState<{ questions: StickQuestion[]; resolve: (choices: MusicAnswer["choice"][] | null) => void } | null>(null);
+  const [addPrompt, setAddPrompt] = useState<{ paths: string[]; resolve: (choice: "add" | "without" | null) => void } | null>(null);
+  // The sticks whose own Music playlists have been read and ticked back, by
+  // what that read said: only these are told the picks. Any other (its read
+  // failed or hasn't landed, or another stick now answers at its path)
+  // keeps every Music playlist it has (§2, rule 5).
+  const [musicReady, setMusicReady] = useState<ReadonlyMap<string, string>>(new Map());
+  // Stops adding songs from Music to the Collection before a sync.
+  const adding = useRef<AbortController | null>(null);
+  const [addingSongs, setAddingSongs] = useState(false);
+  const [musicNoteSeen, setMusicNoteSeen] = useState(() => !ITUNES_AVAILABLE || stored(MUSIC_NOTE_KEY) !== null);
   // The iTunes / Music library shown in the left column, its ticks, and which
   // of its folders are closed. Null until the auto-detect answers, or when no
   // shared Library.xml is found and the DJ has not chosen one.
@@ -174,7 +243,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [itunesCollapsed, setItunesCollapsed] = useState<ReadonlySet<string>>(new Set());
   // iTunes and Music.app do not exist on Linux, so there the manager is two
   // columns (rbxport, Device) and never looks for an iTunes library.
-  const showItunes = useMemo(() => !detectPlatform().linux, []);
+  // On the Mac the live link takes its place: Music's playlists are a group
+  // in the rekordbox column, and the XML is File › Import (§1).
+  const showItunes = useMemo(() => !detectPlatform().linux && !ITUNES_AVAILABLE, []);
   const [itunesLoading, setItunesLoading] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
@@ -226,6 +297,26 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const verifyAll = preferences.usbExport.verifyAllFiles;
 
   const nodes = useMemo(() => playlistNodes(tree), [tree]);
+  const musicNodes = useMemo(() => musicGroup(music), [music]);
+  const musicShown = music !== null;
+  const musicById = useMemo(() => new Map(musicNodes.map((n) => [n.id, n] as const)), [musicNodes]);
+  const musicVisible = useMemo(() => visibleNodes(musicNodes, musicCollapsed), [musicNodes, musicCollapsed]);
+  const musicSource = useMemo(() => new Map((music?.library.nodes ?? []).map((n) => [n.id, n] as const)), [music]);
+  // In Music's order, so they land on the stick as Music files them. Kept
+  // by value, so a read of Music that changes no pick re-estimates nothing.
+  const musicPickKey = musicNodes.filter((n) => isMusicPlaylist(n) && musicTicked.has(n.id)).map((n) => n.id).join("\n");
+  const musicPicks = useMemo(() => (musicPickKey === "" ? [] : musicPickKey.split("\n")), [musicPickKey]);
+  // Every playlist Music holds, ticked or not, shown or left out by Choose
+  // Playlists: only these can be unticked. One missing from Music's read
+  // (iCloud hiding it) is neither picked nor offered, so the stick keeps it.
+  const musicOfferedKey = (music?.library.nodes ?? []).filter((n) => n.kind !== "folder").map((n) => n.id).join("\n");
+  const musicOffered = useMemo(() => (musicOfferedKey === "" ? [] : musicOfferedKey.split("\n")), [musicOfferedKey]);
+  /** The request for `destinations`, or none while Music isn't shown. */
+  // Kept by value, so a stick read again with the same record re-estimates nothing.
+  const readyKey = [...musicReady].filter(([path, record]) => !deviceErrors.has(path) && record === musicRecord(states.get(path))).map(([path]) => path).sort().join("\n");
+  const readySticks = useMemo(() => new Set(readyKey === "" ? [] : readyKey.split("\n")), [readyKey]);
+  const musicFor = useCallback((destinations: readonly string[], answers?: ReadonlyMap<string, readonly MusicAnswer[]>): MusicSyncRequest | undefined =>
+    musicShown ? musicRequest(musicPicks, musicOffered, destinations.filter((path) => readySticks.has(path)), answers) : undefined, [musicShown, musicPicks, musicOffered, readySticks]);
   const playlists = useMemo(() => nodes.filter(isExportablePlaylist), [nodes]);
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n] as const)), [nodes]);
   const search = query.trim().toLocaleLowerCase();
@@ -244,7 +335,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   useEffect(() => {
     const ids = nodes.filter((n) => isExportablePlaylist(n) && ticked.has(n.id)).map((n) => n.id);
     const destinations = estimateDevices === "" ? [] : estimateDevices.split("\n");
-    if (ids.length === 0 || destinations.length === 0) {
+    if ((ids.length === 0 && musicPicks.length === 0) || destinations.length === 0) {
       setEstimates(new Map());
       setEstimatesLoading(false);
       return;
@@ -254,17 +345,18 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     let live = true;
     const timer = window.setTimeout(() => {
       void getBackend()
-        .then((backend) => backend.estimateSync(ids, destinations, deleteUnlistedMusic, compatibilityFormat))
+        .then((backend) => backend.estimateSync(ids, destinations, deleteUnlistedMusic, compatibilityFormat, musicFor(destinations)))
         .then((found) => { if (live) { setEstimates(new Map(found.map((e) => [e.path, e] as const))); setEstimatesLoading(false); } })
         .catch(() => { if (live) { setEstimates(new Map(destinations.map(path => [path, { path, copyBytes: 0, freeBytes: 0, reuseBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, unknownSize: true, error: t("Could not calculate space. Refresh the device and try again.") }]))); setEstimatesLoading(false); } });
     }, 200);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [nodes, ticked, estimateDevices, capacityRevision, deleteUnlistedMusic, compatibilityFormat, reported, t]);
-  const playlistCount = selectedCount === 1 ? t("{count} playlist", { count: selectedCount }) : t("{count} playlists", { count: selectedCount });
+  }, [nodes, ticked, musicPicks, musicFor, estimateDevices, capacityRevision, deleteUnlistedMusic, compatibilityFormat, reported, t]);
+  const pickedCount = selectedCount + musicPicks.length;
+  const playlistCount = pickedCount === 1 ? t("{count} playlist", { count: pickedCount }) : t("{count} playlists", { count: pickedCount });
   const deviceCount = tickedDevices.size === 1 ? t("{count} USB device", { count: tickedDevices.size }) : t("{count} USB devices", { count: tickedDevices.size });
   const selectionSummary = t("{playlists} → {devices}", { playlists: playlistCount, devices: deviceCount });
-  const selectionHint = selectedCount === 0 && tickedDevices.size === 0 ? t("Select playlists and a USB device.")
-    : selectedCount === 0 ? t("Select playlists to sync.")
+  const selectionHint = pickedCount === 0 && tickedDevices.size === 0 ? t("Select playlists and a USB device.")
+    : pickedCount === 0 ? t("Select playlists to sync.")
     : tickedDevices.size === 0 ? t("Select a USB device to sync to.")
     : t("Selected playlists will sync to each selected device.");
   const syncHint = rekordboxOpen
@@ -293,6 +385,55 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       clearTimeout(timer);
     };
   }, []);
+
+  // Music's playlists, when the iTunes section is on, as it last read them:
+  // this window never starts a read of Music itself (no permission prompt
+  // from here, and nothing read while the section is off). Again whenever
+  // Music changes.
+  useEffect(() => {
+    if (!ITUNES_AVAILABLE) return;
+    let live = true;
+    let stop: (() => void) | undefined;
+    const read = async () => {
+      try {
+        const backend = await getBackend();
+        const [library, link] = await Promise.all([backend.itunesLibraryShown(), backend.itunesLinkState()]);
+        if (live) setMusic(library ? { library, link } : null);
+      } catch {
+        if (live) setMusic(null);
+      }
+    };
+    void read();
+    void getBackend().then((backend) => {
+      if (live) stop = backend.onItunesChanged(() => void read());
+    });
+    return () => { live = false; stop?.(); };
+  }, []);
+
+  // "Sync to USB…" on the iTunes tree leaves its playlist or folder here.
+  useEffect(() => {
+    if (!ITUNES_AVAILABLE) return;
+    const take = () => {
+      const left = stored(SYNC_PICK_KEY);
+      if (!left) return;
+      const [id = "", at = "0"] = left.split("|");
+      // Left a minute ago or more: from another time, not this window's.
+      if (Date.now() - Number(at) > 60_000) {
+        try { localStorage.removeItem(SYNC_PICK_KEY); } catch { /* ignored either way */ }
+        return;
+      }
+      const node = musicById.get(id);
+      if (!node) return;
+      try { localStorage.removeItem(SYNC_PICK_KEY); } catch { /* ticked once either way */ }
+      const ids = node.kind === "itunesFolder" ? playlistsUnder(musicNodes, node, musicById, isMusicPlaylist) : [node.id];
+      setMusicTicked((current) => new Set([...current, ...ids]));
+    };
+    take();
+    const onStorage = (e: StorageEvent) => { if (e.key === SYNC_PICK_KEY) take(); };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", take);
+    return () => { window.removeEventListener("storage", onStorage); window.removeEventListener("focus", take); };
+  }, [musicNodes, musicById]);
 
   // The same tree the shell fetches, on open and again whenever the library
   // changes, so a playlist made while this is open can be ticked. Its
@@ -427,8 +568,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     });
     // Ticking a stick brings its last selection back: the union across
     // ticked sticks, so a second stick adds to the first's rather than
-    // replacing it. Unticking takes nothing away.
+    // replacing it. Unticking takes nothing away. Its Music playlists come
+    // back too, once Music is read (below).
     if (on) {
+      setMusicReady((current) => { const next = new Map(current); next.delete(path); return next; });
       void readDevice(path, true).catch(e => {
         setDeviceErrors(current => new Map(current).set(path, e instanceof Error ? e.message : "Could not read this USB device."));
       });
@@ -473,32 +616,30 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     if (devices.some((d) => !states.has(d.path) && !deviceErrors.has(d.path))) return;
     setChoosePending(false);
     if (tickedDevices.size > 0) return;
-    const recorded = devices.find((d) => (states.get(d.path)?.selected ?? []).some((p) => byId.has(p.libraryId)));
+    const recorded = devices.find((d) => (states.get(d.path)?.selected ?? []).some((p) => byId.has(p.libraryId)) || (states.get(d.path)?.music ?? []).length > 0);
     const read = recorded ? states.get(recorded.path) : undefined;
     if (!recorded || !read) return;
     setTickedDevices(new Set([recorded.path]));
     restoreSelection(read);
   }, [choosePending, loadingTree, loadingDevices, busy, devices, states, deviceErrors, tickedDevices, byId, restoreSelection]);
 
-  const tickState = useCallback((node: TreeNode): Tick => {
-    if (node.kind !== "folder") return ticked.has(node.id) ? "on" : "off";
-    const under = playlistsUnder(nodes, node, byId);
-    if (under.length === 0) return "off";
-    const on = under.filter((id) => ticked.has(id)).length;
-    return on === 0 ? "off" : on === under.length ? "on" : "some";
-  }, [ticked, nodes, byId]);
+  // A ticked stick gets its Music playlists back once both it and Music are
+  // read: once per ticking, so a later change in Music re-ticks nothing.
+  // Every one its record names is ticked by ID, shown or not: one iCloud
+  // hides now is ticked when it comes back, never shown unticked, and while
+  // hidden it is neither picked nor offered, so the stick keeps it.
+  useEffect(() => {
+    if (!musicShown) return;
+    const fresh = [...tickedDevices].filter((path) => states.has(path) && !deviceErrors.has(path) && musicReady.get(path) !== musicRecord(states.get(path)));
+    if (fresh.length === 0) return;
+    const ids = fresh.flatMap((path) => recordedPicks(states.get(path)?.music));
+    if (ids.length > 0) setMusicTicked((current) => new Set([...current, ...ids]));
+    setMusicReady((current) => new Map([...current, ...fresh.map((path) => [path, musicRecord(states.get(path)) ?? ""] as const)]));
+  }, [musicShown, tickedDevices, states, deviceErrors, musicReady]);
 
-  const tickNode = useCallback((node: TreeNode, on: boolean) => {
-    const ids = node.kind === "folder" ? playlistsUnder(nodes, node, byId) : [node.id];
-    setTicked((current) => {
-      const next = new Set(current);
-      for (const id of ids) {
-        if (on) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, [nodes, byId]);
+  const { state: tickState, set: tickNode } = useMemo(() => ticker(nodes, byId, ticked, setTicked, "folder", isExportablePlaylist), [nodes, byId, ticked]);
+  const { state: musicTickState, set: musicTickNode } = useMemo(
+    () => ticker(musicNodes, musicById, musicTicked, setMusicTicked, "itunesFolder", isMusicPlaylist), [musicNodes, musicById, musicTicked]);
 
   // The iTunes column: the same tree machinery as the rekordbox column, over
   // its own flat list of folders and playlists.
@@ -508,25 +649,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const itunesVisible = useMemo(() => visibleNodes(itunesNodes, itunesCollapsed), [itunesNodes, itunesCollapsed]);
   const itunesSelectedCount = itunesPlaylists.filter((n) => itunesTicked.has(n.id)).length;
 
-  const itunesTickState = useCallback((node: TreeNode): Tick => {
-    if (node.kind !== "folder") return itunesTicked.has(node.id) ? "on" : "off";
-    const under = playlistsUnder(itunesNodes, node, itunesById);
-    if (under.length === 0) return "off";
-    const on = under.filter((id) => itunesTicked.has(id)).length;
-    return on === 0 ? "off" : on === under.length ? "on" : "some";
-  }, [itunesTicked, itunesNodes, itunesById]);
-
-  const itunesTickNode = useCallback((node: TreeNode, on: boolean) => {
-    const ids = node.kind === "folder" ? playlistsUnder(itunesNodes, node, itunesById) : [node.id];
-    setItunesTicked((current) => {
-      const next = new Set(current);
-      for (const id of ids) {
-        if (on) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  }, [itunesNodes, itunesById]);
+  const { state: itunesTickState, set: itunesTickNode } = useMemo(
+    () => ticker(itunesNodes, itunesById, itunesTicked, setItunesTicked, "folder", isExportablePlaylist), [itunesNodes, itunesById, itunesTicked]);
 
   // A library's folders open one level deep, as the rekordbox column's do.
   const seedItunesCollapsed = (tree: readonly TreeNode[]) =>
@@ -615,7 +739,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     })();
   }, [itunes, canImportItunes, itunesNodes, itunesTicked, t]);
 
-  const canSync = rekordboxOpen === false && selectedCount > 0 && tickedDevices.size > 0 && !busy && !loadingDevices;
+  const canSync = rekordboxOpen === false && pickedCount > 0 && tickedDevices.size > 0 && !busy && !loadingDevices;
 
   /** Formatting needs diskutil, so only macOS offers it. */
   const canFormat = useMemo(() => detectPlatform().mac, []);
@@ -671,6 +795,44 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     }
   };
 
+  /**
+   * Adds Music's songs to the Collection and analyses exactly those, whatever
+   * the auto-analysis setting (§4): the same import as Import To Collection,
+   * in the same slices. A song that fails to import or analyse is listed,
+   * not a stop; Stop is, and then nothing is synced.
+   */
+  const addSongs = useCallback(async (paths: readonly string[]): Promise<"stopped" | { problems: string[] }> => {
+    const backend = await getBackend();
+    const stop = new AbortController();
+    adding.current = stop;
+    setAddingSongs(true);
+    try {
+      let imported;
+      try {
+        imported = await importInSlices(paths, (slice) => backend.importPathsSlice(slice), stop.signal, (reached) =>
+          setStatus([t("Adding songs from Music to your Collection… {done} of {count}", { done: reached, count: paths.length })]));
+      } finally {
+        await backend.reloadLibrary().catch(() => undefined);
+      }
+      if (stop.signal.aborted) return "stopped";
+      const problems = imported.skipped.map((path) => t("Not added to your Collection: {path}", { path }));
+      const settings = preferredAnalysis(preferences.analysis);
+      for (const [at, track] of imported.tracks.entries()) {
+        if (stop.signal.aborted) return "stopped";
+        setStatus([t("Analysing songs from Music… {done} of {count}", { done: at + 1, count: imported.tracks.length })]);
+        try {
+          await backend.analyseTrack(track.id, settings.mode, settings);
+        } catch (e) {
+          problems.push(t("Synced without analysis: {track} ({reason})", { track: track.title || track.id, reason: errorMessage(e) }));
+        }
+      }
+      return stop.signal.aborted ? "stopped" : { problems };
+    } finally {
+      adding.current = null;
+      setAddingSongs(false);
+    }
+  }, [preferences.analysis, t]);
+
   const sync = useCallback(() => {
     if (!canSync) return;
     // In tree order, so the playlists land on the stick as they are filed.
@@ -710,23 +872,75 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             return;
           }
         }
+        // Music first (docs/plans/music-to-usb.md §6, §4): the questions
+        // about a big drop or several gone, then the songs to add, then the
+        // estimate again, which the space check uses.
+        let answers = new Map<string, MusicAnswer[]>();
+        let sized: ReadonlyMap<string, SyncEstimate> = estimates;
+        if (musicShown) {
+          const estimateNow = async () => new Map((await backend.estimateSync(playlists, destinations, deleteUnlistedMusic, compatibilityFormat, musicFor(destinations, answers))).map((e) => [e.path, e] as const));
+          const reportsOf = (found: ReadonlyMap<string, SyncEstimate>) => new Map<string, MusicStickReport | undefined>([...found].map(([path, e]) => [path, e.music]));
+          /** Asks what no answer settles: "cancel", or whether anything was asked. */
+          const ask = async (found: ReadonlyMap<string, SyncEstimate>) => {
+            const questions = questionsOf(reportsOf(found), answers);
+            if (questions.length === 0) return "none";
+            const choices = await new Promise<MusicAnswer["choice"][] | null>((resolve) => setMusicPrompt({ questions, resolve }));
+            setMusicPrompt(null);
+            if (!choices) return "cancel";
+            answers = withAnswers(answers, questions.map((q, at) => ({ ...q, choice: choices[at] ?? "keep" })));
+            return "asked";
+          };
+          /** The questions, then the estimate their answers give. */
+          const settle = async (found: ReadonlyMap<string, SyncEstimate>) => {
+            const asked = await ask(found);
+            if (asked === "cancel") return null;
+            return asked === "asked" ? estimateNow() : found;
+          };
+          setStatus([t("Reading Music…")]);
+          const first = await settle(await estimateNow());
+          if (!first) { setStatus([t("Sync cancelled.")]); return; }
+          sized = first;
+          const toAdd = filesToAdd([...sized.values()].map((e) => e.music));
+          if (toAdd.length > 0) {
+            const choice = await new Promise<"add" | "without" | null>((resolve) => setAddPrompt({ paths: toAdd, resolve }));
+            setAddPrompt(null);
+            if (!choice) { setStatus([t("Sync cancelled.")]); return; }
+            if (choice === "add") {
+              const added = await addSongs(toAdd);
+              if (added === "stopped") { setStatus([t("Stopped: nothing was synced. The songs added so far stay in your Collection.")]); return; }
+              // The added songs are the Collection's now: plan again, and ask
+              // only about what wasn't asked before. Never ask to add again.
+              const after = await settle(await estimateNow());
+              if (!after) { setStatus([t("Sync cancelled.")]); return; }
+              sized = after;
+              setStatusDetail(added.problems);
+            }
+          }
+        }
         // SYNC only writes to the sticks; nothing on them comes back into the
         // library unless Import is clicked (#199).
         const ineligible = new Map<string, string>();
         for (const path of destinations) {
-          if (estimates.get(path)?.enoughSpace === false) ineligible.set(path, t("Not enough temporary space to sync safely"));
+          if (sized.get(path)?.enoughSpace === false) ineligible.set(path, t("Not enough temporary space to sync safely"));
         }
         const eligible = destinations.filter(path => !ineligible.has(path));
         if (eligible.length === 0) {
           setStatus([...ineligible].map(([path, message]) => `${nameOf(path)}: ${message}`));
           return;
         }
+        // Each stick is told the picks only if it still holds the record the
+        // window ticked back: one swapped while the questions were open keeps
+        // every Music playlist it has.
+        const stillRead = new Set((await Promise.all(eligible.map(async (path) => {
+          if (!musicShown || !musicReady.has(path)) return null;
+          try { return musicRecord(await backend.deviceSyncState(path)) === musicReady.get(path) ? path : null; } catch { return null; }
+        }))).filter((path) => path !== null));
         stop = backend.onSyncProgress((progress) => {
           if (progress.state === "writing") setStatus([t("Writing to {device}…", { device: nameOf(progress.path) })]);
           if (progress.state === "ejecting") setStatus([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
         });
         const reports: SyncDeviceReport[] = [
-          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll),
+          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, musicFor(eligible.filter((path) => stillRead.has(path)), answers)),
           ...[...ineligible].map(([path, error]) => ({ path, error })),
         ];
         setCompletedReports(new Map(reports.flatMap(r => r.report ? [[r.path, r.report] as const] : [])));
@@ -736,7 +950,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           : r.ejectError ? [`${nameOf(r.path)}: Not ejected: ${r.ejectError}`] : []);
         const hasWarnings = reports.some(r => r.report && ((r.report.warnings?.length ?? 0) + r.report.skipped.length + r.report.failed.length > 0));
         setStatus(outcomes.length > 0 ? outcomes : [hasWarnings ? t("Sync complete with warnings.") : t("Sync complete.")]);
-        setStatusDetail(reports.flatMap(r => [
+        setStatusDetail((before) => [...before, ...reports.flatMap(r => [
+          ...musicResultLines(nameOf(r.path), r.music, t),
           ...(r.report?.skipped ?? []).map(track => `${nameOf(r.path)}: ${t("Missing or unreadable")}: ${track}`),
           ...(r.report?.failed ?? []).map(track => `${nameOf(r.path)}: ${t("Could not be written")}: ${track}`),
           ...(r.report?.warnings ?? []).map(warning => `${nameOf(r.path)}: ${warning.reason === "source-unavailable"
@@ -746,7 +961,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             : warning.reason === "analysis-stale" ? t("{track}: audio changed; reanalyze it before exporting waveforms and cues", { track: warning.title })
             : t("{track}: could not update; existing USB version kept", { track: warning.title })}${warning.detail ? ` · ${warning.detail}` : ""}`),
           ...(r.report && !r.report.verified ? [`${nameOf(r.path)}: ${t("The written library did not read back correctly.")}`] : []),
-        ]));
+        ])]);
         // A track that could not be written does not stop the sync; tell the
         // user which ones were left out and why.
         const failures = reports.flatMap(r => (r.report?.failed ?? []).map(f => `${nameOf(r.path)}: ${f}`));
@@ -770,7 +985,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         setOperation(null);
       }
     })();
-  }, [canSync, nodes, ticked, tickedDevices, estimates, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
+  }, [canSync, nodes, ticked, tickedDevices, estimates, musicShown, musicFor, musicReady, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
 
   /** One line for a cue import: what changed, and what already matched. */
   const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number }) => {
@@ -879,6 +1094,15 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         )}
         Sync Manager
       </header>
+      {!musicNoteSeen ? (
+        <p className={styles.importHint} role="note">
+          {t("iTunes playlists now come straight from Music. Tick them here and they stay up to date on every sync. To import a Library.xml once, use File › Import iTunes Library xml…")}{" "}
+          <button type="button" className={styles.linkButton} onClick={() => {
+            try { localStorage.setItem(MUSIC_NOTE_KEY, "1"); } catch { /* shown again next time */ }
+            setMusicNoteSeen(true);
+          }}>{t("OK")}</button>
+        </p>
+      ) : null}
       <div className={styles.body}>
         {showItunes ? <>
         <section className={styles.column} aria-label="iTunes">
@@ -941,14 +1165,14 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             aria-label="Import selected iTunes playlists"
             aria-busy={operation === "itunes" || undefined}
           >
-            {operation === "itunes" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Importing…</> : <>SYNC <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "itunes" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Importing…</> : <>{t("Import to Collection")} <ArrowRight size={16} aria-hidden="true" /></>}
           </button>
         </div>
         </> : null}
 
-        <section className={styles.column} aria-label="rbxport">
+        <section className={styles.column} aria-label="rekordbox">
           <div className={styles.headingRow}>
-            <div><h2 className={styles.heading}>rbxport</h2><p className={styles.columnNote}>{selectedCount} of {playlists.length} playlists selected</p></div>
+            <div><h2 className={styles.heading}>rekordbox</h2><p className={styles.columnNote}>{selectedCount} of {playlists.length} playlists selected</p></div>
             <button type="button" className={styles.textButton} disabled={busy || selectedCount === 0}
               onClick={() => setTicked(new Set())}>Clear selection</button>
           </div>
@@ -1021,6 +1245,48 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               : treeError ? <p className={styles.empty} role="alert">{treeError}</p>
               : nodes.length === 0 ? <p className={styles.empty}>No playlists yet. Create a playlist in your library to get started.</p>
               : visible.length === 0 ? <p className={styles.empty}>No playlists match “{query.trim()}”.</p> : null}
+            {ITUNES_AVAILABLE ? <>
+              {/* Music's playlists, read live: what Choose Playlists ticks,
+                  tick-only (docs/plans/music-to-usb.md §7). */}
+              <div className={styles.row} role="treeitem" aria-expanded aria-selected={false} style={{ paddingLeft: "8px" }}>
+                <span className={styles.twisty} data-open="" aria-hidden="true" />
+                <span className={styles.rowSelection}>
+                  <FolderIcon className={styles.icon} />
+                  <span className={styles.name}>{t("iTunes (Music)")}</span>
+                </span>
+              </div>
+              {musicVisible.map((node) => {
+                const folder = node.kind === "itunesFolder";
+                const open = !musicCollapsed.has(node.id);
+                const state = musicTickState(node);
+                const source = musicSource.get(node.id);
+                const detail = !folder && source
+                  ? (source.notDownloaded > 0
+                    ? t("{count} songs · {missing} not downloaded", { count: source.count, missing: source.notDownloaded })
+                    : t("{count} songs", { count: source.count }))
+                  : undefined;
+                return (
+                  <div key={node.id} className={styles.row} role="treeitem" aria-expanded={folder ? open : undefined} aria-selected={state === "on"}
+                    style={{ paddingLeft: `${8 + node.depth * 18}px` }}>
+                    <button type="button" className={styles.twisty} data-open={folder && open ? "" : undefined} data-leaf={folder ? undefined : ""}
+                      aria-label={folder ? (open ? `Collapse ${node.name}` : `Expand ${node.name}`) : undefined} tabIndex={folder ? 0 : -1}
+                      onClick={() => folder && setMusicCollapsed((current) => toggle(current, node.id))} />
+                    <label className={styles.rowSelection} title={detail}>
+                      {folder ? <FolderIcon className={styles.icon} /> : node.kind === "itunesSmartPlaylist" ? <SmartListIcon className={styles.icon} /> : <ListIcon className={styles.icon} />}
+                      <span className={styles.name}>{node.name}</span>
+                      {detail ? <span className={styles.columnNote}>{detail}</span> : null}
+                      <TickBox state={state} label={node.name} disabled={busy} onChange={(on) => musicTickNode(node, on)} />
+                    </label>
+                  </div>
+                );
+              })}
+              {musicNodes.length === 0 ? (
+                <p className={styles.empty}>
+                  {t("Show your Music playlists here:")}{" "}
+                  {music ? t("right-click iTunes in the main window and choose Choose Playlists…") : t("turn on View › Layout › Media Browser › iTunes in the main window, then Choose Playlists….")}
+                </p>
+              ) : null}
+            </> : null}
           </div>
         </section>
 
@@ -1033,11 +1299,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             onClick={sync}
             disabled={!canSync}
             title={rekordboxOpen ? "Quit rekordbox to enable synchronization." : undefined}
-            aria-label="SYNC"
+            aria-label={t("Sync to USB")}
             aria-busy={busy || undefined}
             aria-describedby="sync-selection-hint"
           >
-            {operation === "sync" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Syncing…</> : <>SYNC <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "sync" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Syncing…</> : <>{t("Sync to USB")} <ArrowRight size={16} aria-hidden="true" /></>}
           </button>
           <button type="button" className={`${styles.button} ${styles.actionPreferences}`} onClick={() => openUsbExportPreferences("usbExportSync")}
             aria-label={t("Change sync preferences")} title={t("Change sync preferences")}>
@@ -1206,6 +1472,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           </button> : null}
         </div>
         {status.length > 0 ? <span id="sync-selection-hint" hidden>{syncHint}</span> : null}
+        {musicPicks.length > 0 ? <span className={styles.idleStatus}>{t("Reads from Music (as of its last save). Only this stick and your Collection change. Nothing in Music is changed.")}</span> : null}
+        {addingSongs ? <button type="button" className={styles.button} onClick={() => adding.current?.abort()}>{t("Stop")}</button> : null}
         {[...exportJobs.values()].filter(job => isExportActive(job) && canStopExport(job)).length > 1 ? <button type="button" className={styles.button}
           onClick={() => void getBackend().then(backend => Promise.all([...exportJobs.values()].filter(job => isExportActive(job) && canStopExport(job)).map(job => backend.cancelExport(job.path))))
             .catch(() => setStatus([t("Could not stop the export. Try again.")]))}>
@@ -1220,6 +1488,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
 
   const dialogs = <>
     {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} /> : null}
+    {musicPrompt ? <MusicQuestionsDialog questions={musicPrompt.questions}
+      deviceName={(path) => devices.find((d) => d.path === path)?.name ?? path} onChoose={musicPrompt.resolve} /> : null}
+    {addPrompt ? <AddSongsDialog paths={addPrompt.paths} protectedLibrary={preferences.advanced.protectLibrary} onChoose={addPrompt.resolve} /> : null}
     {formatTarget ? <FormatDeviceDialog
       device={formatTarget}
       onFormat={layout => formatDevice(formatTarget, layout)}

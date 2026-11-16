@@ -10,6 +10,20 @@ use std::{
     path::Path,
 };
 pub(crate) const DEVICE_PLAYLIST_ID_BASE: u64 = 1 << 63;
+
+/// Where the ids of Music playlists and folders start (`music-to-usb.md`
+/// §5): below the stick's own (`DEVICE_PLAYLIST_ID_BASE`), above any
+/// library id. `MUSIC_ID_BASE` itself is the stick's "iTunes" folder; the
+/// rest are numbered each export, and only `SourcePlaylist::music` names a
+/// Music node from one sync to the next.
+pub const MUSIC_ID_BASE: u64 = 1 << 62;
+
+/// Whether `id` is a library playlist's: not a Music node's, not the
+/// stick's own.
+#[must_use]
+pub const fn is_library_id(id: u64) -> bool {
+    id != 0 && id < MUSIC_ID_BASE
+}
 fn sql(e: impl std::fmt::Display) -> ExportError {
     ExportError::OneLibrary(e.to_string())
 }
@@ -78,6 +92,7 @@ pub fn prepare(
     playlists: &[SourcePlaylist],
     db_id: u64,
     keep_unlisted: bool,
+    keep_music: Option<&BTreeSet<u64>>,
     record: Option<&SyncRecord>,
 ) -> Result<Prepared> {
     // The library's entries, by track key, before any track is tied to the
@@ -103,22 +118,84 @@ pub fn prepare(
         .max()
         .unwrap_or(0);
     let Some(current) = before.merged_library_above(recorded) else {
-        return Ok(Prepared { tracks, playlists, device_additions: BTreeSet::new() });
+        return Ok(Prepared { tracks, playlists, device_additions: BTreeSet::new(), music_additions: Vec::new() });
     };
     let existing_sources = sources(root, before)?;
     identify_tracks(&mut tracks, before, previous, db_id, &existing_sources);
     identify_playlists(&mut playlists, previous, record, before);
-    let (mut additions, dropped) = device_additions(before, previous, &keys, &playlists);
+    let (mut additions, mut dropped) = device_additions(before, previous, &keys, &playlists);
     if previous.is_none() {
         additions.extend(rekordbox_device_additions(before, record, &tracks, &playlists));
     }
+    let music_additions = music_stick_edits(before, previous, &playlists, &mut additions, &mut dropped);
     let kept: BTreeSet<u32> = additions.values().flatten().flatten().copied().collect();
-    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, keep_unlisted, &kept, &dropped)?;
+    retain_device_only(root, &current, &mut tracks, &mut playlists, before, previous, &existing_sources, record, Keep { unlisted: keep_unlisted, music: keep_music }, &kept, &dropped)?;
     keep_device_additions(&tracks, &mut playlists, &additions)?;
     if keep_unlisted {
         keep_stick_order(&mut playlists, previous);
     }
-    Ok(Prepared { tracks, playlists, device_additions: additions.into_keys().collect() })
+    Ok(Prepared { tracks, playlists, device_additions: additions.into_keys().collect(), music_additions })
+}
+
+/// What a sync keeps of the playlists an earlier export put on the stick
+/// that this selection does not name.
+#[derive(Clone, Copy)]
+struct Keep<'a> {
+    /// Every one ([`crate::ExportOptions::keep_unlisted`]).
+    unlisted: bool,
+    /// Of the Music nodes: these pids, or every one when `None`
+    /// ([`crate::ExportOptions::keep_music`]).
+    music: Option<&'a BTreeSet<u64>>,
+}
+
+impl Keep<'_> {
+    fn music(self, pid: u64) -> bool {
+        self.unlisted || self.music.is_none_or(|keep| keep.contains(&pid))
+    }
+}
+
+/// The selected Music playlists the stick edited since the last sync (a
+/// player added songs to one, or rekordbox's Devices view changed it): each
+/// is written from Music on purpose, so its device id joins `additions`
+/// with nothing of the stick's kept, and the songs the stick added stay on
+/// the stick in no playlist (`dropped`), as a rewritten library playlist
+/// leaves them. Returns each such playlist's name and how many songs the
+/// stick added to it, for the result to list (`music-to-usb.md` §5).
+fn music_stick_edits(
+    before: &Snapshot,
+    previous: Option<&Manifest>,
+    playlists: &[SourcePlaylist],
+    additions: &mut BTreeMap<u32, Option<Vec<u32>>>,
+    dropped: &mut BTreeSet<u32>,
+) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let Some(baseline) = previous.and_then(|m| m.baseline.as_ref()) else { return out };
+    for p in playlists.iter().filter(|p| p.music.is_some() && !p.folder && p.device_id != 0) {
+        let mut edited = false;
+        let mut added: BTreeSet<u32> = BTreeSet::new();
+        for (now, then) in [(&before.legacy, &baseline.legacy), (&before.one, &baseline.one)] {
+            let Some(now) = now.as_ref().and_then(|l| l.playlists.iter().find(|n| n.id == p.device_id)) else { continue };
+            // A library the last sync didn't leave (one the format
+            // conversion added) has nothing to compare: written from Music.
+            let Some(then) = then.as_ref() else {
+                edited = true;
+                continue;
+            };
+            let then = then.playlists.iter().find(|n| n.id == p.device_id);
+            if then.is_none_or(|then| then.tracks != now.tracks || then.name != now.name || then.parent != now.parent) {
+                edited = true;
+                added.extend(now.tracks.iter().filter(|id| then.is_none_or(|then| !then.tracks.contains(id))));
+            }
+        }
+        if edited {
+            additions.insert(p.device_id, None);
+            dropped.extend(&added);
+            if !added.is_empty() {
+                out.push((p.name.clone(), added.len()));
+            }
+        }
+    }
+    out
 }
 
 /// What [`prepare`] makes of a selection.
@@ -132,6 +209,10 @@ pub struct Prepared {
     /// either way on purpose, so the check for device edits a sync would
     /// overwrite leaves them out.
     pub device_additions: BTreeSet<u32>,
+    /// The selected Music playlists the stick added songs to, with how many:
+    /// written from Music, so those songs came off them
+    /// ([`music_stick_edits`]).
+    pub music_additions: Vec<(String, usize)>,
 }
 
 /// The selected playlists whose copy on the stick is the library's, as the
@@ -184,7 +265,7 @@ fn device_additions(
         }
     }
     let keys_by_id: BTreeMap<u32, String> = export_ids.iter().map(|(key, id)| (*id, key.clone())).collect();
-    for p in playlists.iter().filter(|p| !p.folder && !p.device_only && p.device_id != 0 && p.id != 0 && p.id < DEVICE_PLAYLIST_ID_BASE) {
+    for p in playlists.iter().filter(|p| !p.folder && !p.device_only && p.device_id != 0 && is_library_id(p.id)) {
         let Some(recorded) = previous.playlists.iter().find(|m| m.export_id == p.device_id && m.library_id == p.id && !m.device_only && !m.folder) else { continue };
         let Some((stick, at_sync)) = stick_copy(before, baseline, p.device_id) else { continue };
         let library_then: Option<Vec<String>> = recorded.library_entries.clone()
@@ -236,7 +317,7 @@ fn rekordbox_device_additions(
 ) -> BTreeMap<u32, Option<Vec<u32>>> {
     let mut out = BTreeMap::new();
     let Some(record) = record else { return out };
-    for p in playlists.iter().filter(|p| !p.folder && !p.device_only && p.device_id != 0 && p.id != 0 && p.id < DEVICE_PLAYLIST_ID_BASE) {
+    for p in playlists.iter().filter(|p| !p.folder && !p.device_only && p.device_id != 0 && is_library_id(p.id)) {
         let (Some(recorded), Some(changed)) = (record.timestamps.get(&p.id), p.entries_changed_ms) else { continue };
         if recorded.abs_diff(changed) > SAME_CHANGE_MS {
             continue;
@@ -431,14 +512,16 @@ fn identify_playlists(
         if p.device_id != 0 {
             continue;
         }
-        p.device_id = previous
-            .and_then(|m| {
-                m.playlists
-                    .iter()
-                    .find(|old| old.library_id == p.id && p.id != 0 && p.id < DEVICE_PLAYLIST_ID_BASE)
-            })
-            .map(|p| p.export_id)
-            .or_else(|| record.and_then(|r| r.device_ids.get(&p.id).copied()))
+        // A Music node is the stick's by its pid alone, never by the
+        // library's record (`music-to-usb.md` §5).
+        let recorded = match &p.music {
+            Some(music) => previous.and_then(|m| m.playlists.iter().find(|old| old.music == Some(music.pid))).map(|old| old.export_id),
+            None => previous
+                .and_then(|m| m.playlists.iter().find(|old| old.library_id == p.id && is_library_id(p.id)))
+                .map(|p| p.export_id)
+                .or_else(|| record.and_then(|r| r.device_ids.get(&p.id).copied())),
+        };
+        p.device_id = recorded
             .filter(|id| before.legacy.iter().chain(&before.one).any(|library| library.playlists.iter().any(|node| node.id == *id && node.folder == p.folder)))
             .unwrap_or(0);
     }
@@ -468,7 +551,7 @@ fn retain_device_only(
     previous: Option<&Manifest>,
     existing_sources: &BTreeMap<u32, SourceTrack>,
     record: Option<&SyncRecord>,
-    keep_unlisted: bool,
+    keep: Keep<'_>,
     kept: &BTreeSet<u32>,
     dropped: &BTreeSet<u32>,
 ) -> Result<()> {
@@ -483,29 +566,43 @@ fn retain_device_only(
         .map(|p| (p.export_id, p.library_id)).collect();
     // Kept as the library's: owned, with a library id the selection does not
     // already use for another playlist.
-    let kept_owned: BTreeMap<u32, u64> = if keep_unlisted {
+    let kept_owned: BTreeMap<u32, u64> = if keep.unlisted {
         owned
             .iter()
-            .filter(|(_, library)| **library != 0 && !playlists.iter().any(|n| n.id == **library))
+            .filter(|(_, library)| is_library_id(**library) && !playlists.iter().any(|n| n.id == **library))
             .map(|(device, library)| (*device, *library))
             .collect()
     } else {
         BTreeMap::new()
     };
+    // The Music nodes an earlier export put there, by device id: kept as
+    // Music's, owned, when `keep` says so and the selection does not hold
+    // them (`music-to-usb.md` §5, "Kept, still rbxport's"). An ancestor
+    // folder of a kept one is kept the same way, below.
+    let music_owned: BTreeMap<u32, &crate::manifest::ManifestPlaylist> = previous
+        .filter(|m| m.baseline.is_some())
+        .into_iter().flat_map(|m| &m.playlists)
+        .filter(|p| !p.device_only && p.export_id != 0 && p.music.is_some())
+        .map(|p| (p.export_id, p)).collect();
+    let music_selected = |pid: u64| playlists.iter().any(|n| n.music.as_ref().is_some_and(|m| m.pid == pid));
+    let mut kept_music: BTreeSet<u32> = music_owned
+        .iter()
+        .filter(|(_, p)| p.music.is_some_and(|pid| !music_selected(pid) && keep.music(pid)))
+        .map(|(device, _)| *device)
+        .collect();
     let retained: Vec<_> = current
         .playlists
         .iter()
-        .filter(|p| (!owned.contains_key(&p.id) || kept_owned.contains_key(&p.id)) && !playlists.iter().any(|n| n.device_id == p.id))
+        .filter(|p| (!owned.contains_key(&p.id) || kept_owned.contains_key(&p.id) || kept_music.contains(&p.id)) && !playlists.iter().any(|n| n.device_id == p.id))
         .collect();
     // Preserve a known correspondence without granting deletion ownership.
     // This lets a later selection adopt a carried playlist instead of duplicating it.
     let identities: BTreeMap<u32, u64> = record.into_iter().flat_map(|r| &r.device_ids)
         .map(|(master, device)| (*device, *master))
         .chain(previous.into_iter().flat_map(|m| &m.playlists)
-            .filter(|p| p.library_id != 0 && p.library_id < DEVICE_PLAYLIST_ID_BASE)
+            .filter(|p| is_library_id(p.library_id))
             .map(|p| (p.export_id, p.library_id)))
         .filter(|(_, master)| !playlists.iter().any(|p| p.id == *master)).collect();
-    let retained_id = |device: u32| kept_owned.get(&device).or_else(|| identities.get(&device)).copied().unwrap_or(DEVICE_PLAYLIST_ID_BASE + u64::from(device));
     let mut needed: BTreeSet<u32> = retained
         .iter()
         .flat_map(|p| &p.tracks)
@@ -572,8 +669,37 @@ fn retain_device_only(
             .iter()
             .find(|p| p.id == id)
             .ok_or_else(|| ExportError::Conflict("Missing device playlist ancestor".into()))?;
+        // A Music folder above a kept node stays Music's, never the stick's.
+        if music_owned.contains_key(&id) {
+            kept_music.insert(id);
+        }
         parents.push(p.parent);
     }
+    // Kept Music nodes number after the selection's (`MUSIC_ID_BASE + n`,
+    // in the stick's order), so they never take a library id or the
+    // stick's-own shape.
+    let selected_music = playlists.iter().filter(|p| p.music.is_some()).map(|p| p.id.saturating_sub(MUSIC_ID_BASE)).max();
+    let mut next_music = selected_music.map_or(1, |n| n + 1);
+    let music_ids: BTreeMap<u32, u64> = current
+        .playlists
+        .iter()
+        .filter(|p| retained_ids.contains(&p.id) && kept_music.contains(&p.id))
+        .map(|p| {
+            // The iTunes folder keeps `MUSIC_ID_BASE` when the selection has
+            // no Music node of its own.
+            let itunes = music_owned.get(&p.id).and_then(|m| m.music) == Some(0);
+            let n = if itunes && selected_music.is_none() {
+                0
+            } else {
+                next_music += 1;
+                next_music - 1
+            };
+            (p.id, MUSIC_ID_BASE + n)
+        })
+        .collect();
+    let retained_id = |device: u32| {
+        music_ids.get(&device).or_else(|| kept_owned.get(&device)).or_else(|| identities.get(&device)).copied().unwrap_or(DEVICE_PLAYLIST_ID_BASE + u64::from(device))
+    };
     for p in current
         .playlists
         .iter()
@@ -587,10 +713,13 @@ fn retain_device_only(
                 .find(|n| n.device_id == p.parent)
                 .map_or_else(|| retained_id(p.parent), |n| n.id)
         };
+        let music = kept_music.contains(&p.id).then(|| music_owned.get(&p.id)).flatten()
+            .and_then(|m| m.music.map(|pid| crate::MusicSource { pid, count: m.music_count }));
         playlists.push(SourcePlaylist {
             id: retained_id(p.id),
             device_id: p.id,
-            device_only: !kept_owned.contains_key(&p.id),
+            device_only: !kept_owned.contains_key(&p.id) && music.is_none(),
+            music,
             name: p.name.clone(),
             parent_id,
             folder: p.folder,
@@ -858,14 +987,24 @@ pub fn all(
     let positions: BTreeMap<u32, usize> =
         sources.keys().enumerate().map(|(i, id)| (*id, i)).collect();
     let tracks = sources.into_values().collect();
+    let recorded = |id: u32| manifest.and_then(|m| m.playlists.iter().find(|n| n.export_id == id));
+    // A Music node keeps its pid and is numbered in its own range, in the
+    // stick's order, so the iTunes folder's tree survives (`music-to-usb.md`
+    // §5). The numbers only link parents: the pid is what names a node.
+    let mut music = MUSIC_ID_BASE;
     let ids: BTreeMap<u32, u64> = current
         .as_ref()
         .into_iter()
         .flat_map(|l| &l.playlists)
         .map(|p| {
-            let id = manifest
-                .and_then(|m| m.playlists.iter().find(|n| n.export_id == p.id))
-                .map_or(DEVICE_PLAYLIST_ID_BASE + u64::from(p.id), |p| p.library_id);
+            let id = match recorded(p.id) {
+                Some(old) if old.music.is_some() && !old.device_only => {
+                    music += 1;
+                    music - 1
+                }
+                Some(old) => old.library_id,
+                None => DEVICE_PLAYLIST_ID_BASE + u64::from(p.id),
+            };
             (p.id, id)
         })
         .collect();
@@ -874,12 +1013,12 @@ pub fn all(
         .into_iter()
         .flat_map(|l| &l.playlists)
         .map(|p| {
+            let old = recorded(p.id);
             Ok(SourcePlaylist {
                 id: ids[&p.id],
                 device_id: p.id,
-                device_only: manifest
-                    .and_then(|m| m.playlists.iter().find(|n| n.export_id == p.id))
-                    .is_none_or(|p| p.device_only),
+                device_only: old.is_none_or(|p| p.device_only),
+                music: old.filter(|o| !o.device_only).and_then(|o| o.music.map(|pid| crate::MusicSource { pid, count: o.music_count })),
                 parent_id: ids.get(&p.parent).copied().unwrap_or(0),
                 folder: p.folder,
                 name: p.name.clone(),

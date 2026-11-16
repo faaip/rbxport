@@ -203,6 +203,12 @@ export function bpmRangeLimits(range: BpmRange): { minBpm: number; maxBpm: numbe
   return { minBpm, maxBpm };
 }
 
+/** The analysis settings Preferences choose, for a track queued without the dialog. */
+export function preferredAnalysis(analysis: Pick<AnalysisPreferences, "mode" | "bpmRange" | "firstBeatCue" | "detectKey">) {
+  const { mode, bpmRange, firstBeatCue, detectKey } = analysis;
+  return { mode, bpmGrid: true, key: detectKey, highPrecision: true, ...bpmRangeLimits(bpmRange), firstBeatCue };
+}
+
 export interface AnalysisPreferences {
   mode: AnalysisMode;
   concurrentTracks: number;

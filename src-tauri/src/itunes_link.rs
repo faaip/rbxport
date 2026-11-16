@@ -309,6 +309,12 @@ pub(crate) fn latest() -> Option<Arc<MusicSnapshot>> {
     current().map(|(_, snapshot)| snapshot)
 }
 
+/// [`latest`] for a sync's estimate: `None` while the iTunes section is
+/// off, as [`read_for_export`] answers.
+pub(crate) fn latest_for_export() -> Option<Arc<MusicSnapshot>> {
+    ACTIVE.load(Ordering::SeqCst).then(latest).flatten()
+}
+
 /// Judges the newest read, if any, against the link store's saved counts:
 /// when the store opens after a read was taken. In order with `refresh`'s
 /// judging (JUDGING), with SNAPSHOT let go first.
@@ -622,6 +628,17 @@ pub async fn itunes_library(reload: bool) -> AppResult<MusicLibraryDto> {
         ))
     })
     .await
+}
+
+/// The library as the iTunes section last read it, without reading Music:
+/// `None` while the section is off or nothing has been read. The Sync
+/// manager's window asks this, so it never starts a read of Music itself.
+#[tauri::command]
+pub fn itunes_library_shown() -> Option<MusicLibraryDto> {
+    if !ACTIVE.load(Ordering::SeqCst) {
+        return None;
+    }
+    confirmed().map(|(generation, view, _)| library_dto(&view, generation))
 }
 
 /// Changes heard, whether a read is already waiting for them to settle, and

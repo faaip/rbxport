@@ -3781,6 +3781,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       ...(readFlagFromUrl("usbOnlyFixture") ? [{ name: "TEST USB", path: "/Volumes/TEST" }] : []),
     ]),
     itunesLibrary: () => wait({ ...MUSIC_LIBRARY, nodes: MUSIC_LIBRARY.nodes.map((node) => ({ ...node })) }),
+    itunesLibraryShown: () => wait(null),
     itunesWatch: () => wait(true),
     onItunesChanged: () => () => undefined,
     itunesLinkOpen: (legacyTicks) => {

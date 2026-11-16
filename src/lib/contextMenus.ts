@@ -429,7 +429,8 @@ export type ItunesTreeAction =
   | "itunesChoose" | "itunesReload"
   | "itunesNewPlaylist" | "itunesNewFolder" | "itunesRename" | "itunesDelete"
   | `itunesMoveTo:${string}`
-  | "itunesShowLog" | "itunesPause" | "itunesResume" | "itunesCheck";
+  | "itunesShowLog" | "itunesPause" | "itunesResume" | "itunesCheck"
+  | "itunesSyncToUsb";
 
 /** What the iTunes menus offer: edits only while the link checks them (shadow mode). */
 export interface ItunesMenuOptions {
@@ -477,11 +478,15 @@ export function itunesTreeMenu(
     }
     return rows;
   }
-  if (!editing) return [];
+  // Reading Music onto a stick needs no editing (docs/plans/music-to-usb.md §7).
+  const sync: MenuRow<ItunesTreeAction>[] = [{ label: "Sync to USB…", action: "itunesSyncToUsb" }];
+  if (!editing) return sync;
   // Music fills a smart playlist by its rules: say so rather than show nothing.
-  if (kind === "itunesSmartPlaylist") return [{ label: "Smart playlists are filled by Music and can't be edited here", action: null }];
+  if (kind === "itunesSmartPlaylist") return [...sync, SEPARATOR, { label: "Smart playlists are filled by Music and can't be edited here", action: null }];
   if (kind === "itunesFolder") {
     return [
+      ...sync,
+      SEPARATOR,
       ...create,
       SEPARATOR,
       { label: "Rename", action: "itunesRename" },
@@ -489,6 +494,8 @@ export function itunesTreeMenu(
     ];
   }
   return [
+    ...sync,
+    SEPARATOR,
     { label: "Rename", action: "itunesRename" },
     {
       label: "Move To Folder",

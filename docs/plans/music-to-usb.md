@@ -27,8 +27,10 @@ the live link). It also uses §8a item 22 (USB export identity) and §8b R9
   shrink, the sync asks about that playlist: *Sync Anyway* / *Keep the Stick's
   Version*. A playlist that grew syncs without a question.
 - **Unticked or gone from Music:** like rekordbox's Sync Manager, it comes off
-  the stick on the next sync. Its audio stays unless "Delete music not in any
-  playlist" is on.
+  the stick on the next sync, with the song files only it put there, exactly
+  as an unticked rekordbox playlist does in rbxport today ("Delete music not
+  in any playlist" is about Export Track's loose songs; found in U2's review,
+  see the as-built note).
 - **The XML route on the Mac** leaves the Sync manager and becomes File ›
   Import › iTunes Library XML…. On Windows it stays where it is: the live link
   is Mac-only (`ITUNES_AVAILABLE`, `src/lib/itunes.ts`).
@@ -225,8 +227,8 @@ dropped).
 
 **What comes off.** A SYNC makes the stick hold exactly the ticked set plus
 its `keep` list (`keep_unlisted = false`, as today). A Music playlist the
-person unticked, or one a successful read shows gone, comes off; its audio
-follows "Delete music not in any playlist".
+person unticked, or one a successful read shows gone, comes off with the
+song files only it put there, as an unticked rekordbox playlist does (§1).
 
 **The iTunes folder** is one folder named "iTunes" at the stick's root,
 after the library's playlists (Music nodes sort after the tree,
@@ -353,7 +355,7 @@ U2 and U3 can be one batch, as the reorder batches were.
   own identity across two syncs; a rekordbox folder named "iTunes" too;
 - playlists3.sync names no Music node;
 - an unticked Music playlist comes off; one a successful read shows gone
-  comes off; its audio stays unless the cleanup option is on;
+  comes off; its own song files go as an unticked rekordbox playlist's do;
 - the link off, a failed read, and a Windows-like sync with no Music picks
   each keep every Music playlist as the stick has it, owned (a later SYNC
   with it unticked still takes it off);
@@ -396,7 +398,13 @@ U2 and U3 can be one batch, as the reorder batches were.
    "HOUSE"s, the order, grids on the newly added songs.
 3. Remove a song in Music, sync: it comes off. Untick a playlist, sync: it
    comes off. Turn the iTunes section off, sync: the Music playlists stay.
-4. Then the real sticks.
+4. **The stick check (the user, 2026-11-16):** sync the spare stick, plug
+   it into the Mac, and have Claude read it, read-only: both databases'
+   trees (the iTunes folder, both "HOUSE"s, Music's order and copies), the
+   manifest's `music` pids and `music_count`s, the files each playlist
+   names, and `playlists3.sync` naming no Music node. Only then the next
+   step.
+5. Then the real sticks.
 
 ## 10. Review log
 
@@ -448,3 +456,74 @@ U2 and U3 can be one batch, as the reorder batches were.
   after the read). A parent that isn't a folder counts as the top; a pick
   under a parent loop is left out but stays in `pids` (U2 must not read it
   as a drop). Not-downloaded entries are by persistent ID (titles in U4).
+- **U2–U4 as built** (one batch, review below). The exporter: `MUSIC_ID_BASE`
+  and `is_library_id` (`reconcile.rs`), `SourcePlaylist.music:
+  Option<MusicSource { pid, count }>`, `ManifestPlaylist.music` and
+  `music_count` (a written node records its entries; a kept one its count
+  from before), `ExportOptions.keep_music` (`None` keeps every Music node),
+  `identify_playlists` and `playlist_ids` by pid, kept Music nodes and their
+  ancestor folders owned and numbered after the selection's, `reconcile::all`
+  keeping pids. A selected Music playlist the stick edited is written from
+  Music, and the songs a player added stay on the stick in no playlist and
+  are listed (`ExportReport::music_stick_additions`). The judgement is
+  `src-tauri/src/music_sync.rs` (`judge`, pure); the selection is
+  `ExportSelection::for_sync` with `MusicSide` (not asked, unreadable, read),
+  and `for_stick` applies each stick's instruction before its early return,
+  takes kept pids out with the tracks only they name (`without_music`), and
+  extends the loose tracks instead of rebuilding (`add_loose`). The estimate
+  plans from the newest read (`latest_for_export`); a sync reads Music again.
+  The window: an "iTunes (Music)" group under the rekordbox tree on the Mac
+  (read through the link state first, so a section that is off is never
+  asked to read Music), the questions sheet and the add sheet
+  (`MusicSyncDialogs.tsx`), adding and analysing in the Sync manager itself
+  with Stop, "Sync to USB…" on the iTunes tree handing its pick over through
+  the storage both windows share, the XML column on Windows only. Not done:
+  not-downloaded songs are counted, not named (the read has no titles).
+- **U2–U4 review round 1: CHANGES NEEDED, fixed.** A written node records
+  the shown count (B1); Music is judged from the stick's manifest whatever
+  rekordbox library last wrote it, as the exporter keeps or takes off by it
+  (B2); the window tells the picks only to a stick whose own Music playlists
+  were read and ticked back, the rest keep theirs (B3); tests added for two
+  sticks' own answers, the kept version's files, unticked songs, in-place
+  adds, and the window's questions, adding, Library Protection and Stop
+  (B4). NITs: `KeepAll` with a read keeps every Music node as the stick has
+  it; the Sync window reads only `itunes_library_shown` (never starts a read
+  of Music); every gone pid counts for "more than one"; an empty read is
+  unreadable; a stale "Sync to USB…" pick expires after a minute; a stick
+  with only Music playlists is ticked on open. Found while testing: an
+  unticked playlist takes the songs only it put there off the stick even
+  with "Delete music not in any playlist" off, for rekordbox playlists as
+  for Music (§1 corrected; the user decides whether that should change).
+  The Fake Music "no change event" test is not possible on the sync path,
+  which holds no Music handle at all: the structural test covers every sync
+  function instead.
+- **U2–U4 review round 2: CHANGES NEEDED, fixed.** Round 1's four fixes
+  confirmed. R2-B1: a stick counted as read stayed so after another stick
+  took its path (eject, pull, format, a same-named stick), and could be told
+  the old picks; now a stick is read only while its record says what was
+  read (`musicReady` keyed by the read's Music list), tested. NITs: §5 and
+  §8 now say what §1 says about song files; comments on `KeepAll` and on
+  `reconcile::all`'s numbering.
+- **U2–U4 review round 3: CHANGES NEEDED, fixed** (round 4 asked for by the
+  user). R3-B1: a recorded Music playlist iCloud hid when the window read
+  Music was never ticked back, so if it came back before the sync it showed
+  unticked and came off unasked. Now the window ticks a stick's recorded
+  playlists by persistent ID whether Music shows them or not
+  (`recordedPicks`, `musicNodeId`), and the request carries `offered`, every
+  playlist in the window's read of Music (shown or left out by Choose
+  Playlists, so unticking there still takes one off, as §7 says): `judge` takes a playlist not picked for
+  unticked only when it was offered, and keeps any other as the stick has it
+  (an older request without the list unticks nothing). NIT fixed: just
+  before writing, each stick's record is read again, and one that changed
+  since it was ticked back is told nothing (`KeepAll`). NIT left: a
+  different stick with the very same Music record at the same path counts as
+  read; its record names the same playlists, so the picks mean the same.
+  Tested in `music_sync.rs`, `commands.rs`
+  (`a_music_playlist_the_window_did_not_show_stays_on_the_stick`) and the
+  window (hidden on open, back ticked; swapped while the questions are open).
+- **U2–U4 review round 4: GREENLIGHT.** NIT 1 fixed: `offered` was the
+  shown rows only, so a playlist unticked in Choose Playlists never came
+  off; it is now every playlist in the read (iCloud's hidden ones are not in
+  it), tested. NITs left: exactly one playlist gone from both reads comes
+  off unasked (§6 decision 3, for the user to confirm); a hidden playlist's
+  tick stays for the session (the safe side); the same-record stick.

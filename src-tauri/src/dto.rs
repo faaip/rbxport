@@ -493,6 +493,9 @@ pub struct ExportReportDto {
     pub failed: Vec<String>,
     /// Whether the export read back correctly with the independent parser.
     pub verified: bool,
+    /// Songs a player added on the stick to a Music playlist, which the
+    /// sync wrote from Music (`music-to-usb.md` §5).
+    pub music_stick_additions: Vec<crate::music_sync::MusicStickAdditionDto>,
 }
 
 /// What one destination got out of a sync: its report, or why it got none.
@@ -524,6 +527,10 @@ pub struct SyncEstimateDto {
     pub tracks_missing: usize,
     /// Some copied tracks would be converted, so their size is a guess.
     pub approximate: bool,
+    /// What syncing would do with Music on this stick: its questions, the
+    /// songs to add, what is written, kept and taken off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<crate::music_sync::MusicStickDto>,
 }
 
 /// A stick that fails must not stop the others, so the outcome is per stick
@@ -540,6 +547,9 @@ pub struct SyncDeviceReportDto {
     pub ejected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eject_error: Option<String>,
+    /// What the sync did with Music on this stick, when it was asked to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<crate::music_sync::MusicStickDto>,
 }
 
 /// A selected track whose source audio cannot be read before USB export.
@@ -574,6 +584,8 @@ pub struct DeviceSyncStateDto {
     /// The stick's sync record asks to be synced again when it is plugged
     /// in, and the record is this library's.
     pub automatic: bool,
+    /// The Music playlists our last sync put on it, by persistent ID.
+    pub music: Vec<crate::music_sync::MusicNamedDto>,
 }
 
 /// One step of a sync, as the `sync:progress` event carries it.

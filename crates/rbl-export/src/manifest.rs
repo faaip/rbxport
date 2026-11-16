@@ -64,6 +64,17 @@ pub struct ManifestPlaylist {
     /// playlist that is not the library's, and in older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_entries: Option<Vec<String>>,
+    /// A Music folder or playlist's persistent ID (0 for the stick's
+    /// "iTunes" folder), with `library_id` 0: what names it from one sync
+    /// to the next (`music-to-usb.md` §5). Absent for every other node and
+    /// in older records, which read as holding no Music playlists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<u64>,
+    /// A Music playlist's songs as this sync left it: what the next sync
+    /// judges a drop against (§6). A node kept as the stick had it carries
+    /// the count from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music_count: Option<u32>,
 }
 
 /// One track as it was left on the stick.
@@ -251,7 +262,7 @@ mod tests {
                 preserved: Some(false),
                 copy_stamp: Some((1234, 1_789_000_000_000_000_000)),
             }],
-            playlists: vec![ManifestPlaylist { device_only: false, export_id: 1, folder: false, library_id: 9, name: "Set".to_owned(), library_entries: Some(vec!["#42".to_owned()]) }],
+            playlists: vec![ManifestPlaylist { device_only: false, export_id: 1, folder: false, library_id: 9, name: "Set".to_owned(), library_entries: Some(vec!["#42".to_owned()]), music: None, music_count: None }],
             loose: vec![42],
         };
         manifest.save(dir.path()).unwrap();

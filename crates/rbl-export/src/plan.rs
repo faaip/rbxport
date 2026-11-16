@@ -17,6 +17,8 @@ pub struct SyncPlan {
     /// The selected playlists edited on the stick that this sync writes on
     /// purpose; see [`crate::reconcile::Prepared::device_additions`].
     pub device_additions: std::collections::BTreeSet<u32>,
+    /// See [`crate::reconcile::Prepared::music_additions`].
+    pub music_additions: Vec<(String, usize)>,
 }
 
 pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePlaylist], tags: &[SourceMyTag], options: &ExportOptions<'_>) -> Result<SyncPlan> {
@@ -36,7 +38,7 @@ pub fn preview(destination: &Path, tracks: &[SourceTrack], playlists: &[SourcePl
             estimate: crate::estimate::Estimate { tracks_kept: manifest.tracks.len(), reuse_bytes: manifest.tracks.iter().map(|t| t.copy_stamp.map_or(t.size, |s| s.0)).sum(), ..Default::default() },
             database_bytes: 0, asset_bytes: 0, peak_bytes: 0, net_additional_bytes: 0,
             approximate: false, unknown_size: false, kept_existing: manifest.generation.as_ref().map_or(0, |g| g.kept_existing),
-            device_additions: std::collections::BTreeSet::new() });
+            device_additions: std::collections::BTreeSet::new(), music_additions: Vec::new() });
     }
     let mut before = previous.as_ref().filter(|m| m.generation.as_ref().is_some_and(|g| g.databases == signatures))
         .and_then(|m| m.baseline.clone()).map_or_else(|| Snapshot::read(destination), Ok)?;
@@ -56,7 +58,7 @@ pub(crate) fn from_baseline(destination: &Path, before: &Snapshot, previous: Opt
 fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Manifest>, tracks: &[SourceTrack], playlists: &[SourcePlaylist], options: &ExportOptions<'_>, record: Option<&crate::sync_record::SyncRecord>, unit: u64) -> Result<SyncPlan> {
     let on_disk = |bytes: u64| allocation(bytes, unit);
     let db_id = options.db_id_override.unwrap_or_else(|| options.sync.map_or(0, |s| s.db_id));
-    let crate::reconcile::Prepared { tracks, playlists, device_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, record)?;
+    let crate::reconcile::Prepared { tracks, playlists, device_additions, music_additions } = crate::reconcile::prepare(destination, before, previous, tracks, playlists, db_id, options.keep_unlisted, options.keep_music, record)?;
     let estimate = crate::estimate::estimate_inspected(destination, db_id, &tracks, false, options.compatibility, Some(before), options.cache, unit);
     let trusted = incremental::trusted_paths(destination, previous)?;
     let recorded: std::collections::HashMap<_, _> = previous.into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
@@ -158,7 +160,7 @@ fn from_baseline_in(destination: &Path, before: &Snapshot, previous: Option<&Man
     });
     let unknown_size = uncertain_revisions || estimate.uncertain_adoption_bytes > 0 || (options.compatibility.is_some() && tracks.iter().any(|t| t.duration_sec == 0 && !t.device.as_ref().is_some_and(|d| d.preserve)));
     Ok(SyncPlan { tracks, playlists, approximate: true, estimate, database_bytes, asset_bytes, peak_bytes,
-        net_additional_bytes: i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX }), unknown_size, kept_existing, device_additions })
+        net_additional_bytes: i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX }), unknown_size, kept_existing, device_additions, music_additions })
 }
 
 /// The files a sync writes whatever it copies: the three databases, the two

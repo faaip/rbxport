@@ -3615,7 +3615,7 @@ pub const EXPECT_FOR: Duration = Duration::from_secs(120);
 
 /// Whether going from `before` to `after` entries is a shrink to alert on:
 /// more than max(20, 10 %), or more than half of a playlist of 4 or more.
-fn shrank(before: u64, after: u64) -> bool {
+pub(crate) fn shrank(before: u64, after: u64) -> bool {
     let lost = before.saturating_sub(after);
     lost > (before / 10).max(20) || (before >= 4 && lost * 2 > before)
 }
@@ -4444,6 +4444,13 @@ pub mod app {
 
     fn parse_ticks(ticks: &[String]) -> Vec<u64> {
         ticks.iter().filter_map(|t| parse_node_id(t)).collect()
+    }
+
+    /// The playlists held after a shrink alert: a sync asks about each
+    /// before it writes one to a stick (`music-to-usb.md` §6). Empty while
+    /// the link is not open.
+    pub(crate) fn shrink_held() -> std::collections::HashSet<u64> {
+        LINK.lock().as_ref().map(|(_, store)| store.holds.iter().filter(|h| h.shrank_from.is_some()).map(|h| h.id).collect()).unwrap_or_default()
     }
 
     /// The ticked set, for a read of Music that has just been taken: the

@@ -1004,6 +1004,8 @@ export interface Backend {
     destinations: string[],
     deleteUnlistedMusic?: boolean,
     compatibilityFormat?: "wav" | "aiff" | "mp3",
+    /** The Music side, as `syncDevices` takes it; planned from the newest read of Music. */
+    music?: MusicSyncRequest,
   ): Promise<SyncEstimate[]>;
 
   /**
@@ -1028,6 +1030,12 @@ export interface Backend {
     compatibilityFormat?: "wav" | "aiff" | "mp3",
     /** Read every exported asset instead of trusting unchanged receipts. */
     verifyAll?: boolean,
+    /**
+     * The Music playlists ticked for the sync and each stick's instruction
+     * (docs/plans/music-to-usb.md §5). Absent: every stick keeps its Music
+     * playlists as they are.
+     */
+    music?: MusicSyncRequest,
   ): Promise<SyncDeviceReport[]>;
 
   /** Missing source audio in the exact playlists selected for USB export. */
@@ -1113,6 +1121,8 @@ export interface Backend {
    * turned on. Read-only.
    */
   itunesLibrary(reload: boolean): Promise<MusicLibrary>;
+  /** The library as the iTunes section last read it, without reading Music; null while the section is off. */
+  itunesLibraryShown(): Promise<MusicLibrary | null>;
   /**
    * Starts or stops listening for changes made in Music. Resolves to whether
    * Music's change notification is heard (macOS 13+); without it the window
@@ -1616,6 +1626,64 @@ export interface SyncDeviceReport {
   path: string;
   report?: ExportReport;
   error?: string;
+  /** What the sync did with Music on this stick, when it was asked to. */
+  music?: MusicStickReport;
+}
+
+/** What one stick does with its Music playlists (docs/plans/music-to-usb.md §5). */
+export type MusicOnStick =
+  /** The window showed Music: what is not picked comes off, after the checks and these answers. */
+  | { kind: "picks"; answers: MusicAnswer[] }
+  /** The window couldn't show Music: every Music playlist on the stick stays. */
+  | { kind: "keepAll" };
+
+/** What the person chose for one Music playlist on one stick, and Music's count the question showed. */
+export interface MusicAnswer {
+  /** Persistent ID in hex. */
+  pid: string;
+  choice: "keep" | "syncAnyway" | "remove";
+  after: number;
+}
+
+/** The Music side of a sync. */
+export interface MusicSyncRequest {
+  /** Ticked Music playlists, as node ids (`music:…`). */
+  picks: string[];
+  /**
+   * Every playlist in the window's read of Music, ticked or not, as node ids:
+   * only these can be unticked. One missing from it stays as the stick has it.
+   */
+  offered: string[];
+  /** Each stick's instruction, by mount point. A stick without one keeps every Music playlist. */
+  sticks: Record<string, MusicOnStick>;
+}
+
+/** A question about one Music playlist on one stick, before anything is written. */
+export interface MusicQuestion {
+  pid: string;
+  name: string;
+  /** `drop`: far fewer songs than the stick has. `gone`: one of several gone from Music in one read. */
+  kind: "drop" | "gone";
+  /** Songs the stick got at its last sync. */
+  before: number;
+  /** Music's count now. */
+  after: number;
+  /** rbxport holds it after a shrink alert. */
+  held: boolean;
+}
+
+/** What a sync did, or would do, with Music on one stick. */
+export interface MusicStickReport {
+  /** Music couldn't be read: every Music playlist on the stick was kept as it was. */
+  unreadable: boolean;
+  /** Before a sync, what to ask; after one, what it kept for want of an answer. */
+  questions: MusicQuestion[];
+  /** Files no Collection track has, for the playlists written to this stick. */
+  toAdd: string[];
+  playlists: { pid: string; name: string; songs: number; notDownloaded: string[]; notAdded: string[] }[];
+  kept: { pid: string; name: string }[];
+  removed: { pid: string; name: string }[];
+  stickAdditions: { name: string; songs: number }[];
 }
 
 export interface MissingExportFile {
@@ -1655,6 +1723,8 @@ export interface SyncEstimate {
   tracksMissing: number;
   /** Some copied tracks would be converted, so their size is a guess. */
   approximate: boolean;
+  /** What syncing would do with Music on this stick, when it was asked. */
+  music?: MusicStickReport;
 }
 
 /** What a stick was last synced with, and what it holds now. */
@@ -1669,6 +1739,8 @@ export interface DeviceSyncState {
    * record's Automatic synchronization, and the record is this library's.
    */
   automatic: boolean;
+  /** The Music playlists our last sync put on it, by persistent ID (hex). */
+  music?: { pid: string; name: string }[];
 }
 
 /** One step of a sync: a stick being written, then done or failed. */

@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub use manifest::{track_key, Manifest, ManifestPlaylist, ManifestTrack};
+pub use reconcile::{is_library_id, MUSIC_ID_BASE};
 pub use sync_record::{SyncNode, SyncRecord, SyncSource};
 
 use rbl_pdb::build::FileBuilder;
@@ -198,6 +199,22 @@ pub struct SourcePlaylist {
     /// stick rekordbox synced, it tells whether the library's playlist
     /// changed since (#471). `None` when not known.
     pub entries_changed_ms: Option<u64>,
+    /// A Music folder or playlist's (`music-to-usb.md` §5): its id is then
+    /// in [`MUSIC_ID_BASE`]'s range, numbered for this export, and only this
+    /// names it from one sync to the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music: Option<MusicSource>,
+}
+
+/// Which Music node a [`SourcePlaylist`] is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MusicSource {
+    /// Music's persistent ID; 0 for the stick's "iTunes" folder.
+    pub pid: u64,
+    /// The count the next sync judges a drop against (§6): for a node kept
+    /// as the stick has it, what its manifest recorded. `None` for a node
+    /// written now, which records its entries.
+    pub count: Option<u32>,
 }
 
 /// Where an export has got to, reported after each track.
@@ -266,6 +283,9 @@ pub struct ExportReport {
     pub playlists_removed: usize,
     /// Whether `exportLibrary.db` was written.
     pub one_library: bool,
+    /// The Music playlists the stick had added songs to, written from Music
+    /// so those songs came off them, with how many (`music-to-usb.md` §5).
+    pub music_stick_additions: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -765,7 +785,11 @@ fn playlist_ids(playlists: &[SourcePlaylist], previous: Option<&Manifest>) -> Re
     let mut keys = BTreeSet::new();
     for (position, p) in playlists.iter().enumerate() {
         if p.id != 0 && !keys.insert(p.id) { return Err(ExportError::Conflict("Duplicate source playlist ID".into())); }
-        let known = previous.and_then(|m| m.playlists.iter().enumerate().find(|(_, old)| if p.id != 0 { p.id == old.library_id } else { p.name == old.name && p.folder == old.folder })).map(|(i, old)| if old.export_id == 0 { u32::try_from(i + 1).unwrap_or(0) } else { old.export_id });
+        let known = previous.and_then(|m| m.playlists.iter().enumerate().find(|(_, old)| match &p.music {
+            Some(music) => old.music == Some(music.pid),
+            None if p.id != 0 => p.id == old.library_id && old.music.is_none(),
+            None => p.name == old.name && p.folder == old.folder && old.music.is_none(),
+        })).map(|(i, old)| if old.export_id == 0 { u32::try_from(i + 1).unwrap_or(0) } else { old.export_id });
         let id = (p.device_id != 0).then_some(p.device_id).or(known).unwrap_or_else(|| {
             let mut id = u32::try_from(position + 1).unwrap_or(1);
             while used.contains(&id) { id = id.saturating_add(1); }
@@ -1048,6 +1072,11 @@ impl CompatibilityFormat {
 
 #[derive(Default)]
 pub struct ExportOptions<'a> {
+    /// Of the Music nodes an earlier export put on the stick that this
+    /// selection does not hold, the pids to keep as the stick has them;
+    /// `None` keeps every one. The rest come off. Absence never deletes
+    /// (`music-to-usb.md` §2, rule 6).
+    pub keep_music: Option<&'a BTreeSet<u64>>,
     pub defaults: Option<&'a rbl_onelibrary::settings::StickSettings>,
     pub sync: Option<&'a SyncSource>,
     pub compatibility: Option<CompatibilityFormat>,
@@ -1113,7 +1142,7 @@ fn export_cancellable_inner(
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
     let requested_tracks = tracks;
-    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override } = options;
+    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, keep_music: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override } = options;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
@@ -1202,14 +1231,14 @@ fn export_cancellable_inner(
     // tells by it whether each changed since (#429).
     let library_entries: BTreeMap<u64, Vec<String>> = playlists
         .iter()
-        .filter(|p| !p.folder && !p.device_only && p.id != 0 && p.id < reconcile::DEVICE_PLAYLIST_ID_BASE)
+        .filter(|p| !p.folder && !p.device_only && is_library_id(p.id))
         .map(|p| (p.id, p.track_indices.iter().filter_map(|i| tracks.get(*i)).map(|t| track_key(t.id, &t.source_path.to_string_lossy())).collect()))
         .collect();
     let plan = plan::from_baseline(destination, &before, previous.as_ref(), tracks, playlists, options, playlist_record.as_ref())?;
     if !plan.unknown_size && fs2::available_space(destination)? < plan.peak_bytes {
         return Err(ExportError::Conflict(format!("Not enough temporary space to sync safely: approximately {} bytes required while the previous library is retained", plan.peak_bytes)));
     }
-    let (mut tracks, playlists, device_additions) = (plan.tracks, plan.playlists, plan.device_additions);
+    let (mut tracks, playlists, device_additions, music_stick_additions) = (plan.tracks, plan.playlists, plan.device_additions, plan.music_additions);
     let mut source_contents_unchanged = BTreeSet::new();
     let mut inspected_source_hashes = BTreeMap::new();
     let recorded_sources: BTreeMap<_, _> = previous.as_ref().into_iter().flat_map(|m| &m.tracks).map(|t| (t.key(), t)).collect();
@@ -1992,6 +2021,7 @@ fn export_cancellable_inner(
         .filter(|(playlist, _)| !playlist.folder).map(|(_, id)| *id).collect();
     report.playlists_added = current_playlists.difference(&previous_playlists).count();
     report.playlists_removed = previous_playlists.difference(&current_playlists).count();
+    report.music_stick_additions = music_stick_additions;
 
     // Carry device colour labels into both database formats.
     let existing_database = db_dir.join("exportLibrary.db");
@@ -2084,7 +2114,7 @@ fn export_cancellable_inner(
     // The sync record, so rekordbox's Sync Manager opens on this selection
     // too. A playlist that is not the library's has no id to record.
     if let Some(sync) = sync {
-        let ticked: Vec<u64> = playlists.iter().filter(|p| !p.folder && !p.device_only).map(|p| p.id).filter(|&id| id != 0 && id < reconcile::DEVICE_PLAYLIST_ID_BASE).collect();
+        let ticked: Vec<u64> = playlists.iter().filter(|p| !p.folder && !p.device_only).map(|p| p.id).filter(|&id| is_library_id(id)).collect();
         let kept = sync_record::read(destination).map(|r| r.timestamps).unwrap_or_default();
         let device_ids = playlists.iter().zip(&playlist_ids).map(|(p, id)| (p.id, *id)).collect();
         let bytes = sync_record::render_with_ids(sync, &ticked, rbl_core::time::unix_millis(), &kept, &device_ids);
@@ -2139,8 +2169,11 @@ fn export_cancellable_inner(
             .iter()
             .enumerate()
             .map(|(i, p)| manifest::ManifestPlaylist {
-                library_id: p.id, name: p.name.clone(), export_id: playlist_ids[i], folder: p.folder, device_only: p.device_only,
+                // A Music node is named by its pid; its id is this export's.
+                library_id: if p.music.is_some() { 0 } else { p.id }, name: p.name.clone(), export_id: playlist_ids[i], folder: p.folder, device_only: p.device_only,
                 library_entries: if p.device_only { None } else { library_entries.get(&p.id).cloned() },
+                music: p.music.map(|m| m.pid),
+                music_count: p.music.filter(|_| !p.folder).map(|m| m.count.unwrap_or_else(|| u32::try_from(p.track_indices.len()).unwrap_or(u32::MAX))),
             })
             .collect(),
         loose,

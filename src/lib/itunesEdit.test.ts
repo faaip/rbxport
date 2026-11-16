@@ -109,13 +109,16 @@ describe("iTunes edits", () => {
   it("offers edits only while the link checks them, and none on a smart playlist", () => {
     const labels = (rows: ReturnType<typeof itunesTreeMenu>) => entriesOf(rows).map((r) => r.label);
     expect(labels(itunesTreeMenu("itunes"))).toEqual(["Choose Playlists…", "Reload iTunes Library"]);
-    expect(itunesTreeMenu("itunesPlaylist")).toEqual([]);
-    expect(itunesTreeMenu("itunesSmartPlaylist", { editing: true })).toEqual([
-      { label: "Smart playlists are filled by Music and can't be edited here", action: null },
+    // Sync to USB… reads Music only, so it is there with editing off too.
+    const sync = { label: "Sync to USB…", action: "itunesSyncToUsb" };
+    expect(itunesTreeMenu("itunesPlaylist")).toEqual([sync]);
+    expect(entriesOf(itunesTreeMenu("itunesSmartPlaylist", { editing: true }))).toEqual([
+      sync, { label: "Smart playlists are filled by Music and can't be edited here", action: null },
     ]);
-    expect(itunesTreeMenu("itunesSmartPlaylist")).toEqual([]);
+    expect(itunesTreeMenu("itunesSmartPlaylist")).toEqual([sync]);
+    expect(itunesTreeMenu("itunesFolder")).toEqual([sync]);
     expect(labels(itunesTreeMenu("itunesPlaylist", { editing: true, folders: [{ id: "music:D", name: "DJ" }] })))
-      .toEqual(["Rename", "Move To Folder", "Delete Playlist"]);
+      .toEqual(["Sync to USB…", "Rename", "Move To Folder", "Delete Playlist"]);
     const folder = entriesOf(itunesTreeMenu("itunesFolder", { editing: true }));
     expect(folder.find((r) => r.label === "Delete Folder")?.action).toBeNull();
     const empty = entriesOf(itunesTreeMenu("itunesFolder", { editing: true, emptyFolder: true }));
