@@ -891,6 +891,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       // sync; while they are written, only their rows do.
       let preparing = true;
       let handed: string[] = [];
+      // Sticks this sync already released as each one finished.
+      const released = new Set<string>();
+      const free = (paths: readonly string[]) => setWritingPaths((current) =>
+        paths.some((path) => current.has(path)) ? new Set([...current].filter((path) => !paths.includes(path))) : current);
       try {
         const backend = await getBackend();
         // The device list can go stale between the last mount notification and
@@ -993,6 +997,12 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           if (!eligible.includes(progress.path)) return;
           if (progress.state === "writing") show([t("Writing to {device}…", { device: nameOf(progress.path) })]);
           if (progress.state === "ejecting") show([t("Ejecting {device}…", { device: nameOf(progress.path) })]);
+          // A stick finished while others in this sync are still written is
+          // free at once: it can be ejected or synced again without waiting.
+          if (progress.state === "done" || progress.state === "failed") {
+            released.add(progress.path);
+            free([progress.path]);
+          }
         });
         handed = eligible;
         setWritingPaths((current) => new Set([...current, ...eligible]));
@@ -1050,7 +1060,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         show(handed.length > 0 ? [] : [failure]);
       } finally {
         stop();
-        if (handed.length > 0) setWritingPaths((current) => new Set([...current].filter((path) => !handed.includes(path))));
+        // Never one released already: a new sync to it may be writing now.
+        free(handed.filter((path) => !released.has(path)));
         if (preparing) setOperation(null);
       }
     })();

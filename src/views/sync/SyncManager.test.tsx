@@ -1408,6 +1408,59 @@ it("while this window's own sync is still writing, starts another for a differen
   expect(box("USB A")?.disabled).toBe(false);
 });
 
+it("frees a stick as soon as it is done, while the others in the same sync are still written", async () => {
+  let finish: () => void = () => {};
+  syncDevices.mockImplementationOnce((_p: string[], destinations: string[]) => new Promise<SyncDeviceReport[]>((resolve) => { finish = () => resolve(destinations.map((path) => report(path, 10))); }));
+  click(box("Closing"));
+  click(box("USB A"));
+  click(box("USB B"));
+  await settle();
+  click(syncButton());
+  await settle();
+  const eject = (name: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="Eject ${name}"]`);
+  expect(eject("USB A")?.disabled).toBe(true);
+  expect(eject("USB B")?.disabled).toBe(true);
+  act(() => progress?.({ path: "/Volumes/USB A", state: "done" }));
+  await settle();
+  expect(eject("USB A")?.disabled).toBe(false);
+  expect(box("USB A")?.disabled).toBe(false);
+  expect(eject("USB B")?.disabled).toBe(true);
+  click(eject("USB A"));
+  await settle();
+  expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A");
+  expect(box("USB A")).toBeNull();
+  act(() => finish());
+  await settle();
+  expect(eject("USB B")?.disabled).toBe(false);
+});
+
+it("a stick freed early and synced again stays locked when the first sync ends", async () => {
+  const finishes: (() => void)[] = [];
+  syncDevices.mockImplementation((_p: string[], destinations: string[]) => new Promise<SyncDeviceReport[]>((resolve) => { finishes.push(() => resolve(destinations.map((path) => report(path, 10)))); }));
+  click(box("Closing"));
+  click(box("USB A"));
+  click(box("USB B"));
+  await settle();
+  click(syncButton());
+  await settle();
+  act(() => progress?.({ path: "/Volumes/USB A", state: "done" }));
+  await settle();
+  // Sync USB A again while the first sync still writes USB B (locked, so
+  // left out though ticked).
+  click(syncButton());
+  await settle();
+  expect(syncDevices).toHaveBeenCalledTimes(2);
+  expect(syncDevices.mock.calls[1]?.[1]).toEqual(["/Volumes/USB A"]);
+  expect(box("USB A")?.disabled).toBe(true);
+  act(() => finishes[0]?.());
+  await settle();
+  expect(box("USB A")?.disabled).toBe(true);
+  expect(box("USB B")?.disabled).toBe(false);
+  act(() => finishes[1]?.());
+  await settle();
+  expect(box("USB A")?.disabled).toBe(false);
+});
+
 it("a sync that fails while another is writing keeps its result: the other's 'Sync complete.' never hides it", async () => {
   let failA: () => void = () => {};
   let finishB: () => void = () => {};
