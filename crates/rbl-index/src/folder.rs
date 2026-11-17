@@ -173,20 +173,13 @@ impl FolderView {
     }
 }
 
-/// The key a path is matched by, so the library's spelling and the disk's
-/// agree.
-///
-/// Case folds because both file systems this runs on ignore it; accents
-/// fold because rekordbox stores `café` composed and an HFS+ card hands it
-/// back decomposed [OBS] — 20 of the 2,911 tracks in the reference
-/// library's largest folder differ from the directory read by that alone.
-/// Combining marks are dropped for the same reason: `fold` maps a composed
-/// `é` to `e`, and this makes `e` + U+0301 land in the same place.
-fn path_key(path: &str) -> String {
-    let mut key = fold(path);
-    key.retain(|ch| !('\u{300}'..='\u{36f}').contains(&ch));
-    key
-}
+// The key a path is matched by, so the library's spelling and the disk's
+// agree: the export's own (`rbl_core::path_key`). It once reused the
+// search fold, which drops punctuation and symbols, and matched a Music
+// song to a twin Collection entry such as `_Track 5.mp3` (often a dead one).
+// In the reference library's largest folder, 20 of 2,911 tracks differ from
+// the directory read by composition alone [OBS].
+use rbl_core::path_key;
 
 fn hash_of(key: &str) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
@@ -204,11 +197,17 @@ impl Library {
     /// the stored path before it is believed.
     #[must_use]
     pub fn row_for_path(&self, path: &Path) -> Option<Row> {
-        let wanted = path_key(&path.to_string_lossy());
+        let asked = path.to_string_lossy();
+        let wanted = path_key(&asked);
         let rows = self.rows_by_path().get(&hash_of(&wanted))?;
-        rows.iter()
-            .copied()
-            .find(|&row| path_key(self.folder_path.get(row as usize)) == wanted)
+        // The same file held twice, spelled differently: the one spelled as
+        // asked, or else the first.
+        let mut matching = rows.iter().copied().filter(|&row| path_key(self.folder_path.get(row as usize)) == wanted);
+        let first = matching.next()?;
+        if self.folder_path.get(first as usize) == asked {
+            return Some(first);
+        }
+        Some(matching.find(|&row| self.folder_path.get(row as usize) == asked).unwrap_or(first))
     }
 
     fn rows_by_path(&self) -> &HashMap<u64, Vec<Row>> {
@@ -423,6 +422,29 @@ mod tests {
         assert_eq!(lib.row_for_path(Path::new("/music/ZEBRA.MP3")), Some(0));
         // A decomposed `é` from an HFS+ card against the composed one stored.
         assert_eq!(lib.row_for_path(Path::new("/music/Cafe\u{301} Del Mar.mp3")), Some(1));
+    }
+
+    #[test]
+    fn punctuation_and_symbols_tell_two_files_apart() {
+        const PATHS: [&str; 8] = ["/m/_Track 5.mp3", "/m/Track 5.mp3", "/m/\u{2446}.aiff", "/m/\u{2449}.aiff", "/m/Rakim_s Mix.aiff", "/m/Rakim's Mix.aiff", "/m/Life-.aiff", "/m/Life.aiff"];
+        let tracks: Vec<TestTrack> = PATHS.iter().enumerate().map(|(i, path)| TestTrack { id: i as u64 + 1, path, ..TestTrack::default() }).collect();
+        let lib = library_from(&tracks);
+        for (row, path) in PATHS.iter().enumerate() {
+            assert_eq!(lib.row_for_path(Path::new(path)), Some(u32::try_from(row).unwrap()), "{path}");
+        }
+        assert_eq!(lib.row_for_path(Path::new("/m/Track 5 .mp3")), None);
+    }
+
+    #[test]
+    fn a_file_held_twice_answers_with_the_entry_spelled_as_asked() {
+        let tracks = [
+            TestTrack { id: 1, path: "/m/Ha\u{175}s.aiff", ..TestTrack::default() },
+            TestTrack { id: 2, path: "/m/Haw\u{302}s.aiff", ..TestTrack::default() },
+        ];
+        let lib = library_from(&tracks);
+        assert_eq!(lib.row_for_path(Path::new("/m/Ha\u{175}s.aiff")), Some(0));
+        assert_eq!(lib.row_for_path(Path::new("/m/Haw\u{302}s.aiff")), Some(1));
+        assert_eq!(lib.row_for_path(Path::new("/M/HAW\u{302}S.AIFF")), Some(0), "neither spelled as asked: the first");
     }
 
     #[test]

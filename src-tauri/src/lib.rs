@@ -24,6 +24,7 @@ pub mod details;
 pub mod grid;
 mod key_tag;
 mod durable;
+mod awake;
 mod backups;
 mod backup_copy;
 mod backup_zip;

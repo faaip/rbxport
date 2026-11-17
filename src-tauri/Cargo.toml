@@ -101,7 +101,7 @@ midir = "0.11"
 objc2 = { version = "0.6", features = ["exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
-  "std", "libc", "objc2-core-services", "NSAppleEventDescriptor", "NSArray", "NSData", "NSDate", "NSDistributedNotificationCenter", "NSError", "NSNotification", "NSClassDescription", "NSDictionary", "NSEnumerator", "NSObjCRuntime", "NSScriptClassDescription",
+  "std", "libc", "objc2-core-services", "NSAppleEventDescriptor", "NSArray", "NSData", "NSDate", "NSDistributedNotificationCenter", "NSError", "NSNotification", "NSProcessInfo", "NSClassDescription", "NSDictionary", "NSEnumerator", "NSObjCRuntime", "NSScriptClassDescription",
   "NSScriptCommand", "NSScriptCommandDescription", "NSScriptObjectSpecifiers", "NSScriptStandardSuiteCommands",
   "NSString", "NSURL", "NSValue",
 ] }

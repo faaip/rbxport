@@ -86,8 +86,11 @@ playlist, in Music's tree order:
   calls hidden: cloud-only, DRM, not downloaded. The snapshot has no titles,
   so U1 lists them by persistent ID; U4 reads their titles to show them.)
 - **matched:** each shown file mapped to a Collection track the way the
-  iTunes view does it, `Library::row_for_path` on the folded path
-  (`crates/rbl-index/src/folder.rs:206`). There is no `rb_file_id` fallback:
+  iTunes view does it, `Library::row_for_path` on the path key
+  (`crates/rbl-index/src/folder.rs`): case and Unicode composition fold,
+  every other character counts (the key once dropped punctuation and
+  symbols, and the first real sync matched 14 songs to dead twins such as
+  `_Track 5.mp3`, and `⑉` to `⑆`). There is no `rb_file_id` fallback:
   a song the Collection holds at another path (a Music Media copy beside a
   `~/DJ` copy) is not matched and is added as a second Collection track. The
   add question (§4) lists the paths, so the person sees it. Copies stay
@@ -563,3 +566,16 @@ U2 and U3 can be one batch, as the reorder batches were.
   library id 0 (an adoption byte-compare if re-ticked), plan.rs passes
   `delete_unlisted_music = false` to the estimate (older), an empty old
   "iTunes" folder may linger under KeepAll (test stick only).
+
+- **2026-11-17, after the first full sync:** a read-only check of the stick
+  found 36 playlists short by 11 songs and 2 holding the wrong one: the path
+  key dropped everything but letters, digits and spaces, so a Music song
+  matched a twin Collection entry differing only by punctuation (often a dead
+  one, skipped as missing). The key now folds only case and composition,
+  as the export's own `path_key`. Across the user's 19,521 Music songs with a
+  file, 26 match differently: 14 now their real entry, 10 the same file
+  through a differently encoded duplicate, and 2 (`⑈`, `Grids (I).mp3`) no
+  longer match a wrong file and are added on use. With it, a sync holds the
+  Mac awake (`src-tauri/src/awake.rs`): an `NSProcessInfo` user-initiated
+  activity from the first export reservation to the last, let go after 10
+  minutes without progress.

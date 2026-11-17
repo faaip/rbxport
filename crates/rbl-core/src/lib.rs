@@ -96,6 +96,17 @@ pub const fn device_content_link(library: u32) -> u32 {
     (library & 0x000c_1600) | 0x100
 }
 
+/// The key two spellings of one file's path agree on: case folds, because
+/// the file systems this runs on ignore it, and Unicode composition folds,
+/// because rekordbox stores `café` composed while HFS+ hands it back
+/// decomposed. Every other character counts: `_Track 5.mp3` and
+/// `Track 5.mp3`, or `⑆` and `⑉`, are different files.
+#[must_use]
+pub fn path_key(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.nfc().collect::<String>().to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +129,14 @@ mod tests {
         // that have a `.3EX`, which no stick gets) stay in the library;
         // 0x1000 goes along.
         assert_eq!(device_content_link(0x006c_1600), 0x000c_1700);
+    }
+
+    #[test]
+    fn a_path_key_folds_case_and_composition_and_nothing_else() {
+        assert_eq!(path_key("/M/Cafe\u{301}.MP3"), path_key("/m/caf\u{e9}.mp3"));
+        for (a, b) in [("/m/_Track 5.mp3", "/m/Track 5.mp3"), ("/m/\u{2446}.aiff", "/m/\u{2449}.aiff"), ("/m/Rakim_s.aiff", "/m/Rakim's.aiff"), ("/m/Grids (I).mp3", "/m/Grids I.mp3")] {
+            assert_ne!(path_key(a), path_key(b), "{a} and {b}");
+        }
     }
 
     #[test]

@@ -534,10 +534,7 @@ pub(crate) fn checked_under(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn path_key(path: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    path.nfc().collect::<String>().to_lowercase()
-}
+pub(crate) use rbl_core::path_key;
 
 /// Where a track's audio already sits on the stick, when the library keeps the
 /// file there: the stick-relative path the databases can name as it is.

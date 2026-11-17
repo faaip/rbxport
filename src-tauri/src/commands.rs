@@ -2414,6 +2414,8 @@ struct ExportReservation<R: tauri::Runtime> {
     cancel: Arc<std::sync::atomic::AtomicBool>, started: std::time::Instant,
     volume: Option<rbl_core::durable::VolumeIdentity>,
     verify_all: bool,
+    /// Holds the Mac awake from the reservation until it is dropped.
+    _awake: crate::awake::Awake,
 }
 
 impl<R: tauri::Runtime> ExportReservation<R> {
@@ -2462,7 +2464,7 @@ fn reserve_export<R: tauri::Runtime>(app: &tauri::AppHandle<R>, destination: &st
     jobs.insert(path.clone(), progress.clone());
     drop(jobs); drop(controls);
     let _ = tauri::Emitter::emit(app, "export:progress", progress);
-    Ok(ExportReservation { app: app.clone(), path, id, cancel, started: std::time::Instant::now(), volume: Some(volume), verify_all: false })
+    Ok(ExportReservation { app: app.clone(), path, id, cancel, started: std::time::Instant::now(), volume: Some(volume), verify_all: false, _awake: crate::awake::Awake::hold() })
 }
 
 fn set_export_stage<R: tauri::Runtime>(app: &tauri::AppHandle<R>, destination: &std::path::Path, state: &'static str) {
@@ -2588,6 +2590,8 @@ pub enum FormatLayout {
 #[tauri::command]
 pub async fn format_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String, layout: FormatLayout) -> AppResult<()> {
     blocking("format_device", move || {
+        // A Mac asleep mid-erase can leave the stick unreadable.
+        let _awake = crate::awake::Awake::hold();
         // Keep new exports from starting until the stick has been formatted.
         let jobs = EXPORT_CANCEL.lock().map_err(|e| AppError::internal(e.to_string()))?;
         if jobs.keys().any(|active| active == &path || rbl_core::durable::same_root(std::path::Path::new(active), std::path::Path::new(&path)).unwrap_or(false)) {
@@ -2654,6 +2658,8 @@ fn write_export_registered<R: tauri::Runtime>(
     let stage_started = std::cell::Cell::new(started);
     let last_title = std::cell::RefCell::new(String::new());
     let emit = |state, done, title: String, details: Option<&rbl_export::ExportProgress>| {
+        // Every step, throttled or not, tells the keep-awake guard the export moves.
+        crate::awake::progressed();
         let now = std::time::Instant::now();
         let unit = details.map_or("tracks", |p| p.unit);
         let same_phase = last_stage.get() == state && last_unit.get() == unit;

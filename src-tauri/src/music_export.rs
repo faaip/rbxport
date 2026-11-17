@@ -146,8 +146,8 @@ pub fn plan(snapshot: &MusicSnapshot, picks: &[u64], collection: &dyn Fn(&Path) 
 }
 
 /// [`plan`] against the Collection: a file is its track when the library
-/// holds that path, folded as the iTunes view folds it (case, and composed
-/// or decomposed accents). A copy of the song at another path is not that
+/// holds that path, by [`rbl_core::path_key`] as the iTunes view matches it
+/// (case, and composed or decomposed accents; every other character counts). A copy of the song at another path is not that
 /// track (`music-to-usb.md` §3).
 pub fn plan_in(snapshot: &MusicSnapshot, picks: &[u64], library: &rbl_index::Library) -> MusicExport {
     plan(snapshot, picks, &|path| library.row_for_path(path).and_then(|row| library.ids.get(row as usize).copied()))
