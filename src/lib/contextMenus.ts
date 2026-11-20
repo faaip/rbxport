@@ -443,7 +443,8 @@ export interface ItunesMenuOptions {
 }
 
 /**
- * Right-clicking the iTunes heading, or one of Music's folders or playlists.
+ * Right-clicking the iTunes section's empty space (its heading, not drawn),
+ * or one of Music's folders or playlists.
  * rekordbox's own iTunes node offers "Reload iTunes Library" [static:
  * rekordbox 6.8.5 strings]; Choose Playlists is this app's, since only the
  * playlists ticked there are shown. The edits are this app's too
@@ -458,12 +459,13 @@ export function itunesTreeMenu(
     { label: "Create New Playlist", action: "itunesNewPlaylist" },
     { label: "Create New Folder", action: "itunesNewFolder" },
   ];
+  const choose: MenuRow<ItunesTreeAction>[] = [
+    { label: "Choose Playlists…", action: "itunesChoose" },
+    SEPARATOR,
+    { label: "Reload iTunes Library", action: "itunesReload" },
+  ];
   if (kind === "itunes") {
-    const rows: MenuRow<ItunesTreeAction>[] = [
-      { label: "Choose Playlists…", action: "itunesChoose" },
-      SEPARATOR,
-      { label: "Reload iTunes Library", action: "itunesReload" },
-    ];
+    const rows: MenuRow<ItunesTreeAction>[] = [...choose];
     if (editing) {
       rows.push(
         SEPARATOR, ...create, SEPARATOR,
@@ -478,6 +480,18 @@ export function itunesTreeMenu(
     }
     return rows;
   }
+  // The heading is not drawn, and a long list leaves no empty space to
+  // right-click, so every list's menu also chooses and reloads.
+  return [...itunesListMenu(kind, editing, folders, emptyFolder, create), SEPARATOR, ...choose];
+}
+
+function itunesListMenu(
+  kind: "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist",
+  editing: boolean,
+  folders: readonly MenuTarget[],
+  emptyFolder: boolean,
+  create: readonly MenuRow<ItunesTreeAction>[],
+): MenuRow<ItunesTreeAction>[] {
   // Reading Music onto a stick needs no editing (docs/plans/music-to-usb.md §7).
   const sync: MenuRow<ItunesTreeAction>[] = [{ label: "Sync to USB…", action: "itunesSyncToUsb" }];
   if (!editing) return sync;

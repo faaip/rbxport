@@ -166,3 +166,5 @@
 .waiting { color: var(--c-text-dim); border: 1px solid currentColor; }
 .labelWaiting { font-style: italic; color: var(--c-text-dim); }
 .labelGone { text-decoration: line-through; }
+/* Empty space kept below Music's lists for the iTunes menu: two rows. */
+.itunesSpace { height: calc(var(--s-row-height) * 2); }

@@ -127,24 +127,81 @@ describe("the iTunes rail button", () => {
     expect(labels.indexOf("iTunes")).toBeLessThan(labels.indexOf("Explorer"));
   });
 
-  it("offers Choose Playlists and Reload on the heading", () => {
+  it("draws Music's lists at the top level and opens the heading's menu on the empty space", () => {
     const choose = vi.fn();
     const reload = vi.fn();
-    const nodes: TreeNode[] = [{ id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true }];
+    const nodes: TreeNode[] = [
+      { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true },
+      { id: "music:1", name: "DJ", kind: "itunesFolder", depth: 1, expanded: true },
+      { id: "music:2", name: "HOUSE", kind: "itunesPlaylist", depth: 2 },
+    ];
     act(() => root.render(
-      <TreeView nodes={nodes} selectedId="itunes" onSelect={() => {}} onChooseItunesPlaylists={choose} onReloadItunes={reload} />,
+      <TreeView nodes={nodes} selectedId="music:2" onSelect={() => {}} onChooseItunesPlaylists={choose} onReloadItunes={reload} />,
     ));
-    const heading = [...host.querySelectorAll<HTMLElement>('[role="treeitem"]')].find((row) => row.textContent?.includes("iTunes"));
-    act(() => {
-      heading?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 5, clientY: 5 }));
-    });
+    const rows = [...host.querySelectorAll<HTMLElement>('[role="treeitem"]')];
+    expect(rows.map((row) => row.textContent?.trim())).toEqual(["DJ", "HOUSE"]);
+    expect(rows[0]?.style.paddingLeft).toBe("14px");
     const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes(label));
+    // Below the last list, so a pane full of lists still has room for it.
+    const space = host.querySelector('[data-itunes-space]');
+    expect(space).not.toBeNull();
+    act(() => {
+      space?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 }));
+    });
+    expect(document.querySelector('[role="menu"]')?.getAttribute("aria-label")).toBe("iTunes");
     expect(item("Choose Playlists")).toBeDefined();
     act(() => {
       item("Reload iTunes Library")?.click();
     });
     expect(reload).toHaveBeenCalledTimes(1);
     expect(choose).not.toHaveBeenCalled();
+  });
+
+  it("opens no Music menu on the empty space of another section", () => {
+    const nodes: TreeNode[] = [
+      { id: "all", name: "All Tracks", kind: "allTracks", depth: 0 },
+      { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true },
+    ];
+    act(() => root.render(<TreeView nodes={nodes} selectedId="all" onSelect={() => {}} onChooseItunesPlaylists={() => {}} />));
+    expect(host.querySelector('[data-itunes-space]')).toBeNull();
+    act(() => {
+      host.querySelector('[role="tree"]')?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 }));
+    });
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+  });
+
+  it("selects the first list from the rail, or the heading while nothing is ticked", () => {
+    const onSelect = vi.fn();
+    const click = () => act(() => {
+      [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) => b.getAttribute("aria-label") === "iTunes")?.click();
+    });
+    const heading: TreeNode = { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true };
+    const all: TreeNode = { id: "all", name: "All Tracks", kind: "allTracks", depth: 0 };
+    act(() => root.render(<TreeView nodes={[all, heading, { id: "itunes:choose", name: "Right-click here to choose playlists", kind: "note", depth: 1 }]} selectedId="all" onSelect={onSelect} />));
+    click();
+    expect(onSelect).toHaveBeenLastCalledWith(heading);
+    act(() => root.render(<TreeView nodes={[all, heading, { id: "music:2", name: "HOUSE", kind: "itunesPlaylist", depth: 1 }]} selectedId="all" onSelect={onSelect} />));
+    click();
+    expect(onSelect.mock.lastCall?.[0]?.id).toBe("music:2");
+  });
+
+  it("opens a list's own menu on its row, with Choose Playlists too", () => {
+    const choose = vi.fn();
+    const nodes: TreeNode[] = [
+      { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true },
+      { id: "music:2", name: "HOUSE", kind: "itunesPlaylist", depth: 1 },
+    ];
+    act(() => root.render(<TreeView nodes={nodes} selectedId="music:2" onSelect={() => {}} onChooseItunesPlaylists={choose} />));
+    const row = [...host.querySelectorAll<HTMLElement>('[role="treeitem"]')].find((r) => r.textContent?.trim() === "HOUSE");
+    expect(row).toBeDefined();
+    act(() => {
+      row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 5, clientY: 5 }));
+    });
+    expect(document.querySelector('[role="menu"]')?.getAttribute("aria-label")).toBe("Playlist");
+    act(() => {
+      [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes("Choose Playlists"))?.click();
+    });
+    expect(choose).toHaveBeenCalledTimes(1);
   });
 });
 

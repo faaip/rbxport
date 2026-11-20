@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import {
   RELATED_NODES, TAG_LIST_NODE, branchIds, childrenOf, containerOf, emptySources, hasChildren,
-  newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
+  newlyClosed, nodesForSource, parentFor, shownForSource, relatedCriterionOf, sourceOf, subtreeIds, toggle,
   visibleNodes, withSources, searchTree,
 } from "./tree";
 
@@ -469,10 +469,18 @@ describe("the iTunes section in the tree", () => {
   it("puts its how-to note under iTunes, not under the Explorer", () => {
     const withNote: TreeNode[] = [
       { id: "itunes", name: "iTunes", kind: "itunes", depth: 0 },
-      { id: "itunes:choose", name: "Right-click iTunes to choose playlists", kind: "note", depth: 1 },
+      { id: "itunes:choose", name: "Right-click here to choose playlists", kind: "note", depth: 1 },
     ];
     expect(nodesForSource(withNote, "itunes").map((n) => n.id)).toEqual(["itunes", "itunes:choose"]);
     expect(nodesForSource(withNote, "explorer")).toEqual([]);
+    expect(shownForSource(withNote, "itunes")).toEqual([{ ...withNote[1], depth: 0 }]);
+  });
+
+  it("draws Music's lists at the top level, without the iTunes heading", () => {
+    expect(shownForSource(nodes, "itunes").map((n) => [n.id, n.depth])).toEqual([["music:1", 0], ["music:2", 1], ["music:3", 1]]);
+    // A heading once collapsed hides nothing now that it is not drawn.
+    expect(visibleNodes(shownForSource(nodes, "itunes"), new Set(["itunes"])).map((n) => n.id)).toEqual(["music:1", "music:2", "music:3"]);
+    expect(shownForSource(nodes, "explorer")).toEqual(nodesForSource(nodes, "explorer"));
   });
 
   it("lights the iTunes button for its heading and every Music list", () => {

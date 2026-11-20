@@ -127,7 +127,8 @@ export function musicOrder(nodes: MusicNode[]): MusicNode[] {
 
 /**
  * The section as tree nodes: the heading, then each ticked subtree lifted to
- * one level under it, in Music's order. Until the library has been read,
+ * one level under it, in Music's order. The tree does not draw the heading
+ * (`shownForSource`), so those subtrees are its top level. Until the library has been read,
  * the heading alone; with nothing ticked, the heading and how to tick some.
  */
 export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<string>, marks?: ItunesMarks): TreeNode[] {
@@ -152,7 +153,7 @@ export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<st
     });
   });
   if (out.length === 1) {
-    out.push({ id: "itunes:choose", name: "Right-click iTunes to choose playlists", kind: "note", depth: 1 });
+    out.push({ id: "itunes:choose", name: "Right-click here to choose playlists", kind: "note", depth: 1 });
   }
   return out;
 }

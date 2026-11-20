@@ -256,6 +256,18 @@ export function nodesForSource(nodes: readonly TreeNode[], source: Source): Tree
   return out;
 }
 
+/**
+ * What the tree draws for a section. The rail's iTunes button already names
+ * Music's section, so its heading row is not drawn and Music's playlists sit
+ * at the top level. The heading stays among the nodes: new playlists are made
+ * at Music's top level under it, and its menu opens on the tree's empty space.
+ */
+export function shownForSource(nodes: readonly TreeNode[], source: Source): TreeNode[] {
+  const shown = nodesForSource(nodes, source);
+  if (source !== "itunes") return shown;
+  return shown.filter((n) => n.kind !== "itunes").map((n) => ({ ...n, depth: n.depth - 1 }));
+}
+
 function kindInSource(kind: TreeNode["kind"], source: Source): boolean {
   switch (source) {
     case "histories":

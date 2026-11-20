@@ -16,7 +16,7 @@ import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, Sma
 import { ContextMenu } from "@/components/ContextMenu";
 import { deviceTreeMenu, itunesTreeMenu, treeMenu, type ItunesMenuOptions, type ItunesTreeAction, type MenuTarget } from "@/lib/contextMenus";
 import {
-  branchIds, childrenOf, containerOf, emptySources, isItunesKind, isItunesList, newlyClosed, nodesForSource, sourceOf,
+  branchIds, childrenOf, containerOf, emptySources, isItunesKind, isItunesList, newlyClosed, nodesForSource, shownForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
 } from "@/lib/tree";
 import { SourceRail } from "./SourceRail";
@@ -710,9 +710,12 @@ export const TreeView = memo(function TreeView({
   // lit shows the sessions and nothing else. Where you are is read from the
   // selection rather than kept apart from it, so the two cannot disagree.
   const source = useMemo(() => sourceOf(nodes, selectedId), [nodes, selectedId]);
+  // Apart from `visible`, so opening a folder keeps the rows' node objects
+  // (Music's are depth-lifted copies) and their memo holds.
+  const shown = useMemo(() => shownForSource(nodes, source), [nodes, source]);
   const visible = useMemo(
-    () => query.trim() ? searchTree(nodes, query, scope) : visibleNodes(nodesForSource(nodes, source), collapsed),
-    [nodes, source, collapsed, query, scope],
+    () => query.trim() ? searchTree(nodes, query, scope) : visibleNodes(shown, collapsed),
+    [nodes, shown, collapsed, query, scope],
   );
   // Set by a rail click, read once the selection has moved: the section's
   // heading is scrolled to the top, or as near it as the list's end allows;
@@ -723,7 +726,10 @@ export const TreeView = memo(function TreeView({
   const jumped = useRef(false);
   const jumpTo = useCallback(
     (wanted: Source) => {
-      const first = nodesForSource(nodes, wanted)[0];
+      // The first row drawn, past a how-to note; the hidden iTunes heading
+      // only while nothing is ticked, so the section still opens.
+      const inSource = nodesForSource(nodes, wanted);
+      const first = inSource.find((n) => n.kind !== "note" && n.kind !== "itunes") ?? inSource[0];
       if (!first) return;
       jumped.current = true;
       onSelect(first);
@@ -751,7 +757,22 @@ export const TreeView = memo(function TreeView({
       <div className={styles.content}>
       <SearchField className={styles.search} value={query} onChange={setQuery} scope={scope} onScopeChange={setScope}
         options={TREE_SEARCH_OPTIONS} menuWidth={154} label="Search library tree" scopeLabel="Tree search scope" />
-      <div className={styles.nodes} role="tree" ref={list} style={listVars}>
+      <div
+        className={styles.nodes}
+        role="tree"
+        ref={list}
+        style={listVars}
+        onContextMenu={(e) => {
+          // The iTunes heading is not drawn: its menu opens on the empty
+          // space around Music's lists. A row with a menu of its own has
+          // already taken the click.
+          if (e.defaultPrevented || searched || source !== "itunes") return;
+          const heading = nodes.find((n) => n.kind === "itunes");
+          if (!heading) return;
+          e.preventDefault();
+          setMenu({ x: e.clientX, y: e.clientY, node: heading });
+        }}
+      >
         {visible.map((node) => (
           <Row
             key={node.id}
@@ -797,6 +818,9 @@ export const TreeView = memo(function TreeView({
         {visible.length === 0 ? (
           <p className={styles.emptyNote}>Nothing here yet.</p>
         ) : null}
+        {/* Room to right-click below Music's lists, however many fill the
+            pane: the heading's menu (Pause, Create at the top) opens here. */}
+        {source === "itunes" && !searched ? <div className={styles.itunesSpace} data-itunes-space aria-hidden="true" /> : null}
       </div>
 
       </div>

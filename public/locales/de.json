@@ -1788,6 +1788,6 @@
   "Pick the Music playlists and folders to show under iTunes. A folder includes playlists added to it later.": "Pick the Music playlists and folders to show under iTunes. A folder includes playlists added to it later.",
   "Reading your Music library…": "Reading your Music library…",
   "{count} · {missing} not downloaded": "{count} · {missing} not downloaded",
-  "Right-click iTunes to choose playlists": "Right-click iTunes to choose playlists",
+  "Right-click here to choose playlists": "Right-click here to choose playlists",
   "rbxport could not read your Music library. Allow it in System Settings › Privacy & Security › Media & Apple Music.": "rbxport could not read your Music library. Allow it in System Settings › Privacy & Security › Media & Apple Music."
 }
