@@ -53,7 +53,16 @@ describe("the iTunes section", () => {
   it("says how to choose playlists when none are ticked", () => {
     const nodes = itunesNodes(library, new Set());
     expect(nodes.map((n) => n.kind)).toEqual(["itunes", "note"]);
-    expect(itunesNodes(null, new Set()).map((n) => n.kind)).toEqual(["itunes"]);
+  });
+
+  it("says Music is being read until it has been, or why it could not be", () => {
+    const reading = itunesNodes(null, new Set(["music:1"]));
+    expect(reading.map((n) => [n.kind, n.loading])).toEqual([["itunes", undefined], ["note", true]]);
+    const failed = itunesNodes(null, new Set(), undefined, "rbxport could not read your Music library.");
+    expect(failed[1]).toMatchObject({ id: "itunes:problem", kind: "note", name: "rbxport could not read your Music library." });
+    expect(failed[1]?.loading).toBeUndefined();
+    // Once read, no line about reading, whatever an older read said.
+    expect(itunesNodes(library, new Set(["music:1"]), undefined, "old").some((n) => n.kind === "note")).toBe(false);
   });
 
   it("marks what sends to Music, a folder's switch covering what is in it, and what is on hold", () => {

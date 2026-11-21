@@ -170,6 +170,19 @@ describe("the iTunes rail button", () => {
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
+  it("draws a spinner beside the line saying Music is being read, and only there", () => {
+    const nodes: TreeNode[] = [
+      { id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true },
+      { id: "itunes:loading", name: "Reading your Music library…", kind: "note", depth: 1, loading: true },
+    ];
+    act(() => root.render(<TreeView nodes={nodes} selectedId="itunes" onSelect={() => {}} />));
+    const rows = [...host.querySelectorAll<HTMLElement>('[role="treeitem"]')];
+    expect(rows.map((r) => r.textContent?.trim())).toEqual(["Reading your Music library…"]);
+    expect(rows[0]?.querySelector("svg.lucide-loader-circle")).not.toBeNull();
+    act(() => root.render(<TreeView nodes={[nodes[0]!, { id: "itunes:choose", name: "Right-click here to choose playlists", kind: "note", depth: 1 }]} selectedId="itunes" onSelect={() => {}} />));
+    expect(host.querySelector("svg.lucide-loader-circle")).toBeNull();
+  });
+
   it("selects the first list from the rail, or the heading while nothing is ticked", () => {
     const onSelect = vi.fn();
     const click = () => act(() => {

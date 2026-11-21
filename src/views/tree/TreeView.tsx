@@ -6,6 +6,7 @@
  * the track table does; thousands of playlists cost the same as ten.
  */
 import { SearchField } from "@/components/SearchField";
+import { Spinner } from "@/components/Spinner";
 import { leaving } from "@/lib/itunes";
 import { TREE_SEARCH_OPTIONS } from "@/lib/search";
 
@@ -317,7 +318,8 @@ const Row = memo(function Row({
           aria-label={branch ? `${open ? "Collapse" : "Expand"} ${node.name}` : undefined}
         />
       </div>
-      {node.kind === "collection" || node.kind === "histories" || node.kind === "explorer" ||
+      {node.loading ? <Spinner size={12} /> :
+      node.kind === "collection" || node.kind === "histories" || node.kind === "explorer" ||
       node.kind === "itunes" || node.kind === "note" ? null : (
         <Icon className={styles.icon} />
       )}
@@ -334,6 +336,8 @@ const Row = memo(function Row({
         />
       ) : (
         <span className={[styles.label, node.waiting && styles.labelWaiting, node.waiting?.badge === "deleted" && styles.labelGone].filter(Boolean).join(" ")}
+          // A note can be a sentence longer than the pane is wide.
+          title={node.kind === "note" ? node.name : undefined}
           onMouseDown={(e) => {
             // Capture selection before the row's mousedown selects it.
             pressedOnSelected.current = selected && e.button === 0 && !e.shiftKey && !e.metaKey && !e.ctrlKey;

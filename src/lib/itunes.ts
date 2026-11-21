@@ -129,11 +129,19 @@ export function musicOrder(nodes: MusicNode[]): MusicNode[] {
  * The section as tree nodes: the heading, then each ticked subtree lifted to
  * one level under it, in Music's order. The tree does not draw the heading
  * (`shownForSource`), so those subtrees are its top level. Until the library has been read,
- * the heading alone; with nothing ticked, the heading and how to tick some.
+ * the heading and a line saying it is being read, or why it could not be;
+ * with nothing ticked, the heading and how to tick some.
  */
-export function itunesNodes(library: MusicLibrary | null, ticked: ReadonlySet<string>, marks?: ItunesMarks): TreeNode[] {
+export function itunesNodes(
+  library: MusicLibrary | null, ticked: ReadonlySet<string>, marks?: ItunesMarks, problem = "",
+): TreeNode[] {
   const out: TreeNode[] = [{ id: "itunes", name: "iTunes", kind: "itunes", depth: 0, expanded: true }];
-  if (!library) return out;
+  if (!library) {
+    out.push(problem === ""
+      ? { id: "itunes:loading", name: "Reading your Music library…", kind: "note", depth: 1, loading: true }
+      : { id: "itunes:problem", name: problem, kind: "note", depth: 1 });
+    return out;
+  }
   const roots = tickedRoots(library.nodes, ticked);
   const live = marks && marks.send.size > 0 ? inSubtrees(library.nodes, marks.send) : new Set<string>();
   library.nodes.forEach((node, at) => {

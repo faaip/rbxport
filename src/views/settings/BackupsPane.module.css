@@ -51,9 +51,6 @@
 .sizeValue { margin-left: auto; font-variant-numeric: tabular-nums; }
 .sizeBarFrame { position: relative; }
 .sizeCalculating { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; border-radius: 4px; background: var(--c-raised); color: var(--c-text); font-size: var(--f-size-sm); }
-.sizeSpinner { flex: none; animation: backup-size-spin 1s linear infinite; }
-@keyframes backup-size-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .sizeSpinner { animation: none; } }
 .sizeFooter { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--c-text-dim); font-size: var(--f-size-sm); line-height: 1.5; }
 
 .directoryLink { padding: 0; border: 0; background: none; color: var(--c-accent); font: inherit; text-align: left; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; cursor: pointer; }

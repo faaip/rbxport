@@ -1,0 +1,5 @@
+/* A turning wheel for work in progress. Stopped outright for reduced motion:
+   base.css only shortens animations, which would make an endless turn flicker. */
+.spinner { flex: none; animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }

@@ -194,6 +194,8 @@ export interface TreeNode {
    * whether or not anything sits under it yet. The Explorer's folders.
    */
   lazy?: true;
+  /** A note drawn with a spinner: what it says is still being read. */
+  loading?: true;
 }
 
 /** Why the library did not load at startup. */

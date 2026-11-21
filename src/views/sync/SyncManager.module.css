@@ -241,9 +241,6 @@
 }
 .selectionSummary { display: block; font-size: var(--f-size-pref-small); line-height: 1.5; }
 .importActions { display: flex; justify-content: center; }
-.spinner { flex: none; animation: sync-spin 1s linear infinite; }
-@keyframes sync-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
 
 /* Selecting a device and browsing its contents are separate actions. */
 .device { padding: 2px 0; border-bottom: 1px solid var(--c-black); overflow: hidden; }

@@ -19,7 +19,8 @@
  * reading the stick.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, LoaderCircle, Search, Settings2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Search, Settings2, X } from "lucide-react";
+import { Spinner } from "@/components/Spinner";
 
 import { EjectIcon, FolderIcon, ListIcon, SmartListIcon } from "@/components/icons";
 import { getBackend } from "@/ipc/client";
@@ -1245,7 +1246,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             aria-label="Import selected iTunes playlists"
             aria-busy={operation === "itunes" || undefined}
           >
-            {operation === "itunes" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Importing…</> : <>{t("Import to Collection")} <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "itunes" ? <><Spinner /> Importing…</> : <>{t("Import to Collection")} <ArrowRight size={16} aria-hidden="true" /></>}
           </button>
         </div>
         </> : null}
@@ -1383,7 +1384,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             aria-busy={busy || undefined}
             aria-describedby="sync-selection-hint"
           >
-            {operation === "sync" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> Syncing…</> : <>{t("Sync to USB")} <ArrowRight size={16} aria-hidden="true" /></>}
+            {operation === "sync" ? <><Spinner /> Syncing…</> : <>{t("Sync to USB")} <ArrowRight size={16} aria-hidden="true" /></>}
           </button>
           <button type="button" className={`${styles.button} ${styles.actionPreferences}`} onClick={() => openUsbExportPreferences("usbExportSync")}
             aria-label={t("Change sync preferences")} title={t("Change sync preferences")}>
@@ -1402,7 +1403,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             disabled={busy || tickedDevices.size === 0 || importKinds.length === 0}
             aria-describedby={importDeadReason ? "import-blocked-hint" : undefined}
             title={importTitle}>
-            {operation === "import" ? <><LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> {t("Importing…")}</> : <><ArrowLeft size={16} aria-hidden="true" /> {t("Import")}</>}
+            {operation === "import" ? <><Spinner /> {t("Importing…")}</> : <><ArrowLeft size={16} aria-hidden="true" /> {t("Import")}</>}
           </button>
           <button type="button" className={`${styles.button} ${styles.actionPreferences}`} onClick={() => openUsbExportPreferences("usbExportImport")}
             aria-label={t("Change import preferences")} title={t("Change import preferences")}>
@@ -1477,7 +1478,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
                     disabled={locked || syncingPaths.has(device.path) || loadingDevices} aria-busy={ejectingPath === device.path || undefined}
                     onClick={() => void ejectDevice(device)}>
                     {ejectingPath === device.path
-                      ? <LoaderCircle size={14} className={styles.spinner} aria-hidden="true" />
+                      ? <Spinner size={14} />
                       : <EjectIcon />}
                   </button>
                 </div>
@@ -1539,7 +1540,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
       </div>
       <footer className={styles.footer}>
         <div className={styles.status} data-error={importFailed || undefined} role={importFailed ? "alert" : "status"} aria-live="polite">
-          {busy ? <LoaderCircle size={16} className={styles.spinner} aria-hidden="true" /> : null}
+          {busy ? <Spinner /> : null}
           <div className={showStatusDetails ? styles.statusDetails : undefined} title={status.join("\n")}>
           {status.length > 0 ? status.join(" · ") : null}
           {showStatusDetails && statusDetail.length > 0

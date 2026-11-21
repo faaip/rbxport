@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { LoaderCircle } from "lucide-react";
+import { Spinner } from "@/components/Spinner";
 import { getBackend } from "@/ipc/client";
 import type { BackupSizes } from "@/ipc/types";
 import { formatBytes } from "@/lib/format";
@@ -79,7 +79,7 @@ export function BackupSizeChart() {
           style={{ width: `${sizes[part.key] / total * 100}%`, backgroundColor: part.color }} />) : null}
       </div>
       {loading ? <div className={styles.sizeCalculating} role="status">
-        <LoaderCircle size={16} className={styles.sizeSpinner} aria-hidden="true" />
+        <Spinner />
         {t("Calculating Rekordbox data size")}
       </div> : null}
     </div>

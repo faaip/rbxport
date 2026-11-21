@@ -27,10 +27,10 @@ function setWatch(on: boolean): Promise<boolean> {
   return next;
 }
 
-/** Whether two answers say the same: a new object for the same state redraws nothing. */
 /** Just past the backend's 2-minute wait for Music's library. */
 const PENDING_RECHECK_MS = 125_000;
 
+/** Whether two answers say the same: a new object for the same state redraws nothing. */
 function sameLink(a: MusicLinkState, b: MusicLinkState): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -78,6 +78,9 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
 
   const read = useCallback(async (reload: boolean) => {
     const backend = await getBackend();
+    // A retry after a failed first read shows the spinner again, not the old
+    // failure; over a drawn library the tree shows neither.
+    setProblem("");
     try {
       // A read can raise or clear a shrink alert, which the link holds; the
       // link is opened once, then only asked how it is.
@@ -163,7 +166,13 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
     () => ({ send: editing ? tickedSet : new Set<string>(), held: new Set((holds ?? []).map((h) => h.id)) }),
     [editing, tickedSet, holds],
   );
-  const nodes = useMemo(() => (enabled ? itunesNodes(drawn, tickedSet, marks) : []), [enabled, drawn, tickedSet, marks]);
+  // Only drawn while nothing has been read: a reload failing or recovering
+  // over a drawn library rebuilds nothing.
+  const unread = drawn ? "" : problem;
+  const nodes = useMemo(
+    () => (enabled ? itunesNodes(drawn, tickedSet, marks, unread) : []),
+    [enabled, drawn, tickedSet, marks, unread],
+  );
   const reload = useCallback(() => void read(true), [read]);
   const readNow = useCallback(async (reload = false) => {
     try {
