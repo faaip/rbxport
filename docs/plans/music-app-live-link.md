@@ -1687,7 +1687,10 @@ The user chose, after the interview the "no undo" note above asked for:
   library. Besides the count, the playlist's first, middle and last library
   tracks must still be in the library after its delete; one gone takes the
   version off.
-- A sent delete is drawn as waiting but never goes on Edit › Undo.
+- A sent delete is drawn as waiting but never goes on Edit › Undo. The
+  link remembers rbxport's own deletes (`LinkStore::deleted`, the newest
+  200, saved as soon as each is read back), so the shrink detector does not
+  hold a playlist for going that rbxport deleted.
 - The window waits (up to 30 s, reading Music itself every 5th second)
   for Music's library to show each child of a folder gone before the next
   delete, which is checked against that read. A child no longer in the

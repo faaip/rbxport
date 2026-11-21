@@ -459,6 +459,11 @@ pub struct LinkStore {
     /// sending on, a delete the window asks for is sent. Off by default.
     #[serde(default)]
     pub send_deletes: bool,
+    /// Playlists and folders rbxport itself deleted, newest last (at most
+    /// [`DELETED_KEPT`]): their going is no shrink to hold (§9.13c), even
+    /// when the read that shows it comes after a restart.
+    #[serde(default, with = "hex_list")]
+    pub deleted: Vec<u64>,
     #[serde(default)]
     pub holds: Vec<Hold>,
     #[serde(default)]
@@ -483,6 +488,9 @@ pub struct LinkStore {
     #[serde(default)]
     pub reorder_passed: Vec<MusicVersion>,
 }
+
+/// How many of rbxport's own deletes the link remembers.
+pub const DELETED_KEPT: usize = 200;
 
 /// The sandbox the version check runs in (§9.13 P4b-2 item 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,6 +571,19 @@ impl LinkStore {
         Ok(())
     }
 
+    /// Records a playlist or folder rbxport deleted: its going is expected.
+    pub fn record_delete(&mut self, id: u64) {
+        if !self.deleted.contains(&id) {
+            self.deleted.push(id);
+        }
+        self.forget_old_deletes();
+    }
+
+    fn forget_old_deletes(&mut self) {
+        let over = self.deleted.len().saturating_sub(DELETED_KEPT);
+        self.deleted.drain(..over);
+    }
+
     pub fn hold_on(&self, id: u64) -> Option<&Hold> {
         self.holds.iter().find(|h| h.id == id)
     }
@@ -621,6 +642,8 @@ impl LinkStore {
         }
         push_new(&mut self.ticks, &before.ticks, &after.ticks);
         push_new(&mut self.created, &before.created, &after.created);
+        push_new(&mut self.deleted, &before.deleted, &after.deleted);
+        self.forget_old_deletes();
         for hold in &after.holds {
             if !before.holds.contains(hold) {
                 self.put(hold.clone());
@@ -2544,6 +2567,9 @@ impl<'a> Sending<'a> {
     /// once and is recorded for undo. Answers the target's
     /// entries as read back.
     fn verified(&mut self, step: &Step, target: Option<u64>, before: &Ids, back: &ReadBack) {
+        if let (Step::DeletePlaylist | Step::DeleteEmptyFolder, Some(gone)) = (step, target) {
+            self.link.record_delete(gone);
+        }
         if let Some(made) = back.made {
             let link = &mut *self.link;
             // Made in a folder, it is ticked through it; at the top level it
@@ -3044,6 +3070,16 @@ fn judge(planned: &music_shadow::Planned) -> (EventOutcome, Option<String>) {
 
 /// §9.13 item 3: each event planned against Music as it is now, sent alone,
 /// read back, and held to the hard rule. Answers the end line's outcome; an
+/// A delete is known as rbxport's own before any read can show it gone and
+/// hold it (§9.13c); a failed save only risks that hold.
+fn record_delete_now(env: &dyn Env, step: &Step, link: &LinkStore) {
+    if matches!(step, Step::DeletePlaylist | Step::DeleteEmptyFolder) {
+        if let Err(e) = env.persist(link) {
+            tracing::warn!(target: "music_link", "a delete could not be recorded at once: {e}");
+        }
+    }
+}
+
 /// indeterminate one has its holds and suspension saved already.
 fn send_events(
     env: &dyn Env,
@@ -3216,6 +3252,7 @@ fn send_events(
         }
         // Read back as meant.
         sending.verified(step, target, &ids, &back);
+        record_delete_now(env, step, sending.link);
         env.sent(sent, total, sending.progress.expectation(env.now()));
         next = back.next;
         if let Err(e) = journalled {
@@ -3720,10 +3757,12 @@ pub fn shrink_alerts(
 /// itself once it is back to its count. The counts are kept for the next
 /// start. The alerts raised, and whether the store changed.
 pub fn judge_read(store: &mut LinkStore, expected: &mut Vec<Expectation>, before: Option<&MusicSnapshot>, after: &MusicSnapshot, now: Instant) -> (Vec<ShrinkAlert>, bool) {
-    let raised = match before {
+    let mut raised = match before {
         Some(before) => shrink_alerts(before, after, &store.ticked(before), expected, now),
         None => baseline_alerts(&store.counts, after),
     };
+    // Gone because rbxport deleted it (§9.13c): nothing to hold.
+    raised.retain(|alert| alert.after.is_some() || !store.deleted.contains(&alert.id));
     let counts = counts_of(after, &store.ticked(after));
     let mut changed = !raised.is_empty() || counts != store.counts;
     store.counts = counts;

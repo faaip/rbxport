@@ -1996,6 +1996,36 @@ fn a_playlist_delete_that_takes_songs_from_the_library_is_caught() {
 }
 
 #[test]
+fn a_playlist_rbxport_deleted_is_not_held_when_it_goes_from_music() {
+    let env = self::env();
+    let mut store = LinkStore { send_deletes: true, ..sending_link() };
+    let before = env.snapshot();
+    let (dir, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: DISCO }), 1));
+    drop(dir);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert_eq!(store.deleted, [DISCO]);
+    env.refresh().unwrap();
+    let after = env.snapshot();
+    let (raised, _) = judge_read(&mut store, &mut Vec::new(), Some(&before), &after, Instant::now());
+    assert!(raised.is_empty() && store.holds.is_empty(), "{raised:?}");
+    // From the saved counts after a restart too.
+    let mut restarted = LinkStore { counts: [(DISCO, 1)].into_iter().collect(), ..store.clone() };
+    let (raised, _) = judge_read(&mut restarted, &mut Vec::new(), None, &after, Instant::now());
+    assert!(raised.is_empty(), "{raised:?}");
+    // A playlist gone that rbxport did not delete is still held.
+    let mut other = LinkStore { deleted: Vec::new(), counts: [(DISCO, 1)].into_iter().collect(), ..store.clone() };
+    let (raised, _) = judge_read(&mut other, &mut Vec::new(), None, &after, Instant::now());
+    assert_eq!(raised.len(), 1);
+    // The newest are kept.
+    let mut many = sending_link();
+    for id in 0..=DELETED_KEPT as u64 {
+        many.record_delete(id);
+    }
+    assert_eq!((many.deleted.len(), many.deleted.first().copied()), (DELETED_KEPT, Some(1)));
+}
+
+#[test]
 fn a_delete_has_no_undo_and_deleting_is_asked_about_each_time_sending_goes_on() {
     let deleted = Recorded::Deleted { id: DISCO, parent: Some(DJ), name: "Disco".into(), folder: false };
     assert!(!on_undo(&deleted));
