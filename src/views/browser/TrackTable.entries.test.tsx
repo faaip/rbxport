@@ -27,6 +27,8 @@ const columns = resolve(defaultLayout());
 const noop = () => {};
 /** The playlist's order hash: what a change in Music changes. */
 let hash = "00000000000000AA";
+/** Show Me Love's id: a loose file until it is added to the Collection. */
+let showMeLove = "5";
 const entry = (position: number, id: string) => `entry:00000000000000A1:3:${hash}:${position}:${id}`;
 
 let host: HTMLDivElement;
@@ -48,7 +50,7 @@ function houseBackend(): Backend {
     durationSec: 300, rating: 0, analysed: 0, dateAdded: "", releaseDate: "", hotCues: [], memoryCues: [], artworkHue: 0,
     hasArtwork: false, fileName: `${title}.mp3`, entry: entry(position, id),
   });
-  const current = () => [row("7", "Gypsy Woman", 0), row("7", "Gypsy Woman", 2), row("5", "Show Me Love", 1)];
+  const current = () => [row("7", "Gypsy Woman", 0), row("7", "Gypsy Woman", 2), row(showMeLove, "Show Me Love", 1)];
   let rows = current();
   let gen = 1;
   return {
@@ -123,6 +125,7 @@ beforeEach(() => {
   removed = [];
   selected = [];
   hash = "00000000000000AA";
+  showMeLove = "5";
   __setBackend(houseBackend());
   host = document.createElement("div");
   document.body.append(host);
@@ -187,6 +190,28 @@ describe("a track a Music playlist holds twice", () => {
     key({ key: "Delete", code: "Delete" });
     await settle();
     expect(removed).toEqual([]);
+  });
+
+  it("keeps a selected song selected under its Collection id once it is added, so an edit reaches the track", async () => {
+    showMeLove = "file:/Music/Show Me Love.mp3";
+    render();
+    await settle();
+    await settle();
+    const at = rows().findIndex((r) => r.textContent?.includes("Show Me Love"));
+    press(at);
+    await settle();
+    expect(selected.at(-1)).toEqual(["file:/Music/Show Me Love.mp3"]);
+    // Added to the Collection: the library changes, Music doesn't.
+    showMeLove = "0000000000000042";
+    render(1);
+    await settle();
+    await settle();
+    expect(isSelected()[at]).toBe(true);
+    expect(selected.at(-1)).toEqual(["0000000000000042"]);
+    // A Remove names the entry under its new key, which the backend lists.
+    key({ key: "Delete", code: "Delete" });
+    await settle();
+    expect(removed).toEqual([[entry(1, "0000000000000042")]]);
   });
 
   it("selects both copies with a range, and reports the track once", async () => {

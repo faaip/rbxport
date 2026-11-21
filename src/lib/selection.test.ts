@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyClick, clickSettles, contextPress, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, modifierFor, pressModifier, pressSelects, selectAll,
-  selectedTracks, trackIdOf, trackIdsOf, keyOf, isEntryKey, type ExtendMove, type SelectionState,
+  selectedTracks, trackIdOf, trackIdsOf, keyOf, isEntryKey, reconcileEntries, type ExtendMove, type SelectionState,
 } from "./selection";
 
 describe("selection", () => {
@@ -287,6 +287,17 @@ describe("one row, one entry (§9.9)", () => {
     const plain = new Set(["1", "2"]);
     expect(trackIdsOf(plain)).toBe(plain);
     expect([...trackIdsOf(new Set(["entry:A1:3:AA:0:7", "entry:A1:3:AA:2:7", "entry:A1:3:AA:1:5"]))]).toEqual(["7", "5"]);
+  });
+
+  it("keeps a selected entry under its new id once its song is in the Collection, drops a stale one, and leaves ids", () => {
+    const file = "entry:A1:3:AA:1:file:/Music/a:b.mp3";
+    const listed = ["entry:A1:3:AA:0:7", "entry:A1:3:AA:1:0000000000000042", "entry:A1:3:AA:2:5"];
+    expect([...reconcileEntries(new Set([file, "entry:A1:3:AA:2:5", "9"]), listed)])
+      .toEqual(["entry:A1:3:AA:1:0000000000000042", "entry:A1:3:AA:2:5", "9"]);
+    // Another order of the playlist (a new read) or another place is another entry.
+    expect([...reconcileEntries(new Set(["entry:A1:3:BB:1:file:/x.mp3", "entry:A1:3:AA:4:5"]), listed)]).toEqual([]);
+    const same = new Set(["entry:A1:3:AA:0:7"]);
+    expect(reconcileEntries(same, listed)).toBe(same);
   });
 });
 

@@ -21,7 +21,7 @@ import { PAGE_SIZE } from "@/lib/rowCache";
 import { SEEDED_ROWS } from "@/lib/session";
 import { formatBitrate, formatBpm, formatBytes, formatDuration, formatEpochDate, formatShortDate } from "@/lib/format";
 import {
-  applyClick, clickSettles, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, isEntryKey, keyOf, pressModifier,
+  applyClick, clickSettles, cursorIn, cursorNeedsList, cursorOf, cursorTarget, emptySelection, extendSelection, inListOrder, isEntryKey, keyOf, pressModifier, reconcileEntries,
   pressSelects, selectAll, selectedTracks, trackIdOf, trackIdsOf, uniqueTrackIds, type CursorMove, type ExtendMove, type SelectionState,
 } from "@/lib/selection";
 import { ContextMenu } from "@/components/ContextMenu";
@@ -1557,18 +1557,19 @@ export const TrackTable = memo(function TrackTable({
     });
     return entry.ids;
   }, [view]);
-  // A Music playlist's view rebuilt from a new read: selected entries it no
-  // longer lists are dropped, so a stale highlight never stays and a stale
-  // key never reaches a Remove (§9.9).
+  // A Music playlist's view rebuilt from a new read, or after a song in it
+  // was added to the Collection: a selected entry it lists under a new id
+  // takes it, so an edit goes to the Collection track and not the file it
+  // was; one it no longer lists is dropped, so a stale highlight never stays
+  // and a stale key never reaches a Remove (§9.9).
   useEffect(() => {
     if (!hasEntries) return;
     let live = true;
     void listedIds().then((listed) => {
       if (!live) return;
-      const now = new Set(listed);
       setSelection((s) => {
-        const kept = [...s.ids].filter((key) => !isEntryKey(key) || now.has(key));
-        return kept.length === s.ids.size ? s : { ...s, ids: new Set(kept) };
+        const ids = reconcileEntries(s.ids, listed);
+        return ids === s.ids ? s : { ...s, ids };
       });
     }).catch(() => {
       // The keys stay; a Remove with a stale one is refused whole.

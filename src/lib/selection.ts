@@ -382,6 +382,33 @@ export function trackIdsOf(keys: ReadonlySet<string>): ReadonlySet<string> {
   return keys;
 }
 
+/**
+ * The selection against what a rebuilt view of one Music playlist lists
+ * (§9.9): an entry key it lists stays; one whose entry (its playlist, that
+ * playlist's order, its place) is listed under another track id takes that
+ * key, as a song just added to the Collection is the same entry under its
+ * new id; any other entry key is dropped, so a stale one never reaches a
+ * Remove. Other keys stay. The same Set when nothing changed.
+ */
+export function reconcileEntries(keys: ReadonlySet<string>, listed: Iterable<string>): ReadonlySet<string> {
+  const place = (key: string) => key.slice(0, key.length - trackIdOf(key).length);
+  const now = new Set<string>();
+  const byPlace = new Map<string, string>();
+  for (const key of listed) {
+    now.add(key);
+    if (isEntryKey(key)) byPlace.set(place(key), key);
+  }
+  let changed = false;
+  const kept: string[] = [];
+  for (const key of keys) {
+    // A listed key stays itself, whatever else shares its place.
+    const next = !isEntryKey(key) || now.has(key) ? key : byPlace.get(place(key));
+    if (next !== key) changed = true;
+    if (next !== undefined) kept.push(next);
+  }
+  return changed ? new Set(kept) : keys;
+}
+
 /** The tracks some keys stand for, each once, in their order. */
 export function uniqueTrackIds(keys: Iterable<string>): string[] {
   return [...new Set([...keys].map(trackIdOf))];
