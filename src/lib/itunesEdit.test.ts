@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 
 import type { MusicEditReport } from "@/ipc/types";
-import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, reorderRefusal, stillSending, tracksToAppend } from "./itunesEdit";
+import { appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, reorderRefusal, tracksToAppend } from "./itunesEdit";
 import { itunesTreeMenu, entriesOf } from "./contextMenus";
 
 const report = (over: Partial<MusicEditReport>): MusicEditReport => ({
   what: "remove 2 entries from \"HOUSE\"",
-  verdict: { kind: "checked", sound: true, notSent: "Send edits is off for \"HOUSE\"", checkFirst: false },
+  verdict: { kind: "checked", sound: true, notSent: "\"HOUSE\" isn't under iTunes", checkFirst: false },
   checks: [{ name: "mode", passed: true, detail: "shadow" }],
   events: [],
   journal: "/j",
@@ -29,7 +29,7 @@ describe("iTunes edits", () => {
 
   it("says an edit not sent was only checked, and why, and names a failed check", () => {
     expect(editNote(report({}))).toEqual({
-      text: "Checked, not sent (Send edits is off for \"HOUSE\"). Music would remove 2 entries from \"HOUSE\". All checks matched.",
+      text: "Checked, not sent (\"HOUSE\" isn't under iTunes). Music would remove 2 entries from \"HOUSE\". All checks matched.",
       failed: false,
     });
     const failed = editNote(report({
@@ -52,7 +52,7 @@ describe("iTunes edits", () => {
   it("names the tracks Music says the edit acts on", () => {
     const event = (tracks: string[]) => ({ what: "x", aeprint: "", check: { Ok: null }, outcome: "matched" as const, tracks });
     expect(editNote(report({ events: [event(["Gypsy Woman"]), event(["Show Me Love"])] })).text).toBe(
-      "Checked, not sent (Send edits is off for \"HOUSE\"). Music would remove 2 entries from \"HOUSE\": “Gypsy Woman”, “Show Me Love”. All checks matched.",
+      "Checked, not sent (\"HOUSE\" isn't under iTunes). Music would remove 2 entries from \"HOUSE\": “Gypsy Woman”, “Show Me Love”. All checks matched.",
     );
     const many = editNote(report({ events: ["a", "b", "c", "d", "e", "f", "g"].map((t) => event([t])) })).text;
     expect(many).toContain("“e” and 2 more.");
@@ -132,19 +132,6 @@ describe("iTunes edits", () => {
         "Show iTunes Edit Log", "Check Sending to Music…", "Pause iTunes Edits"]);
   });
 
-  it("asks again when editing is turned back on with Send edits still on", () => {
-    const name = (id: string) => ({ "music:A1": "HOUSE", "music:D1": "DJ" })[id] ?? id;
-    const off = { mode: "readOnly", send: ["music:A1", "music:D1"], sendTop: true };
-    // Turned back on, the switches as they were: named, the top level too.
-    expect(stillSending(off, { mode: "shadow", send: ["music:A1", "music:D1"], sendTop: true }, name)).toEqual(["HOUSE", "DJ", "the top level"]);
-    // A switch turned on just now was asked about already; one turned off is not named.
-    expect(stillSending({ ...off, send: ["music:A1"], sendTop: false }, { mode: "shadow", send: ["music:D1"], sendTop: true }, name)).toEqual([]);
-    // Editing on already, or staying off: nothing to ask.
-    expect(stillSending({ ...off, mode: "shadow" }, { mode: "shadow", send: ["music:A1"], sendTop: false }, name)).toEqual([]);
-    expect(stillSending(off, { mode: "readOnly", send: ["music:A1"], sendTop: false }, name)).toEqual([]);
-    // No link state yet: nothing was on before, so nothing to ask again.
-    expect(stillSending(null, { mode: "shadow", send: ["music:A1"], sendTop: true }, name)).toEqual([]);
-  });
 });
 
 describe("the reorder gate (reorder-in-music.md §11)", () => {
@@ -155,7 +142,7 @@ describe("the reorder gate (reorder-in-music.md §11)", () => {
   it("says why each thing in the way blocks it", () => {
     expect(reorderRefusal({ ...ok, node: { ...ok.node, held: true } })).toBe("HOUSE is on hold.");
     expect(reorderRefusal({ ...ok, inMusicOrder: false })).toBe("Sort by Music's order and clear the search to reorder.");
-    expect(reorderRefusal({ ...ok, node: { name: "HOUSE" } })).toBe("Send edits is off for HOUSE.");
+    expect(reorderRefusal({ ...ok, node: { name: "HOUSE" } })).toBe("Send edits to Music is off. Turn it on in Settings › iTunes.");
     expect(reorderRefusal({ ...ok, hidden: 1 })).toContain("HOUSE has 1 song rbxport doesn't show");
     expect(reorderRefusal({ ...ok, hidden: 3 })).toContain("3 songs");
     expect(reorderRefusal({ ...ok, busy: true })).toBe("Another iTunes edit is still running.");

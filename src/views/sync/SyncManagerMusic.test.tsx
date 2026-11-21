@@ -32,7 +32,7 @@ const LIBRARY: MusicLibrary = {
     { id: DISCO, parentId: "music:0000000000000010", name: "Disco", kind: "playlist", depth: 1, count: 2, notDownloaded: 0, expected: null },
   ],
 };
-const LINK = { mode: "readOnly", ticks: ["music:0000000000000010"], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "", pending: [], late: [] };
+const LINK = { mode: "readOnly", ticks: ["music:0000000000000010"], holds: [], suspended: null, paused: false, journal: "", pending: [], late: [] };
 const TREE: TreeNode[] = [
   { id: "playlists", name: "Playlists", kind: "collection", depth: 0, expanded: true },
   { id: "p1", name: "Warm Up", kind: "playlist", depth: 1 },

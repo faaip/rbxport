@@ -1633,6 +1633,31 @@ S5 for a Create no longer compares what its folder, or the top level, holds. It 
   - Remove-and-re-add resets "date added to playlist" and can lose Apple Music songs not in the library.
   - Proposed if built: one background reorder per playlist, held in memory. A newer drag replaces its target order, every event is checked against the read-back before it, and it stops at the first mismatch. That needs a narrow rule beside S13 (S13a), for the user to approve.
 
+### 9.13b Settings › iTunes: one switch for sending (the user, 2026-11-21)
+
+The per-playlist *Send edits* switches (§9.13 item 1 (iii)), the top level's
+own switch and the Read-only / Editing-on choice in Choose Playlists are
+replaced by one switch, Settings › iTunes › **Send edits to Music** (layout
+and wording reviewed by two Opus reviewers, approved by the user):
+
+- On (`Mode::Shadow`): an edit goes to everything under iTunes, that is
+  every ticked playlist and folder and what is in them, and to the top
+  level. §9.13 item 1 (iii) now checks that what an edit touches is under
+  iTunes. The other checks still hold an edit in shadow (deletes, the
+  version check, holds, Pause, the library check).
+- Off (`Mode::ReadOnly`): the playlists under iTunes are read-only.
+- Choose Playlists only picks what the section shows.
+- The old per-playlist switches (`send`, `sendTop`) are gone. Every store
+  this build saves carries `sendsTicked`. A store without it, saved when
+  editing on meant only checking or sending only where a switch was on, is
+  moved once on the safe side (`LinkStore::move_to_one_switch`): if editing
+  was on, it is turned off, so nothing starts sending to a playlist it did
+  not before. The person turns it on again in Settings › iTunes.
+- Phase 2: sending playlist and folder deletes, with a second switch
+  *Delete playlists and folders* under the first, shown only once it works
+  (full review loop). Editing song details stays hidden until it is built.
+  Deleting songs from the library stays impossible (§8c item 3).
+
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 
 - **The problem (the user, 2026-11-14):** the iTunes sync window should make more sense. It offers both choosing a library XML and the live Music.app link we are building, side by side.

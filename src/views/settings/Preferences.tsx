@@ -18,8 +18,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type 
 import {
   PrefAboutIcon, PrefAdvancedIcon, PrefAnalysisIcon, PrefAudioIcon, PrefDjSystemIcon,
   PrefKeyboardIcon, PrefViewIcon,
-  LinkIcon,
+  LinkIcon, NoteIcon,
 } from "@/components/icons";
+import { ITUNES_AVAILABLE } from "@/lib/itunes";
 import { getBackend } from "@/ipc/client";
 import { ReportBug } from "@/views/report/ReportBug";
 import type { LibrarySummary, Limiter } from "@/ipc/types";
@@ -35,6 +36,7 @@ import { KeyboardPane } from "./KeyboardPane";
 import { USB_EXPORT_SECTIONS, UsbExportPane } from "./UsbExportPane";
 import { BackupsPane } from "./BackupsPane";
 import { ArchiveRestore, RefreshCw } from "lucide-react";
+import { ItunesPane } from "./ItunesPane";
 import { LinkPane } from "./LinkPane";
 import { RekordboxPane } from "./RekordboxPane";
 import styles from "./Preferences.module.css";
@@ -45,7 +47,7 @@ import { ViewPane, VIEW_TABS, type ViewTab } from "./ViewPane";
  * The sidebar, in the capture's order and wording, less PLAN and CLOUD, and
  * with About at the end — ours, for the version and the update check.
  */
-export type Pane = "view" | "audio" | "analysis" | "djSystem" | "link" | "keyboard" | "advanced" | "backups" | "usbExport" | "rekordbox" | "about";
+export type Pane = "view" | "audio" | "analysis" | "djSystem" | "link" | "keyboard" | "advanced" | "backups" | "usbExport" | "rekordbox" | "itunes" | "about";
 
 /** A place in Preferences that opens a pane at one of its sections. */
 type SectionTarget = "usbExportSync" | "usbExportImport";
@@ -83,6 +85,8 @@ const PANES: readonly { id: Pane; label: string; Icon: ComponentType<SVGProps<SV
   { id: "keyboard", label: "Keyboard", Icon: PrefKeyboardIcon },
   { id: "advanced", label: "Advanced", Icon: PrefAdvancedIcon },
   { id: "rekordbox", label: "Rekordbox", Icon: RefreshCw },
+  // Music.app's link exists only on a Mac.
+  ...(ITUNES_AVAILABLE ? [{ id: "itunes" as const, label: "iTunes", Icon: NoteIcon }] : []),
   { id: "link", label: "PRO DJ LINK", Icon: LinkIcon },
   { id: "usbExport", label: "USB Export", Icon: UsbStickIcon },
   { id: "backups", label: "Backups", Icon: ArchiveRestore },
@@ -332,6 +336,8 @@ export function Preferences({
                   <BackupsPane />
                 ) : pane === "rekordbox" ? (
                   <RekordboxPane />
+                ) : pane === "itunes" ? (
+                  <ItunesPane />
                 ) : pane === "about" ? (
                   <AboutPane />
                 ) : (

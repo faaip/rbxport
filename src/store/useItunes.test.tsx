@@ -14,6 +14,7 @@ const held = vi.hoisted(() => ({
   mac: true,
   heard: true,
   calls: [] as string[],
+  linkChanged: null as (() => void) | null,
 }));
 
 vi.mock("@/lib/itunes", async (importOriginal) => {
@@ -40,6 +41,14 @@ vi.mock("@/ipc/client", () => ({
     onItunesChanged: () => {
       held.calls.push("subscribe");
       return () => held.calls.push("unsubscribe");
+    },
+    itunesLinkState: () => {
+      held.calls.push("linkState");
+      return Promise.resolve({ mode: "shadow", ticks: [], paused: false, journal: "" });
+    },
+    onItunesLinkChanged: (listener: () => void) => {
+      held.linkChanged = listener;
+      return () => { held.linkChanged = null; };
     },
   }),
 }));
@@ -92,6 +101,16 @@ describe("useItunes", () => {
     act(() => root.render(<Probe on={false} />));
     await settle();
     expect(held.calls.slice(3)).toEqual(["unsubscribe", "watch:false"]);
+    expect(held.linkChanged).toBeNull();
+  });
+
+  it("reads the link again when Settings turns sending on or off", async () => {
+    act(() => root.render(<Probe on />));
+    await settle();
+    expect(held.linkChanged).not.toBeNull();
+    act(() => held.linkChanged?.());
+    await settle();
+    expect(held.calls).toContain("linkState");
   });
 
   it("reads again on focus only where Music's change notification is not heard", async () => {

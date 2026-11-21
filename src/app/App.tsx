@@ -76,13 +76,12 @@ import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
 import { itunesLabel, leaving } from "@/lib/itunes";
-import { reorderRefusal, stillSending } from "@/lib/itunesEdit";
+import { reorderRefusal } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
 import { ChoosePlaylists } from "@/views/tree/ChoosePlaylists";
 import { ItunesStatus } from "@/views/tree/ItunesStatus";
 import { NamePrompt, type NamePromptState } from "@/views/tree/NamePrompt";
-import type { NameWarning } from "@/lib/itunesEdit";
 import { hasLooseId, holdsLooseFiles, importLoose, isLooseId } from "@/lib/explorer";
 import { childrenOf, containerOf, parentFor, withSources } from "@/lib/tree";
 import { DETAIL_BARS } from "@/lib/player";
@@ -1115,8 +1114,8 @@ function AppBody() {
 
   // The name of a new Music playlist or folder, asked before it is made.
   const [namePrompt, setNamePrompt] = useState<NamePromptState | null>(null);
-  const askName = useCallback(async (title: string, initial: string, warning?: NameWarning): Promise<string | null> => {
-    const name = await new Promise<string | null>((settle) => setNamePrompt({ title, initial, settle, warning }));
+  const askName = useCallback(async (title: string, initial: string): Promise<string | null> => {
+    const name = await new Promise<string | null>((settle) => setNamePrompt({ title, initial, settle }));
     setNamePrompt(null);
     return name;
   }, []);
@@ -1209,7 +1208,7 @@ function AppBody() {
   );
 
   // Music's own playlists, edited through the iTunes link: checked and
-  // logged, and sent only where Send edits is on (docs/plans/music-app-live-link.md §9.13).
+  // logged, and sent while Send edits to Music is on (docs/plans/music-app-live-link.md §9.13b).
   const confirmItunes = useCallback(
     async (message: string, labels: ConfirmLabels) => (await getBackend()).confirm(message, { ...labels, yes: t(labels.yes), no: t(labels.no) }),
     [t],
@@ -3842,24 +3841,10 @@ function AppBody() {
           library={itunes.library}
           problem={itunes.problem}
           ticked={itunes.link?.ticks ?? []}
-          mode={itunes.link?.mode ?? "readOnly"}
-          send={itunes.link?.send ?? []}
-          sendTop={itunes.link?.sendTop ?? false}
-          confirmSend={(question) => confirmItunes(question, { yes: "Send Edits", no: "Cancel" })}
-          onSave={({ ticks, mode, send, sendTop }) => {
+          sending={itunes.link?.mode === "shadow"}
+          onSave={(ticks) => {
             void (async () => {
-              // Editing turned back on with Send edits still on: ask again.
-              const still = stillSending(itunes.link, { mode, send, sendTop }, (id) => itunes.library?.nodes.find((n) => n.id === id)?.name ?? id);
-              if (still.length > 0 && !(await confirmItunes(
-                `Send edits is still on for ${still.join(", ")}. Edits to them will change them in Music, your iPhone and other devices.`,
-                { yes: "Turn Editing On", no: "Cancel" },
-              ))) return;
-              if (!(await itunesEdit.setTicks(ticks))) return;
-              if (!(await itunesEdit.setSend(send, sendTop))) return;
-              // Editing on asks Music which library is open; if that fails
-              // (Music closed, access declined) the dialog stays to try again.
-              if (mode !== itunes.link?.mode && !(await itunesEdit.setMode(mode))) return;
-              setChoosingItunes(false);
+              if (await itunesEdit.setTicks(ticks)) setChoosingItunes(false);
             })();
           }}
           onCancel={() => setChoosingItunes(false)}

@@ -108,7 +108,18 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
       await read(false);
       if (!live) return;
       const backend = await getBackend();
-      stop = backend.onItunesChanged(() => void read(false));
+      const stopRead = backend.onItunesChanged(() => void read(false));
+      // Settings › iTunes, maybe in its own window, turned sending on or off.
+      const stopLink = backend.onItunesLinkChanged(() => {
+        backend.itunesLinkState().then(
+          (state) => setLink((current) => (current && sameLink(current, state) ? current : state)),
+          () => undefined,
+        );
+      });
+      stop = () => {
+        stopRead();
+        stopLink();
+      };
       const heard = await setWatch(true).catch((e: unknown) => {
         console.warn("Music changes will be read when the window comes to the front:", e);
         return false;
@@ -127,9 +138,9 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
 
   const ticks = link?.ticks;
   const tickedSet = useMemo(() => new Set(ticks ?? []), [ticks]);
-  // Marked only while editing is on: a read-only link sends nothing.
+  // Marked only while editing is on: a read-only link sends nothing; on,
+  // edits go to everything ticked.
   const editing = link?.mode === "shadow";
-  const send = link?.send;
   const holds = link?.holds;
   const pending = link?.pending;
   // The backend draws edits Music confirmed that its library hasn't shown
@@ -148,8 +159,8 @@ export function useItunes(wanted: boolean, legacyTicks: readonly string[]): Itun
     return () => window.clearTimeout(timer);
   }, [waitingNow, pending, read]);
   const marks = useMemo(
-    () => ({ send: new Set(editing ? send ?? [] : []), held: new Set((holds ?? []).map((h) => h.id)) }),
-    [editing, send, holds],
+    () => ({ send: editing ? tickedSet : new Set<string>(), held: new Set((holds ?? []).map((h) => h.id)) }),
+    [editing, tickedSet, holds],
   );
   const nodes = useMemo(() => (enabled ? itunesNodes(drawn, tickedSet, marks) : []), [enabled, drawn, tickedSet, marks]);
   const reload = useCallback(() => void read(true), [read]);

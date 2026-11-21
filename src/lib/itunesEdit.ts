@@ -3,10 +3,11 @@
  * and reports them (docs/plans/music-app-live-link.md §9).
  *
  * Pure functions, so the requests and notes are testable without a backend.
- * An edit is sent to Music only where Send edits is on; elsewhere it is
- * checked and logged without sending, and the notes say which and why.
+ * With Settings › iTunes › Send edits to Music on, an edit is sent unless a
+ * check holds it; then it is checked and logged without sending, and the
+ * notes say why.
  */
-import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicLinkState, MusicTrackMatch } from "@/ipc/types";
+import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicTrackMatch } from "@/ipc/types";
 
 /** A node id (`music:…`) as the persistent ID an edit names. */
 export function musicHex(nodeId: string): string {
@@ -20,31 +21,6 @@ export function editRequest(
   confirmed?: MusicEditRequest["confirmed"],
 ): MusicEditRequest {
   return { request: crypto.randomUUID(), edit, expected: [...expected], confirmed: confirmed ?? null };
-}
-
-/** What turning a Send edits switch on asks first. */
-export function sendQuestion(name: string): string {
-  return `Edits to ${name} will change it in Music, your iPhone and other devices. Deleting stays off for now.`;
-}
-
-/**
- * Said in the name prompt before a playlist or folder is made at the top
- * level while editing is on and the top level's Send edits switch is off:
- * the Create would only be checked. Null when it would be sent, or when
- * editing is off (nothing is offered then).
- */
-export function topLevelOff(link: MusicLinkState | null): string | null {
-  return link?.mode === "shadow" && !link.sendTop
-    ? "Send edits is off for the top level: this will only be checked, not made in Music."
-    : null;
-}
-
-/** A warning said in the name prompt, with a button that may resolve it. */
-export interface NameWarning {
-  text: string;
-  action: string;
-  /** Resolves to whether it took: the warning then goes. */
-  run: () => Promise<boolean>;
 }
 
 /** What the window says after an edit, and whether it went wrong. */
@@ -94,22 +70,6 @@ export function editNote(report: MusicEditReport): EditNote {
       };
     }
   }
-}
-
-/**
- * The playlists and folders whose Send edits switch is still on, by name
- * (and the top level), when editing is turned back on: sending would resume
- * without the question each switch asked when it was turned on.
- */
-export function stillSending(
-  before: { mode: string; send: readonly string[]; sendTop: boolean } | null,
-  next: { mode: string; send: readonly string[]; sendTop: boolean },
-  nameOf: (id: string) => string,
-): string[] {
-  if (next.mode !== "shadow" || before?.mode === "shadow") return [];
-  // Only switches already on: one turned on just now was asked about.
-  const kept = next.send.filter((id) => before?.send.includes(id)).map(nameOf);
-  return next.sendTop && before?.sendTop ? [...kept, "the top level"] : kept;
 }
 
 /** Whether an edit changed Music: sent whole, or partway. */
@@ -217,7 +177,7 @@ export interface ReorderState {
 export function reorderRefusal({ node, inMusicOrder, hidden, busy }: ReorderState): string | null {
   if (node.held) return `${node.name} is on hold.`;
   if (!inMusicOrder) return "Sort by Music's order and clear the search to reorder.";
-  if (!node.live) return `Send edits is off for ${node.name}.`;
+  if (!node.live) return "Send edits to Music is off. Turn it on in Settings › iTunes.";
   if (hidden > 0) {
     return `${node.name} has ${hidden === 1 ? "1 song" : `${hidden} songs`} rbxport doesn't show (not downloaded, or Apple Music songs not in your library), so it can't be reordered here. Reorder it in Music.`;
   }

@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 const link = (over: Partial<MusicLinkState>): MusicLinkState => ({
-  mode: "shadow", ticks: [], send: [], sendTop: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [], late: [], ...over,
+  mode: "shadow", ticks: [], holds: [], suspended: null, paused: false, journal: "/j", pending: [], late: [], ...over,
 });
 const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label) ?? null;
 const noop = () => {};
@@ -63,7 +63,7 @@ describe("the iTunes status bar", () => {
   it("keeps an edit checked, not sent, in view until OK", () => {
     const onDismiss = vi.fn();
     const onShowLog = vi.fn();
-    const notSent = { text: "Checked, not sent (Send edits is off for the top level). Music would make \"A\". All checks matched.", failed: false };
+    const notSent = { text: "Checked, not sent (sending is suspended: an edit was cut off). Music would make \"A\". All checks matched.", failed: false };
     act(() => root.render(<ItunesStatus link={link({})} busy={false} onStop={noop} onShowLog={onShowLog} onChecked={noop} onThatWasMe={noop} notSent={notSent} onDismissNotSent={onDismiss} />));
     expect(host.textContent).toContain(notSent.text);
     act(() => button("Show Log")?.click());

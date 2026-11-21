@@ -362,9 +362,9 @@ pub enum Precondition {
 pub enum Mode {
     #[default]
     ReadOnly,
-    /// Editing on (§9.13): edits are checked and journalled, and sent only
-    /// to playlists switched to *Send edits*; every other edit stays in
-    /// shadow.
+    /// Editing on, Settings › iTunes › *Send edits to Music* (§9.13b):
+    /// edits are checked and journalled, and sent to every ticked playlist
+    /// and folder and the top level, unless a check holds them in shadow.
     Shadow,
 }
 
@@ -433,20 +433,6 @@ pub struct Suspension {
     pub at: String,
 }
 
-mod hex_set {
-    use std::collections::BTreeSet;
-
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(ids: &BTreeSet<u64>, s: S) -> Result<S::Ok, S::Error> {
-        crate::itunes_link::hex_list::serialize(&ids.iter().copied().collect::<Vec<_>>(), s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeSet<u64>, D::Error> {
-        crate::itunes_link::hex_list::deserialize(d).map(|ids| ids.into_iter().collect())
-    }
-}
-
 /// The link's own state, in the app-support folder. Created only when the
 /// iTunes section is turned on (R19).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,13 +447,13 @@ pub struct LinkStore {
     /// The latest request ids, oldest first.
     #[serde(default)]
     pub requests: VecDeque<String>,
-    /// Playlists and folders switched to *Send edits* (a folder passes its
-    /// switch to what is in it).
-    #[serde(default, with = "hex_set")]
-    pub send: BTreeSet<u64>,
-    /// *Send edits* for the top level: a new playlist or folder there.
+    /// Saved by a build where editing on means *Send edits to Music*:
+    /// everything ticked is sent to (§9.13b). A store without it was saved
+    /// when editing on meant only checking, or sending only where a
+    /// per-playlist switch was on: [`Self::move_to_one_switch`] turns
+    /// its editing off once.
     #[serde(default)]
-    pub send_top: bool,
+    pub sends_ticked: bool,
     #[serde(default)]
     pub holds: Vec<Hold>,
     #[serde(default)]
@@ -538,11 +524,20 @@ impl LinkStore {
         below(self.ticks.iter().copied(), snapshot)
     }
 
-    /// Every id switched to *Send edits* and everything under such a folder,
-    /// by the same walk as [`Self::ticked`].
-    #[must_use]
-    pub fn sending(&self, snapshot: &MusicSnapshot) -> HashSet<u64> {
-        below(self.send.iter().copied(), snapshot)
+    /// Moves a store saved before *Send edits to Music* on the safe side:
+    /// editing that was on (only checking, or sending only where a switch
+    /// was on) is turned off, so nothing starts sending to a playlist it did
+    /// not before; it is turned on again in Settings › iTunes. Whether the
+    /// store changed.
+    pub fn move_to_one_switch(&mut self) -> bool {
+        if std::mem::replace(&mut self.sends_ticked, true) {
+            return false;
+        }
+        if self.mode == Mode::Shadow {
+            self.mode = Mode::ReadOnly;
+            tracing::warn!(target: "music_link", "editing Music was turned off for the new Send edits to Music switch; turn it on in Settings › iTunes");
+        }
+        true
     }
 
     pub fn hold_on(&self, id: u64) -> Option<&Hold> {
@@ -602,7 +597,6 @@ impl LinkStore {
             }
         }
         push_new(&mut self.ticks, &before.ticks, &after.ticks);
-        self.send.extend(after.send.difference(&before.send));
         push_new(&mut self.created, &before.created, &after.created);
         for hold in &after.holds {
             if !before.holds.contains(hold) {
@@ -1489,7 +1483,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
 
     // 1. Mode, kill switch, a repeated request.
     if link.mode != Mode::Shadow {
-        return run.refuse("mode", "Editing Music playlists is turned off. Choose it in Choose Playlists.");
+        return run.refuse("mode", "Send edits to Music is off. Turn it on in Settings › iTunes.");
     }
     if env.paused() {
         return run.refuse("pause", "The iTunes link is paused.");
@@ -1497,7 +1491,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
     if link.requests.iter().any(|r| *r == request.request) {
         return run.refuse("repeat", "This edit was already handled.");
     }
-    run.pass("mode", "editing on: sent only where Send edits is on");
+    run.pass("mode", "editing on: sent to what is under iTunes");
 
     // 2. The library. A failure is reported and the remaining checks still
     // run, so the log shows everything; it always stops the edit being sent.
@@ -1795,14 +1789,11 @@ fn not_sent(
         return Some(NotSent::because("the check may change only its own sandbox playlist"));
     }
     if !canary {
-        // (iii) Every object it touches is switched on; a Create at the top
-        // by the top level's own switch.
-        if matches!(edit, MusicEdit::CreatePlaylist { parent: None, .. } | MusicEdit::CreateFolder { parent: None, .. }) && !link.send_top {
-            return Some(NotSent::because("Send edits is off for the top level"));
-        }
-        let sending = link.sending(snapshot);
-        if let Some(off) = edit.touched().into_iter().find(|id| !sending.contains(id)) {
-            return Some(NotSent::because(format!("Send edits is off for {}", name(off))));
+        // (iii) Every object it touches is under iTunes (ticked, or in a
+        // ticked folder); a Create at the top level always is.
+        let ticked = link.ticked(snapshot);
+        if let Some(off) = edit.touched().into_iter().find(|id| !ticked.contains(id)) {
+            return Some(NotSent::because(format!("{} isn't under iTunes", name(off))));
         }
         // (iv) This Music and macOS have passed the check.
         let check_first = |reason: String| Some(NotSent { reason, check_first: true });
@@ -2514,17 +2505,16 @@ impl<'a> Sending<'a> {
     }
 
     /// Records an event read back as meant: the target's count for the
-    /// shrink detector, and what a Create made, which joins the ticks and
-    /// the send set at once and is recorded for undo. Answers the target's
+    /// shrink detector, and what a Create made, which joins the ticks at
+    /// once and is recorded for undo. Answers the target's
     /// entries as read back.
     fn verified(&mut self, step: &Step, target: Option<u64>, before: &Ids, back: &ReadBack) {
         if let Some(made) = back.made {
             let link = &mut *self.link;
-            // Made in a folder, it is ticked and switched on through it; at
-            // the top level it gets its own tick and switch.
+            // Made in a folder, it is ticked through it; at the top level it
+            // gets its own tick.
             if matches!(step, Step::Make { parent: None, .. }) && !link.ticks.contains(&made) {
                 link.ticks.push(made);
-                link.send.insert(made);
             }
             link.created.push(made);
             self.made = Some(made);
@@ -4386,9 +4376,6 @@ pub mod app {
         pub mode: Mode,
         /// Node ids, as the tree names them.
         pub ticks: Vec<String>,
-        /// Node ids switched to *Send edits*.
-        pub send: Vec<String>,
-        pub send_top: bool,
         pub holds: Vec<HoldDto>,
         pub suspended: Option<Suspension>,
         pub paused: bool,
@@ -4429,8 +4416,6 @@ pub mod app {
         LinkDto {
             mode: store.mode,
             ticks: store.ticks.iter().map(|id| node_id(*id)).collect(),
-            send: store.send.iter().map(|id| node_id(*id)).collect(),
-            send_top: store.send_top,
             holds: store.holds.iter().map(|h| HoldDto { id: node_id(h.id), name: h.name.clone(), reason: h.reason.clone(), at: h.at.clone(), shrink: h.shrank_from.is_some() }).collect(),
             suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
@@ -4496,7 +4481,7 @@ pub mod app {
     /// Opens the link store when the section is turned on, creating it from
     /// the window's old ticks the first time only (§9.2).
     #[tauri::command]
-    pub async fn itunes_link_open(state: State<'_, Arc<AppState>>, legacy_ticks: Vec<String>) -> AppResult<LinkDto> {
+    pub async fn itunes_link_open<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, legacy_ticks: Vec<String>) -> AppResult<LinkDto> {
         let dir = dir(&state);
         let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_link_open", move || {
@@ -4507,10 +4492,13 @@ pub mod app {
             let mut store = if let Some(store) = LinkStore::load(&dir)? {
                 store
             } else {
-                let store = LinkStore { ticks: parse_ticks(&legacy_ticks), ..LinkStore::default() };
+                let store = LinkStore { ticks: parse_ticks(&legacy_ticks), sends_ticked: true, ..LinkStore::default() };
                 store.save(&dir)?;
                 store
             };
+            if store.move_to_one_switch() {
+                store.save(&dir)?;
+            }
             // Held in memory even if this save fails: the journal holds them
             // again at the next start.
             if suspend_at_start(&mut store, &Journal::at(&dir)) {
@@ -4525,6 +4513,8 @@ pub mod app {
             drop(link);
             crate::itunes_link::judge_latest();
             let out = current()?;
+            // A Settings window opened before the link can show its switch now.
+            let _ = tauri::Emitter::emit(&app, "itunes:link", ());
             let editing = LINK.lock().as_ref().is_some_and(|(_, store)| store.mode == Mode::Shadow);
             if editing {
                 editing_started(backups);
@@ -4595,10 +4585,12 @@ pub mod app {
         .await
     }
 
-    /// Read-only, or shadow. Choosing shadow records which library is open,
-    /// so an edit can never go to another one (§8a item 1).
+    /// Settings › iTunes › *Send edits to Music*: read-only, or editing that
+    /// sends to everything ticked. Choosing it records which library is
+    /// open, so an edit can never go to another one (§8a item 1). The main
+    /// window is told (`itunes:link`), as Settings may be a window of its own.
     #[tauri::command]
-    pub async fn itunes_set_mode(state: State<'_, Arc<AppState>>, mode: Mode) -> AppResult<LinkDto> {
+    pub async fn itunes_set_mode<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, mode: Mode) -> AppResult<LinkDto> {
         let backups = crate::music_backup::root(&state.backup_destination());
         blocking("itunes_set_mode", move || {
             let identity = match mode {
@@ -4612,6 +4604,7 @@ pub mod app {
                 }
                 Ok(dto(dir, store))
             })?;
+            let _ = tauri::Emitter::emit(&app, "itunes:link", ());
             // After `LINK` is released: the backup reads it.
             if mode == Mode::Shadow {
                 editing_started(backups);
@@ -4634,19 +4627,6 @@ pub mod app {
     #[tauri::command]
     pub fn itunes_link_state() -> AppResult<LinkDto> {
         current()
-    }
-
-    /// The *Send edits* switches: playlists and folders, and the top level.
-    #[tauri::command]
-    pub async fn itunes_set_send(send: Vec<String>, send_top: bool) -> AppResult<LinkDto> {
-        blocking("itunes_set_send", move || {
-            with_store(|dir, store| {
-                store.send = parse_ticks(&send).into_iter().collect();
-                store.send_top = send_top;
-                Ok(dto(dir, store))
-            })
-        })
-        .await
     }
 
     /// Stop: the running edit ends cleanly before its next event.

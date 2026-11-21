@@ -11,26 +11,7 @@
 }
 .row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; white-space: nowrap; }
 .pick { display: flex; flex: 1 1 auto; align-items: center; gap: 8px; min-width: 0; }
-/* Send edits: a playlist's own switch, at the row's end. */
-.send { display: flex; flex: none; align-items: center; gap: 4px; font-size: 11px; opacity: 0.8; }
 .name { overflow: hidden; text-overflow: ellipsis; }
 .count { margin-left: auto; padding-left: 12px; opacity: 0.6; }
 .problem { margin: 0 0 12px; line-height: 1.4; }
 
-.mode {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 8px 0 0;
-  padding: 6px 8px;
-  border: 1px solid var(--c-border, rgba(127, 127, 127, 0.3));
-  font-size: inherit;
-}
-
-.mode label {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.mode .top { margin-left: 20px; }

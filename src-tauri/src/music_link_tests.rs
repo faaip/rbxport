@@ -746,9 +746,11 @@ fn env_with(music: Fake) -> TestEnv {
     }
 }
 
+/// Editing on, DJ and Loose ticked, and this Music's version not yet
+/// checked: every edit is checked and kept in shadow, never sent.
 fn link() -> LinkStore {
     let identity = Identity { source: 1, library_url: "/Music/Library.musiclibrary".into() };
-    LinkStore { mode: Mode::Shadow, ticks: vec![DJ, LOOSE], identity: Some(identity), ..LinkStore::default() }
+    LinkStore { mode: Mode::Shadow, ticks: vec![DJ, LOOSE], identity: Some(identity), passed: Passed(Vec::new()), ..LinkStore::default() }
 }
 
 fn journal() -> (tempfile::TempDir, Journal) {
@@ -825,7 +827,7 @@ fn read_only_refuses_before_anything_is_read_or_journalled() {
     store.mode = Mode::ReadOnly;
     let request = request(&env, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
     let report = run(&env, &mut store, &journal, &request);
-    assert!(refused(&report).contains("turned off"));
+    assert!(refused(&report).contains("Send edits to Music is off"));
     assert_eq!(env.music.reads.get(), 0);
     assert!(!journal.path().exists());
 }
@@ -1582,10 +1584,9 @@ fn s7_passes_on_a_set_another_backup_made_while_it_waited() {
 
 // ---------------------------------------------------------------- sending (§9.13, P4b-1)
 
-/// A link with Send edits on for DJ (and so everything in it), Loose and the
-/// top level.
+/// A link that sends: [`link`] with this Music's version checked.
 fn sending_link() -> LinkStore {
-    LinkStore { send: [DJ, LOOSE].into_iter().collect(), send_top: true, ..link() }
+    LinkStore { passed: Passed::default(), ..link() }
 }
 
 /// Runs `edit` on a sending link with the journal watched by the Fake.
@@ -1618,38 +1619,65 @@ fn not_sent_for(store: &LinkStore, edit: &MusicEdit) -> Option<String> {
 }
 
 #[test]
+fn a_store_saved_before_the_one_switch_turns_editing_off_once() {
+    // Checking only (before sending existed), sending to some playlists, or
+    // to all: off either way, turned on again in Settings.
+    for old in [
+        r#"{"mode":"shadow","ticks":["00000000000000A1"]}"#,
+        r#"{"mode":"shadow","ticks":["00000000000000D1"],"send":["00000000000000D1"],"sendTop":true}"#,
+        r#"{"mode":"shadow","ticks":["00000000000000D1"],"send":[],"sendTop":false}"#,
+    ] {
+        let mut store: LinkStore = serde_json::from_str(old).unwrap();
+        assert!(store.move_to_one_switch(), "{old}");
+        assert_eq!(store.mode, Mode::ReadOnly, "{old}");
+        assert!(!store.move_to_one_switch(), "once");
+        let saved = serde_json::to_string(&store).unwrap();
+        assert!(saved.contains("\"sendsTicked\":true") && !saved.contains("\"send\""), "{saved}");
+    }
+    // Read-only already: only marked.
+    let mut off: LinkStore = serde_json::from_str(r#"{"mode":"readOnly","ticks":[]}"#).unwrap();
+    assert!(off.move_to_one_switch());
+    assert_eq!(off.mode, Mode::ReadOnly);
+    // Saved by this build with sending on: it stays on.
+    let saved = serde_json::to_string(&LinkStore { sends_ticked: true, ..link() }).unwrap();
+    let mut new: LinkStore = serde_json::from_str(&saved).unwrap();
+    assert!(!new.move_to_one_switch());
+    assert_eq!(new.mode, Mode::Shadow);
+}
+
+#[test]
 fn the_send_decision_table() {
     let append = |playlist| MusicEdit::Append { playlist, tracks: vec![track_pid(7)] };
     let remove = |playlist| MusicEdit::Remove { playlist, entries: vec![Entry { position: 0, track: track_pid(1) }] };
-    let on = |ids: &[u64], top: bool| LinkStore { send: ids.iter().copied().collect(), send_top: top, ..link() };
+    // Under iTunes: ticked, or in a ticked folder.
+    let on = |ids: &[u64]| LinkStore { ticks: ids.to_vec(), ..sending_link() };
     let sends = |store: &LinkStore, edit: MusicEdit| not_sent_for(store, &edit).is_none();
-    // (iii) Append and Remove: the target, its own switch or its folder's.
+    // (iii) Append and Remove: the target, ticked itself or through its folder.
     for edit in [append(HOUSE), remove(HOUSE)] {
-        assert!(sends(&on(&[DJ], false), edit.clone()), "inherited from the folder");
-        assert!(sends(&on(&[HOUSE], false), edit.clone()));
-        assert!(!sends(&on(&[DISCO, LOOSE], true), edit.clone()));
-        assert!(!sends(&on(&[], true), edit));
+        assert!(sends(&on(&[DJ]), edit.clone()), "inherited from the folder");
+        assert!(sends(&on(&[HOUSE]), edit.clone()));
+        assert!(!sends(&on(&[DISCO, LOOSE]), edit.clone()));
+        assert!(not_sent_for(&on(&[]), &edit).unwrap().contains("isn't under iTunes"));
     }
-    // Rename: the object itself; a folder's switch does not climb up.
+    // Rename: the object itself; a folder's tick does not climb up.
     let rename = |id| MusicEdit::Rename { id, name: "x".into() };
-    assert!(sends(&on(&[DJ], false), rename(DJ)));
-    assert!(sends(&on(&[DJ], false), rename(EMPTYDIR)));
-    assert!(!sends(&on(&[HOUSE], false), rename(DJ)));
+    assert!(sends(&on(&[DJ]), rename(DJ)));
+    assert!(sends(&on(&[DJ]), rename(EMPTYDIR)));
+    assert!(!sends(&on(&[HOUSE]), rename(DJ)));
     // Move: the playlist and the destination.
     let mv = MusicEdit::Move { id: LOOSE, into: EMPTYDIR };
-    assert!(!sends(&on(&[LOOSE], true), mv.clone()));
-    assert!(!sends(&on(&[EMPTYDIR], true), mv.clone()));
-    assert!(sends(&on(&[LOOSE, EMPTYDIR], false), mv.clone()));
-    assert!(sends(&on(&[LOOSE, DJ], false), mv));
-    // Create: the parent folder, or the top level's own switch.
+    assert!(!sends(&on(&[LOOSE]), mv.clone()));
+    assert!(!sends(&on(&[EMPTYDIR]), mv.clone()));
+    assert!(sends(&on(&[LOOSE, EMPTYDIR]), mv.clone()));
+    assert!(sends(&on(&[LOOSE, DJ]), mv));
+    // Create: in a folder under iTunes, or at the top level, always.
     let make = |parent| MusicEdit::CreatePlaylist { parent, name: "New".into() };
     let make_folder = |parent| MusicEdit::CreateFolder { parent, name: "New".into() };
-    assert!(sends(&on(&[], true), make(None)));
-    assert!(!sends(&on(&[DJ, LOOSE], false), make(None)));
-    assert!(sends(&on(&[DJ], false), make_folder(Some(DJ))));
-    assert!(!sends(&on(&[], true), make_folder(Some(DJ))), "the top level's switch is not a folder's");
+    assert!(sends(&on(&[]), make(None)));
+    assert!(sends(&on(&[DJ]), make_folder(Some(DJ))));
+    assert!(!sends(&on(&[LOOSE]), make_folder(Some(DJ))));
     // (ii) Deletes never, whatever is on.
-    let all = on(&[DJ, LOOSE, HOUSE, DISCO, EMPTYDIR], true);
+    let all = on(&[DJ, LOOSE]);
     for edit in [MusicEdit::DeletePlaylist { id: DISCO }, MusicEdit::DeleteFolder { id: EMPTYDIR }] {
         assert!(not_sent_for(&all, &edit).unwrap().contains("deleting"));
     }
@@ -1673,12 +1701,12 @@ fn the_send_decision_table() {
 fn an_edit_sends_only_when_decided_and_says_why_not_otherwise() {
     let env = self::env();
     let (report, _dir, journal) = send(&env, &mut link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
-    match &report.verdict {
-        Verdict::Checked { sound: true, not_sent, check_first: false } => assert!(not_sent.contains("Send edits is off for \"HOUSE\""), "{not_sent}"),
+    let reason = match &report.verdict {
+        Verdict::Checked { sound: true, not_sent, check_first: true } if not_sent.starts_with("check first") => not_sent.clone(),
         other => panic!("{other:?}"),
-    }
+    };
     assert_eq!(env.music.sends.get(), 0);
-    assert_eq!(begin_of(&journal), (false, Some("Send edits is off for \"HOUSE\"".into())));
+    assert_eq!(begin_of(&journal), (false, Some(reason)));
     let (report, _dir, journal) = send(&env, &mut sending_link(), MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
     assert_eq!(report.verdict, Verdict::Sent { events: 1 });
     assert_eq!(begin_of(&journal), (true, None));
@@ -1689,25 +1717,25 @@ fn an_edit_sends_only_when_decided_and_says_why_not_otherwise() {
 /// while the edit runs (the app's store, not the edit's copy) neither stops
 /// it nor comes back on when the edit's changes are merged.
 #[test]
-fn a_switch_turned_off_while_an_edit_runs_neither_stops_it_nor_comes_back_on() {
+fn sending_turned_off_while_an_edit_runs_neither_stops_it_nor_comes_back_on() {
     let env = self::env();
     let mut held = sending_link();
     let before = held.clone();
     let mut copy = before.clone();
-    held.send.clear();
+    held.mode = Mode::ReadOnly;
     let (report, _dir, _journal) = send(&env, &mut copy, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7), track_pid(8), track_pid(9)] });
     assert_eq!(report.verdict, Verdict::Sent { events: 3 });
     held.merge_edit(&before, &copy);
-    assert_eq!(held.send, BTreeSet::new());
+    assert_eq!(held.mode, Mode::ReadOnly);
     assert_eq!(held.requests.len(), 1);
 }
 
 #[test]
-fn a_move_into_a_folder_that_is_not_send_enabled_runs_in_shadow() {
+fn a_move_into_a_folder_not_under_itunes_is_refused() {
     let env = self::env();
-    let mut store = LinkStore { send: [LOOSE].into_iter().collect(), send_top: true, ..link() };
+    let mut store = LinkStore { ticks: vec![LOOSE], ..sending_link() };
     let (report, _dir, _journal) = send(&env, &mut store, MusicEdit::Move { id: LOOSE, into: EMPTYDIR });
-    assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("\"Empty\"")), "{report:?}");
+    assert!(refused(&report).contains("Only ticked playlists"), "{report:?}");
     assert_eq!(env.music.sends.get(), 0);
     assert_eq!(env.music.playlist(104).unwrap().parent, None);
 }
@@ -1726,7 +1754,7 @@ fn a_non_canary_edit_never_sends_while_the_version_is_unpassed() {
 #[test]
 fn deletes_never_send() {
     let env = self::env();
-    let mut store = LinkStore { send: [DJ, LOOSE, DISCO, EMPTYDIR].into_iter().collect(), ..sending_link() };
+    let mut store = sending_link();
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::DeletePlaylist { id: DISCO });
     assert!(matches!(report.verdict, Verdict::NeedsConfirmation { .. }));
     for (edit, count) in [(MusicEdit::DeletePlaylist { id: DISCO }, 1), (MusicEdit::DeleteFolder { id: EMPTYDIR }, 0)] {
@@ -1766,7 +1794,7 @@ fn a_remove_that_empties_a_playlist_passes_its_read_backs() {
 }
 
 #[test]
-fn a_create_in_a_folder_passes_and_joins_the_ticks_and_the_send_set() {
+fn a_create_in_a_folder_passes_and_joins_the_ticks() {
     let env = self::env();
     let mut store = sending_link();
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreatePlaylist { parent: Some(DJ), name: "New".into() });
@@ -1774,16 +1802,16 @@ fn a_create_in_a_folder_passes_and_joins_the_ticks_and_the_send_set() {
     let made = env.music.playlists.borrow().iter().find(|p| p.name == "New").map(|p| (p.pid, p.parent)).unwrap();
     assert_eq!(made.1, Some(DJ));
     assert_eq!(store.created, vec![made.0]);
-    // In a folder it is ticked and switched on through the folder, so turning
-    // the folder's switch off turns it off too.
-    assert!(!store.ticks.contains(&made.0) && !store.send.contains(&made.0));
-    assert!(store.sending(&env.music.snapshot()).contains(&made.0));
-    // At the top level, with the top level's switch, it gets its own.
+    // In a folder it is ticked through the folder, so unticking the folder
+    // takes it out too.
+    assert!(!store.ticks.contains(&made.0));
+    assert!(store.ticked(&env.music.snapshot()).contains(&made.0));
+    // At the top level it gets its own tick.
     let (report, _dir, _j) = send(&env, &mut store, MusicEdit::CreateFolder { parent: None, name: "Top".into() });
     assert_eq!(report.verdict, Verdict::Sent { events: 1 });
     let top = *store.created.last().unwrap();
     assert_eq!(store.created.len(), 2);
-    assert!(store.ticks.contains(&top) && store.send.contains(&top));
+    assert!(store.ticks.contains(&top));
 }
 
 #[test]
@@ -2114,26 +2142,25 @@ fn holds_and_the_suspension_survive_a_restart() {
 #[test]
 fn the_store_merges_an_edit_field_by_field() {
     let version = Passed::default().0[0].clone();
-    let before = LinkStore { ticks: vec![DJ], send: [DJ].into_iter().collect(), ..link() };
-    // The app's store moved on while the edit ran: a tick added, Send
+    let before = LinkStore { ticks: vec![DJ], ..link() };
+    // The app's store moved on while the edit ran: a tick added, sending
     // turned off, another request handled.
     let mut held = before.clone();
     held.ticks.push(LOOSE);
-    held.send.clear();
+    held.mode = Mode::ReadOnly;
     held.remember("meanwhile");
     // The edit made a playlist, remembered its request, held HOUSE, and
     // took its version off after a hard-rule trip.
     let mut after = before.clone();
     after.remember("edit");
     after.ticks.push(0xE1);
-    after.send.insert(0xE1);
     after.created.push(0xE1);
     after.holds.push(Hold { id: HOUSE, name: "HOUSE".into(), reason: "r".into(), at: String::new(), shrank_from: None });
     after.suspended = Some(Suspension { reason: "r".into(), at: String::new() });
     after.passed.0.retain(|v| *v != version);
     held.merge_edit(&before, &after);
     assert_eq!(held.ticks, [DJ, LOOSE, 0xE1]);
-    assert_eq!(held.send, [0xE1].into_iter().collect());
+    assert_eq!(held.mode, Mode::ReadOnly);
     assert_eq!(held.created, [0xE1]);
     assert_eq!(held.requests, ["meanwhile", "edit"]);
     assert_eq!(held.holds.len(), 1);
@@ -2146,7 +2173,7 @@ fn the_store_merges_an_edit_field_by_field() {
     // A store from before sending loads with nothing switched on and the
     // seeded version.
     let old: LinkStore = serde_json::from_str(r#"{"mode":"shadow","ticks":["A1"]}"#).unwrap();
-    assert!(old.send.is_empty() && !old.send_top && old.holds.is_empty() && old.suspended.is_none());
+    assert!(old.holds.is_empty() && old.suspended.is_none());
     assert_eq!(old.passed, Passed::default());
 }
 
@@ -2561,10 +2588,10 @@ fn an_undo_is_sent_or_refused_never_run_in_shadow_and_its_entry_is_kept() {
     let env = self::env();
     let mut store = sending_link();
     let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
-    // Send edits turned off for it since.
-    let mut off = LinkStore { send: [LOOSE].into_iter().collect(), ..store.clone() };
+    // Sending turned off since.
+    let mut off = LinkStore { mode: Mode::ReadOnly, ..store.clone() };
     let (report, _d) = undo(&env, &mut off, &done);
-    assert!(refused(&report).contains("Send edits is off"), "{report:?}");
+    assert!(refused(&report).contains("Send edits to Music is off"), "{report:?}");
     assert!(!report.stale);
     // On hold.
     let mut held = store.clone();
@@ -2904,7 +2931,7 @@ fn the_canary_exception_covers_only_its_own_playlist() {
     let create = MusicEdit::CreatePlaylist { parent: Some(SANDBOX_DIR), name: CANARY.into() };
     assert_eq!(decide(&create, &Purpose::Canary), None);
     // From the window, the same edit is not sent.
-    assert!(decide(&create, &Purpose::Window).unwrap().contains("Send edits is off"));
+    assert!(decide(&create, &Purpose::Window).unwrap().contains("check first"));
     // The canary may not touch anything else.
     let elsewhere = MusicEdit::Append { playlist: HOUSE, tracks: vec![DUMMY] };
     assert!(decide(&elsewhere, &Purpose::Canary).unwrap().contains("only its own"));
@@ -3017,7 +3044,7 @@ fn a_refused_undo_is_kept_or_dropped_by_why_and_a_sent_one_moves_to_redo() {
     let done = sent(&env, &mut store, MusicEdit::Append { playlist: HOUSE, tracks: vec![track_pid(7)] });
     // Kept: sending off for it.
     let (mut history, entry) = history_with(done.clone());
-    let mut off = LinkStore { send: [LOOSE].into_iter().collect(), ..store.clone() };
+    let mut off = LinkStore { mode: Mode::ReadOnly, ..store.clone() };
     let (report, _d) = undo(&env, &mut off, &done);
     assert!(matches!(settle(&mut history, true, &entry, Ok(&report)), Err(Unsettled::Kept(_))));
     assert_eq!(history.music_next(true).map(|e| e.seq), Some(entry.seq));

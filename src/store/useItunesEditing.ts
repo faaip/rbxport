@@ -4,8 +4,9 @@
  * (docs/plans/music-app-live-link.md §9.2).
  *
  * Every edit goes to the backend with the state the window showed, which
- * checks it, logs it, and sends it to Music only where Send edits is on
- * (docs/plans/music-app-live-link.md §9.13); elsewhere nothing is sent. One
+ * checks it, logs it, and sends it to Music while Settings › iTunes › Send
+ * edits to Music is on (docs/plans/music-app-live-link.md §9.13b); off,
+ * nothing is sent. One
  * edit at a time; the window shows what Music holds, never an edit Music
  * has not confirmed. A playlist on hold takes no edit until checked: the
  * window offers none, and the backend refuses one.
@@ -17,8 +18,8 @@ import type { ConfirmLabels } from "@/ipc/confirmHost";
 import type { MusicEdit, MusicExpected, MusicLinkState, TreeNode } from "@/ipc/types";
 import { errorMessage } from "@/lib/errorMessage";
 import {
-  ANOTHER_EDIT_RUNNING, appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, sendQuestion, topLevelOff, tracksToAppend,
-  type EditNote, type NameWarning,
+  ANOTHER_EDIT_RUNNING, appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, tracksToAppend,
+  type EditNote,
 } from "@/lib/itunesEdit";
 import { itunesLabel } from "@/lib/itunes";
 import type { Itunes } from "./useItunes";
@@ -44,9 +45,7 @@ export interface ItunesEditing {
    */
   reorder: (viewId: number, keys: readonly string[]) => Promise<boolean>;
   /** Resolves to whether it took: a failure has been reported. */
-  setMode: (mode: MusicLinkState["mode"]) => Promise<boolean>;
   setTicks: (ticks: readonly string[]) => Promise<boolean>;
-  setSend: (send: readonly string[], sendTop: boolean) => Promise<boolean>;
   pause: (on: boolean) => void;
   /** I've Checked It in Music: clears the holds after edits rbxport sent, and the suspension. */
   clearHolds: () => void;
@@ -77,8 +76,8 @@ export interface ItunesEditingDeps {
   ask: (message: string, labels: ConfirmLabels) => Promise<boolean>;
   /** The Add / Skip question for tracks already in the playlist; null cancels. */
   askDuplicates: (held: number, total: number, name: string) => Promise<boolean | null>;
-  /** Asks for a new playlist's or folder's name, saying `warning` first; null when cancelled. */
-  askName: (title: string, initial: string, warning?: NameWarning) => Promise<string | null>;
+  /** Asks for a new playlist's or folder's name; null when cancelled. */
+  askName: (title: string, initial: string) => Promise<string | null>;
   untitled: { playlist: string; folder: string };
 }
 
@@ -88,10 +87,6 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
   const [busy, setBusy] = useState(false);
   const [notSent, setNotSent] = useState<EditNote | null>(null);
   const dismissNotSent = useCallback(() => setNotSent(null), []);
-  const linkNow = useRef(link);
-  useLayoutEffect(() => {
-    linkNow.current = link;
-  }, [link]);
   const running = useRef(false);
   /** The version check was offered once this session: not after every edit. */
   const offeredCheck = useRef(false);
@@ -120,7 +115,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
         answer = await backend.itunesCanary();
       }
       if (answer.kind === "passed") {
-        report(`Music ${answer.version.music} on macOS ${answer.version.os} passed the check. Edits are sent again where Send edits is on.`);
+        report(`Music ${answer.version.music} on macOS ${answer.version.os} passed the check. Edits are sent to Music again.`);
       }
     } catch (e) {
       refuse(`The check did not pass: ${errorMessage(e)}`);
@@ -297,29 +292,18 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     }
   }, [refuse, setLink]);
 
-  const setMode = useCallback((mode: MusicLinkState["mode"]) => call((b) => b.itunesSetMode(mode)), [call]);
   const setTicks = useCallback((ticks: readonly string[]) => call((b) => b.itunesSetTicks(ticks)), [call]);
-  const setSend = useCallback((ids: readonly string[], top: boolean) => call((b) => b.itunesSetSend(ids, top)), [call]);
-  /** Turns the top level's Send edits on, asking first as Choose Playlists does; the other switches as they are then. */
-  const sendTop = useCallback(async () => {
-    if (!(await ask(sendQuestion("the top level"), { yes: "Send Edits", no: "Cancel" }))) return false;
-    const now = linkNow.current;
-    return now !== null && setSend(now.send, true);
-  }, [ask, setSend]);
   const newPlaylist = useCallback((parent: TreeNode, folder: boolean) => {
     const inFolder = parent.kind === "itunesFolder";
     const at = inFolder ? musicHex(parent.id) : null;
-    // A Create at the top level with its Send edits off is only checked: said before the name is typed.
-    const off = inFolder ? null : topLevelOff(linkNow.current);
-    const warning = off === null ? undefined : { text: off, action: "Turn on for the top level", run: sendTop };
     void (async () => {
-      const name = await askName(folder ? "New Folder" : "New Playlist", folder ? untitled.folder : untitled.playlist, warning);
+      const name = await askName(folder ? "New Folder" : "New Playlist", folder ? untitled.folder : untitled.playlist);
       if (name === null) return;
       // Taken after the name is typed, from the newest read.
       const expected = inFolder ? expectedOf(parent.id) : latest.current?.top ?? null;
       await send(folder ? { kind: "createFolder", parent: at, name } : { kind: "createPlaylist", parent: at, name }, [expected], [parent.id]);
     })();
-  }, [askName, expectedOf, send, sendTop, untitled]);
+  }, [askName, expectedOf, send, untitled]);
 
   const pause = useCallback((on: boolean) => void call((b) => b.itunesPause(on)), [call]);
   const refreshLink = useCallback(() => {
@@ -337,7 +321,7 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
 
   return useMemo(() => ({
     editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks, reorder,
-    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate,
+    setTicks, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate,
   }), [editing, busy, stop, newPlaylist, rename, remove, moveTo, append, removeTracks, reorder,
-    setMode, setTicks, setSend, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate]);
+    setTicks, pause, clearHolds, clearShrink, showLog, runCheck, refreshLink, notSent, dismissNotSent, clearLate]);
 }

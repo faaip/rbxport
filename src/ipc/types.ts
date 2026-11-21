@@ -1139,6 +1139,8 @@ export interface Backend {
   itunesWatch(on: boolean): Promise<boolean>;
   /** A change in Music was read; the payload is the new generation. */
   onItunesChanged(listener: (generation: number) => void): () => void;
+  /** Send edits to Music was turned on or off, maybe in the Settings window. */
+  onItunesLinkChanged(listener: () => void): () => void;
   /**
    * Opens the iTunes link's own store when the section is turned on. The
    * first time, it is made from the window's old ticks (`legacyTicks`);
@@ -1148,12 +1150,14 @@ export interface Backend {
   /** The link's state now, as a read of Music may have held a playlist that shrank. */
   itunesLinkState(): Promise<MusicLinkState>;
   itunesSetTicks(ticks: readonly string[]): Promise<MusicLinkState>;
-  /** Shadow mode asks Music which library is open and records it. */
+  /**
+   * Settings › iTunes › Send edits to Music: "shadow" sends edits to every
+   * ticked playlist and the top level, and asks Music which library is open
+   * and records it. Every window hears `onItunesLinkChanged`.
+   */
   itunesSetMode(mode: MusicLinkState["mode"]): Promise<MusicLinkState>;
   /** Pause iTunes Edits: refuses every edit until unpaused. */
   itunesPause(on: boolean): Promise<MusicLinkState>;
-  /** The Send edits switches: node ids, and the top level's own. */
-  itunesSetSend(send: readonly string[], sendTop: boolean): Promise<MusicLinkState>;
   /** Stop: the running iTunes edit ends cleanly before its next event. */
   itunesStop(): Promise<void>;
   /** I've Checked It in Music: clears the holds after edits rbxport sent, and the suspension. */
@@ -1168,7 +1172,7 @@ export interface Backend {
   itunesCanary(): Promise<MusicCanary>;
   /** Records the sandbox the person confirmed for the version check. */
   itunesCanarySetup(folder: string, track: string, second: string): Promise<MusicLinkState>;
-  /** One edit: checked and logged, and sent to Music where Send edits is on. */
+  /** One edit: checked and logged, and sent to Music while Send edits to Music is on. */
   itunesEdit(request: MusicEditRequest): Promise<MusicEditReport>;
   /** Reveals the iTunes edit log in Finder. */
   itunesShowLog(): Promise<void>;
@@ -2487,14 +2491,13 @@ export interface MusicHold {
 
 /** The iTunes link's own state, held by the backend. */
 export interface MusicLinkState {
-  /** `shadow`: editing on. Edits are checked and logged, and sent only where Send edits is on. */
+  /**
+   * `shadow`: Settings › iTunes › Send edits to Music is on. Edits are
+   * checked and logged, and sent to what is ticked unless a check holds them.
+   */
   mode: "readOnly" | "shadow";
-  /** Ticked node ids (`music:…`). */
+  /** Ticked node ids (`music:…`); a ticked folder covers what is in it. */
   ticks: string[];
-  /** Node ids switched to Send edits; a folder's switch covers what is in it. */
-  send: string[];
-  /** Send edits for the top level: new playlists and folders there. */
-  sendTop: boolean;
   holds: MusicHold[];
   /** Why nothing is sent until the person has checked Music, or null. */
   suspended: { reason: string; at: string } | null;
