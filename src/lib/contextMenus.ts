@@ -438,8 +438,6 @@ export interface ItunesMenuOptions {
   paused?: boolean;
   /** Ticked folders a playlist can be moved into. */
   folders?: readonly MenuTarget[];
-  /** A folder with nothing in it, as rbxport last read: only that can be deleted. */
-  emptyFolder?: boolean;
 }
 
 /**
@@ -454,7 +452,7 @@ export function itunesTreeMenu(
   kind: "itunes" | "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist" = "itunes",
   options: ItunesMenuOptions = {},
 ): readonly MenuRow<ItunesTreeAction>[] {
-  const { editing = false, paused = false, folders = [], emptyFolder = false } = options;
+  const { editing = false, paused = false, folders = [] } = options;
   const create: MenuRow<ItunesTreeAction>[] = [
     { label: "Create New Playlist", action: "itunesNewPlaylist" },
     { label: "Create New Folder", action: "itunesNewFolder" },
@@ -482,14 +480,13 @@ export function itunesTreeMenu(
   }
   // The heading is not drawn, and a long list leaves no empty space to
   // right-click, so every list's menu also chooses and reloads.
-  return [...itunesListMenu(kind, editing, folders, emptyFolder, create), SEPARATOR, ...choose];
+  return [...itunesListMenu(kind, editing, folders, create), SEPARATOR, ...choose];
 }
 
 function itunesListMenu(
   kind: "itunesFolder" | "itunesPlaylist" | "itunesSmartPlaylist",
   editing: boolean,
   folders: readonly MenuTarget[],
-  emptyFolder: boolean,
   create: readonly MenuRow<ItunesTreeAction>[],
 ): MenuRow<ItunesTreeAction>[] {
   // Reading Music onto a stick needs no editing (docs/plans/music-to-usb.md §7).
@@ -504,7 +501,8 @@ function itunesListMenu(
       ...create,
       SEPARATOR,
       { label: "Rename", action: "itunesRename" },
-      { label: "Delete Folder", action: emptyFolder ? "itunesDelete" : null },
+      // What is in it is deleted first, after one question that lists it.
+      { label: "Delete Folder", action: "itunesDelete" },
     ];
   }
   return [

@@ -103,7 +103,8 @@ pub enum MusicEdit {
         #[serde(with = "hex_id")]
         id: u64,
     },
-    /// An empty folder only.
+    /// A folder with no playlists in it: the window deletes what is in it
+    /// first, one edit each (§9.13c).
     DeleteFolder {
         #[serde(with = "hex_id")]
         id: u64,
@@ -347,8 +348,8 @@ pub enum Precondition {
     /// compared: Music renumbers them by itself and swaps them between
     /// copies of a track (`reorder-research.md` §6a).
     Tracks(Vec<u64>),
-    /// What rbxport's own sent Create made: the only delete ever sent
-    /// (§9.13 (e)), and only while it is empty.
+    /// What rbxport's own sent Create made: undone by deleting it, and only
+    /// while it is empty (§9.13 (e)).
     Created(u64),
     /// The name or parent in `expected` says it all.
     Shown,
@@ -454,6 +455,10 @@ pub struct LinkStore {
     /// its editing off once.
     #[serde(default)]
     pub sends_ticked: bool,
+    /// Settings › iTunes › *Delete playlists and folders* (§9.13c): with
+    /// sending on, a delete the window asks for is sent. Off by default.
+    #[serde(default)]
+    pub send_deletes: bool,
     #[serde(default)]
     pub holds: Vec<Hold>,
     #[serde(default)]
@@ -538,6 +543,24 @@ impl LinkStore {
             tracing::warn!(target: "music_link", "editing Music was turned off for the new Send edits to Music switch; turn it on in Settings › iTunes");
         }
         true
+    }
+
+    /// *Send edits to Music* on or off. Off also turns *Delete playlists and
+    /// folders* off: it is asked about again each time sending is turned on.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        if mode == Mode::ReadOnly {
+            self.send_deletes = false;
+        }
+    }
+
+    /// *Delete playlists and folders*: only while edits are sent (§9.13c).
+    pub fn set_deletes(&mut self, on: bool) -> AppResult<()> {
+        if on && self.mode != Mode::Shadow {
+            return Err(AppError::new(ErrorKind::Conflict, "Turn on Send edits to Music first."));
+        }
+        self.send_deletes = on;
+        Ok(())
     }
 
     pub fn hold_on(&self, id: u64) -> Option<&Hold> {
@@ -1581,7 +1604,7 @@ pub fn run(env: &dyn Env, link: &mut LinkStore, journal: &Journal, request: &Edi
         Ok(steps) => steps,
         Err(reason) => return run.stale("music state", reason),
     };
-    let may_delete = match may_delete(request, &steps) { Ok(may) => may, Err(reason) => return run.stale("precondition", reason) };
+    let may_delete = match may_delete(request, &steps, &facts, &ids, link) { Ok(may) => may, Err(reason) => return run.stale("precondition", reason) };
     // The send decision (§9.13 item 1), once, here. An undo is sent or
     // refused: in shadow it would change nothing.
     let reorders = arranged.as_ref().is_some_and(|a| !a.moves.is_empty());
@@ -1660,15 +1683,27 @@ fn undo_precondition(request: &EditRequest, link: &LinkStore, ids: Option<&Ids>)
     }
 }
 
-/// The one playlist or folder an edit may delete: what rbxport's own sent
-/// Create made, being undone, in one delete of it empty, never its entries
-/// first (§9.13 (e)).
-fn may_delete(request: &EditRequest, steps: &[Step]) -> Result<Option<u64>, &'static str> {
-    let Purpose::Undo(Precondition::Created(made)) = &request.purpose else { return Ok(None) };
-    match steps {
-        [Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder] => Ok(Some(*made)),
-        _ => Err("It is no longer empty in Music, so it won't be deleted."),
+/// The one playlist or folder an edit may delete, checked again before its
+/// event is sent: what rbxport's own sent Create made, being undone, while
+/// it is still empty (§9.13 (e)); or, with *Delete playlists and folders*
+/// on, the one the window asked to delete (§9.13c). A folder is deleted
+/// only empty: the window deletes what is in it first, one edit each.
+fn may_delete(request: &EditRequest, steps: &[Step], facts: &Facts, ids: &Ids, link: &LinkStore) -> Result<Option<u64>, &'static str> {
+    let one = matches!(steps, [Step::DeletePlaylist | Step::DeleteEmptyFolder]);
+    match &request.purpose {
+        Purpose::Undo(Precondition::Created(made)) => {
+            let empty = ids.playlists.get(made).and_then(|id| facts.playlists.get(id)).is_some_and(|p| p.track_count == 0 && p.entries.is_empty());
+            if one && empty { Ok(Some(*made)) } else { Err("It is no longer empty in Music, so it won't be deleted.") }
+        }
+        Purpose::Window if one && link.send_deletes => Ok(request.edit.target()),
+        _ => Ok(None),
     }
+}
+
+/// Whether a sent edit goes on Edit › Undo. A delete does not: it has no
+/// Undo, like Music (§9.13c); it is still drawn as waiting.
+fn on_undo(applied: &Recorded) -> bool {
+    !matches!(applied, Recorded::Deleted { .. })
 }
 
 /// The window's verdict on an edit whose events ended in `outcome`, or why
@@ -1777,11 +1812,12 @@ fn not_sent(
     reorders: bool,
     name: &dyn Fn(u64) -> String,
 ) -> Option<NotSent> {
-    // (ii) The only delete ever sent undoes rbxport's own recorded Create
-    // (§9.13 (e)): `run` has checked it names that one, still empty.
+    // (ii) A delete is sent with *Delete playlists and folders* on (§9.13c),
+    // or when it undoes rbxport's own recorded Create (§9.13 (e)): `run` has
+    // checked it names that one, still empty.
     let undoes_create = matches!(purpose, Purpose::Undo(Precondition::Created(_)));
-    if matches!(edit, MusicEdit::DeletePlaylist { .. } | MusicEdit::DeleteFolder { .. }) && !undoes_create {
-        return Some(NotSent::because("deleting isn't sent to Music yet"));
+    if matches!(edit, MusicEdit::DeletePlaylist { .. } | MusicEdit::DeleteFolder { .. }) && !undoes_create && !link.send_deletes {
+        return Some(NotSent::because("Delete playlists and folders is off in Settings › iTunes"));
     }
     // The canary is the exception to (iii) and (iv), on its own playlist only.
     let canary = *purpose == Purpose::Canary;
@@ -2041,11 +2077,11 @@ fn confirmation_text(edit: &MusicEdit, n: u64, name: &dyn Fn(u64) -> String) -> 
     };
     match edit {
         MusicEdit::DeletePlaylist { id } => format!(
-            "Delete the playlist {} ({})?{stay} The playlist is also removed from your iPhone and other devices.",
+            "Delete the playlist {} ({})?{stay} The playlist is also removed from your iPhone and other devices. There's no Undo.",
             name(*id),
             count(n, "song", "songs"),
         ),
-        MusicEdit::DeleteFolder { id } => format!("Delete the empty folder {}? It is also removed from your iPhone and other devices.", name(*id)),
+        MusicEdit::DeleteFolder { id } => format!("Delete the empty folder {}? It is also removed from your iPhone and other devices. There's no Undo.", name(*id)),
         MusicEdit::Remove { playlist, .. } => format!(
             "Remove {} from {}?{stay} The playlist also changes on your iPhone and other devices.",
             count(n, "song", "songs"),
@@ -2194,7 +2230,9 @@ enum Step {
     /// `move (tracks first+1 thru last+1 of P) to end of P`, 0-based. Its
     /// read-back expects the order before it with that move applied.
     MoveRange(RangeMove),
-    DeleteEmptyPlaylist,
+    /// A whole playlist, entries and all (§9.13c): its songs stay in the
+    /// library. Only an undo of rbxport's own Create needs it empty.
+    DeletePlaylist,
     Make { class: Code, name: String, parent: Option<u64> },
     Rename { folder: bool, name: String },
     MoveInto { folder: u64 },
@@ -2218,11 +2256,8 @@ fn steps(edit: &MusicEdit, facts: &Facts, ids: &Ids, arranged: Option<&Arrangeme
             chosen.sort_by_key(|e| std::cmp::Reverse(e.position));
             chosen.into_iter().map(|Entry { position, track }| Step::Remove { position, track }).collect()
         }
-        MusicEdit::DeletePlaylist { id } => {
-            let live = entries_of(*id)?;
-            let n = u32::try_from(live.len()).map_err(|_| "The playlist is too long.")?;
-            (0..n).rev().zip(tracks(live).rev()).map(|(position, track)| Step::Remove { position, track }).chain([Step::DeleteEmptyPlaylist]).collect()
-        }
+        // One event, like Music (§9.13c): never its entries one by one.
+        MusicEdit::DeletePlaylist { .. } => vec![Step::DeletePlaylist],
         MusicEdit::CreatePlaylist { parent, name } => vec![Step::Make { class: USER_PLAYLIST, name: name.trim().to_owned(), parent: *parent }],
         MusicEdit::CreateFolder { parent, name } => vec![Step::Make { class: FOLDER_PLAYLIST, name: name.trim().to_owned(), parent: *parent }],
         // A folder by the class Music read for it just now.
@@ -2295,7 +2330,7 @@ fn build_event(step: &Step, target: Option<u64>, facts: &Facts, ids: &Ids) -> Op
             let (i, j) = one_based(*m);
             build::move_range(target_id()?, i, j)
         }
-        Step::DeleteEmptyPlaylist => build::delete_empty_playlist(target_id()?),
+        Step::DeletePlaylist => build::delete_playlist(target_id()?),
         Step::Make { class, name, parent } => build::make(*class, name, match parent {
             Some(p) => Some(*ids.playlists.get(p)?),
             None => None,
@@ -2382,7 +2417,7 @@ fn events(
                 return refused(next, "Music no longer has something this edit names.".into());
             };
             let (started_at, reads_before) = (env.now(), env.reads());
-            let depends = !applied.is_empty() && matches!(step, Step::Remove { .. } | Step::DeleteEmptyPlaylist | Step::Append { .. } | Step::MoveRange(_));
+            let depends = !applied.is_empty() && matches!(step, Step::Remove { .. } | Step::DeletePlaylist | Step::Append { .. } | Step::MoveRange(_));
             // A range move after one not sent would name other tracks by
             // index: its boundaries are probed only when nothing comes before.
             let ends = if depends { Vec::new() } else { boundaries(step, &ids, target) };
@@ -2612,7 +2647,8 @@ struct Baseline {
     /// A Remove's track, when the library held it: it must still after.
     removed: Option<u64>,
     /// A range move's ends (its first and last tracks), and those of them
-    /// the library held: those must still be there after.
+    /// the library held; or, for a playlist delete, its first, middle and
+    /// last library tracks (§9.13c): those must still be there after.
     ends: usize,
     moved: Vec<u64>,
     /// Every playlist's persistent ID, before a Create or a delete.
@@ -2630,8 +2666,13 @@ fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, 
     // A range move: its two ends, each a library track (2 reads), must
     // still be in the library after (`reorder-in-music.md` §5).
     let (mut ends, mut moved) = (0, Vec::new());
-    if let (Step::MoveRange(m), Some(entries)) = (step, target.and_then(|t| ids.entries.get(&t))) {
-        let mut tracks: Vec<u64> = [m.first, m.last].iter().filter_map(|i| entries.get(*i).map(|(_, t)| *t)).collect();
+    let picked = match (step, target.and_then(|t| ids.entries.get(&t))) {
+        (Step::MoveRange(m), Some(entries)) => Some((vec![m.first, m.last], entries)),
+        (Step::DeletePlaylist, Some(entries)) if !entries.is_empty() => Some((vec![0, entries.len() / 2, entries.len() - 1], entries)),
+        _ => None,
+    };
+    if let Some((at, entries)) = picked {
+        let mut tracks: Vec<u64> = at.iter().filter_map(|i| entries.get(*i).map(|(_, t)| *t)).collect();
         tracks.dedup();
         ends = tracks.len();
         for track in tracks {
@@ -2641,8 +2682,8 @@ fn baseline(music: &dyn Music, step: &Step, target: Option<u64>, facts: &Facts, 
         }
     }
     let pids = match (step, &ids.tree) {
-        (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, Some(tree)) => Some(tree.iter().map(|n| n.pid).collect()),
-        (Step::Make { .. } | Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder, None) => {
+        (Step::Make { .. } | Step::DeletePlaylist | Step::DeleteEmptyFolder, Some(tree)) => Some(tree.iter().map(|n| n.pid).collect()),
+        (Step::Make { .. } | Step::DeletePlaylist | Step::DeleteEmptyFolder, None) => {
             Some(music_shadow::read_pids(music, facts)?.into_iter().map(|(pid, _)| pid).collect())
         }
         _ => None,
@@ -2680,7 +2721,7 @@ fn hard_rule(music: &dyn Music, facts: &Facts, base: &Baseline, title: &str) -> 
     for track in &base.moved {
         match music_shadow::in_library(music, facts, *track) {
             Ok(true) => {}
-            Ok(false) => return HardRule::Broken { why: "A song is no longer in your library after it was moved within a playlist.".into(), version_off: true },
+            Ok(false) => return HardRule::Broken { why: "A song is no longer in your library after the event.".into(), version_off: true },
             Err(e) => return unread(e),
         }
     }
@@ -2889,7 +2930,7 @@ fn read_back(
             let found = format!("{} new: {}", new.len(), new.iter().map(|(pid, _)| format!("{} in {}", hex(*pid), place(*pid))).collect::<Vec<_>>().join(", "));
             ReadBack::settle(shows, applied, found, answer_error, one)
         }
-        Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder => {
+        Step::DeletePlaylist | Step::DeleteEmptyFolder => {
             // Only what was named is gone; every other playlist is still there
             // (a delete moves nothing, so parents are not read again).
             let Some(pid) = target else { return ReadBack::failed(None, "The edit names no playlist.".into()) };
@@ -3059,10 +3100,10 @@ fn send_events(
         }
         env.checked_at(age);
         let what = format!("{} ({} of {total})", run.report.what, sent + 1);
-        // The only delete sent is of the one recorded Create `run` checked
-        // (§9.13 (e)); the firewall checks again that it is empty.
-        if matches!(step, Step::DeleteEmptyPlaylist | Step::DeleteEmptyFolder) && (sending.may_delete.is_none() || sending.may_delete != target) {
-            return halt(sent, "Deleting isn't sent to Music yet.".into());
+        // A delete is sent only of the one `run` allowed (§9.13 (e), §9.13c):
+        // a second check behind not_sent (ii), on the send path itself.
+        if matches!(step, Step::DeletePlaylist | Step::DeleteEmptyFolder) && (sending.may_delete.is_none() || sending.may_delete != target) {
+            return halt(sent, "This delete names a playlist or folder it may not delete.".into());
         }
         let Some(event) = build_event(step, target, &facts, &ids) else {
             return halt(sent, "Music no longer has something this edit names.".into());
@@ -4376,6 +4417,8 @@ pub mod app {
         pub mode: Mode,
         /// Node ids, as the tree names them.
         pub ticks: Vec<String>,
+        /// Settings › iTunes › *Delete playlists and folders*.
+        pub send_deletes: bool,
         pub holds: Vec<HoldDto>,
         pub suspended: Option<Suspension>,
         pub paused: bool,
@@ -4416,6 +4459,7 @@ pub mod app {
         LinkDto {
             mode: store.mode,
             ticks: store.ticks.iter().map(|id| node_id(*id)).collect(),
+            send_deletes: store.send_deletes,
             holds: store.holds.iter().map(|h| HoldDto { id: node_id(h.id), name: h.name.clone(), reason: h.reason.clone(), at: h.at.clone(), shrink: h.shrank_from.is_some() }).collect(),
             suspended: store.suspended.clone(),
             paused: PAUSED.load(Ordering::SeqCst),
@@ -4598,7 +4642,7 @@ pub mod app {
                 Mode::ReadOnly => None,
             };
             let out = with_store(|dir, store| {
-                store.mode = mode;
+                store.set_mode(mode);
                 if identity.is_some() {
                     store.identity = identity;
                 }
@@ -4609,6 +4653,21 @@ pub mod app {
             if mode == Mode::Shadow {
                 editing_started(backups);
             }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Settings › iTunes › *Delete playlists and folders* (§9.13c). Every
+    /// window is told (`itunes:link`).
+    #[tauri::command]
+    pub async fn itunes_set_deletes<R: tauri::Runtime>(app: tauri::AppHandle<R>, on: bool) -> AppResult<LinkDto> {
+        blocking("itunes_set_deletes", move || {
+            let out = with_store(|dir, store| {
+                store.set_deletes(on)?;
+                Ok(dto(dir, store))
+            })?;
+            let _ = tauri::Emitter::emit(&app, "itunes:link", ());
             Ok(out)
         })
         .await
@@ -4950,7 +5009,7 @@ pub mod app {
                 return Err(AppError::new(ErrorKind::Conflict, why));
             }
             let report = run_one(&app, backups, &request)?;
-            if let Some(applied) = &report.applied {
+            if let Some(applied) = report.applied.as_ref().filter(|a| super::on_undo(a)) {
                 let label = label_now(applied);
                 state.edit_history.lock().record_music(label, applied.clone());
                 crate::commands::announce_history(&app, &state);

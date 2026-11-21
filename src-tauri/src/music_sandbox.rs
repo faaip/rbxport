@@ -606,8 +606,9 @@ fn sandbox_run() {
         |_, ids| build::move_into(ids.playlists[&a()], ids.playlists[&sub()]),
         |e| playlist(e, a()).is_some_and(|p| p.parent == Some(sub())),
     );
-    // 11–13. A delete is: remove every entry, one per event (Music takes no
-    // list), then delete the empty playlist.
+    // 11–13. Two removes, one entry per event (Music takes no list), then
+    // the delete. A window delete is one event whatever the playlist holds
+    // (§9.13c); the sandbox empties A first so this run's steps stay as run.
     for (n, left) in [(0, vec![d[2]]), (2, vec![])] {
         run.step(
             &format!("remove dummy {} from sandbox A", n + 1),
@@ -619,7 +620,7 @@ fn sandbox_run() {
             |e| entries_of(e, a()) == Some(left.clone()),
         );
     }
-    let deleted = run.step("delete the empty sandbox A", 0, |_, ids| build::delete_empty_playlist(ids.playlists[&a()]), |e| playlist(e, a()).is_none());
+    let deleted = run.step("delete the empty sandbox A", 0, |_, ids| build::delete_playlist(ids.playlists[&a()]), |e| playlist(e, a()).is_none());
     // Only right after this run deleted A: a skipped delete needs no relaunch.
     if deleted.is_some() {
         let process_before = crate::music_sender::music_process();

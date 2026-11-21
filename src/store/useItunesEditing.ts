@@ -19,7 +19,7 @@ import type { MusicEdit, MusicExpected, MusicLinkState, TreeNode } from "@/ipc/t
 import { errorMessage } from "@/lib/errorMessage";
 import {
   ANOTHER_EDIT_RUNNING, appendPlan, appendRefusal, changedMusic, editNote, editRequest, musicHex, tracksToAppend,
-  type EditNote,
+  type EditNote, folderContents, folderQuestion,
 } from "@/lib/itunesEdit";
 import { itunesLabel } from "@/lib/itunes";
 import type { Itunes } from "./useItunes";
@@ -80,6 +80,10 @@ export interface ItunesEditingDeps {
   askName: (title: string, initial: string) => Promise<string | null>;
   untitled: { playlist: string; folder: string };
 }
+
+/** How long a folder's delete waits for Music's library to show each child gone: 30 × 1 s. */
+const GONE_TRIES = 30;
+const GONE_EVERY_MS = 1000;
 
 export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, askName, untitled }: ItunesEditingDeps): ItunesEditing {
   const { library, link, setLink, readNow } = itunes;
@@ -148,7 +152,13 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
    * reported. Resolves to whether it changed Music. `of`: the nodes its
    * `expected` came from, for why one is missing.
    */
-  const send = useCallback(async (edit: MusicEdit, expected: readonly (MusicExpected | null)[], of: readonly string[] = []): Promise<boolean> => {
+  const send = useCallback(async (
+    edit: MusicEdit,
+    expected: readonly (MusicExpected | null)[],
+    of: readonly string[] = [],
+    /** Already asked, for this many songs: asking again means more would change, so it stops. */
+    preconfirmed?: number,
+  ): Promise<boolean> => {
     if (running.current) {
       refuse(ANOTHER_EDIT_RUNNING);
       return false;
@@ -168,7 +178,11 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
     setNotSent(null);
     try {
       const backend = await getBackend();
-      let answer = await backend.itunesEdit(editRequest(edit, shown));
+      let answer = await backend.itunesEdit(editRequest(edit, shown, preconfirmed === undefined ? undefined : { count: preconfirmed }));
+      if (answer.verdict.kind === "needsConfirmation" && preconfirmed !== undefined) {
+        refuse(`${nameOf(of[0] ?? "") || "A playlist"} changed in Music since you were asked. Nothing more was deleted.`);
+        return false;
+      }
       if (answer.verdict.kind === "needsConfirmation") {
         const { count, text } = answer.verdict;
         const deleting = edit.kind === "deletePlaylist" || edit.kind === "deleteFolder";
@@ -210,18 +224,58 @@ export function useItunesEditing({ itunes, report, refuse, ask, askDuplicates, a
         void runCheck();
       }
     }
-  }, [ask, nodeOf, readNow, refuse, report, runCheck, setLink]);
+  }, [ask, nameOf, nodeOf, readNow, refuse, report, runCheck, setLink]);
 
   const rename = useCallback((node: TreeNode, name: string) => {
     void send({ kind: "rename", id: musicHex(node.id), name }, [expectedOf(node.id)], [node.id]);
   }, [expectedOf, send]);
 
   const remove = useCallback((node: TreeNode) => {
-    const edit: MusicEdit = node.kind === "itunesFolder"
-      ? { kind: "deleteFolder", id: musicHex(node.id) }
-      : { kind: "deletePlaylist", id: musicHex(node.id) };
-    void send(edit, [expectedOf(node.id)], [node.id]);
-  }, [expectedOf, send]);
+    const inside = node.kind === "itunesFolder" ? folderContents(latest.current?.nodes ?? [], node.id) : [];
+    const deleting = (id: string, folder: boolean): MusicEdit => ({ kind: folder ? "deleteFolder" : "deletePlaylist", id: musicHex(id) });
+    if (inside.length === 0) {
+      void send(deleting(node.id, node.kind === "itunesFolder"), [expectedOf(node.id)], [node.id]);
+      return;
+    }
+    // A folder with playlists in it (§9.13c): asked once, with what is in
+    // it; then each playlist and folder inside, deepest first, as its own
+    // checked delete, and the folder last. A stop leaves the rest in place.
+    const smart = inside.find((n) => n.kind === "smart");
+    if (smart) {
+      refuse(`${node.name} holds the smart playlist ${smart.name}. Delete it in Music first.`);
+      return;
+    }
+    // Music's library shows a delete a moment after Music made it; the next
+    // one is checked against that read, so it waits for it (bounded).
+    const gone = async (id: string) => {
+      for (let tries = 0; latest.current?.nodes.some((n) => n.id === id); tries++) {
+        if (tries === GONE_TRIES) return false;
+        await new Promise((resolve) => window.setTimeout(resolve, GONE_EVERY_MS));
+        // Every 5th try reads Music itself, should its change notice not come.
+        const next = await readNow(tries % 5 === 4);
+        if (next) latest.current = next;
+      }
+      return true;
+    };
+    void (async () => {
+      if (!(await ask(folderQuestion(node.name, inside), { yes: "Delete", no: "Cancel" }))) return;
+      for (const child of [...inside].reverse()) {
+        // Moved out of the folder since the question: left alone, and the
+        // folder is not deleted around it.
+        if (!folderContents(latest.current?.nodes ?? [], node.id).some((n) => n.id === child.id)) {
+          refuse(`“${child.name}” is no longer in “${node.name}”, so it wasn't deleted. What's left stays in the folder.`);
+          return;
+        }
+        const folder = child.kind === "folder";
+        if (!(await send(deleting(child.id, folder), [expectedOf(child.id)], [child.id], folder ? 0 : child.count + child.notDownloaded))) return;
+        if (!(await gone(child.id))) {
+          refuse(`Music's library hasn't shown that “${child.name}” is gone yet. Delete “${node.name}” again in a moment; what's left stays in it.`);
+          return;
+        }
+      }
+      await send(deleting(node.id, true), [expectedOf(node.id)], [node.id], 0);
+    })();
+  }, [ask, expectedOf, readNow, refuse, send]);
 
   const moveTo = useCallback((node: TreeNode, folderId: string) => {
     void send({ kind: "move", id: musicHex(node.id), into: musicHex(folderId) }, [expectedOf(node.id), expectedOf(folderId)], [node.id, folderId]);

@@ -944,10 +944,10 @@ mod tests {
             ));
         }
         planned.push(plan(&music, &facts, &ids, "rename it", &build::rename(build::user_playlist(id), &format!("{} (shadow)", playlist.name))));
-        planned.push(plan(&music, &facts, &ids, "delete it while it has entries (must be refused)", &build::delete_empty_playlist(id)));
-        // Emptying a playlist is one remove per entry.
+        // A playlist goes with its entries in one event (§9.13c); its tracks stay in the library.
+        planned.push(plan(&music, &facts, &ids, "delete it with its entries", &build::delete_playlist(id)));
         for (entry, _) in entries {
-            planned.push(plan(&music, &facts, &ids, "remove an entry (emptying it, before a delete)", &build::remove_entry(id, *entry)));
+            planned.push(plan(&music, &facts, &ids, "remove an entry", &build::remove_entry(id, *entry)));
         }
         let mut sound = true;
         for p in &planned {

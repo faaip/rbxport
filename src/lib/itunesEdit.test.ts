@@ -122,10 +122,9 @@ describe("iTunes edits", () => {
     expect(labels(itunesTreeMenu("itunesFolder"))).toEqual(["Sync to USB…", ...choose]);
     expect(labels(itunesTreeMenu("itunesPlaylist", { editing: true, folders: [{ id: "music:D", name: "DJ" }] })))
       .toEqual(["Sync to USB…", "Rename", "Move To Folder", "Delete Playlist", ...choose]);
+    // A folder with playlists in it too: what is in it goes first, after one question.
     const folder = entriesOf(itunesTreeMenu("itunesFolder", { editing: true }));
-    expect(folder.find((r) => r.label === "Delete Folder")?.action).toBeNull();
-    const empty = entriesOf(itunesTreeMenu("itunesFolder", { editing: true, emptyFolder: true }));
-    expect(empty.find((r) => r.label === "Delete Folder")?.action).toBe("itunesDelete");
+    expect(folder.find((r) => r.label === "Delete Folder")?.action).toBe("itunesDelete");
     // A shrink alert is a hold, shown in the banner: no That Was Me.
     expect(labels(itunesTreeMenu("itunes", { editing: true })))
       .toEqual(["Choose Playlists…", "Reload iTunes Library", "Create New Playlist", "Create New Folder",

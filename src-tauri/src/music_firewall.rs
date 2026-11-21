@@ -565,14 +565,16 @@ impl Gate<'_> {
         self.writable_folder(id).map(|_| ())
     }
 
-    /// `delete`: entries of writable playlists, or one empty playlist or
-    /// folder. Never a track of the library, the application or a source.
+    /// `delete`: entries of writable playlists, one writable playlist with
+    /// its entries (its tracks stay in the library: only a built-in one's
+    /// would not, and those are never writable; §9.13c), or one folder with
+    /// no playlists in it. Never a track of the library, the application or
+    /// a source.
     fn delete(&self, event: &AppleEvent) -> Result<(), Refusal> {
         params(event, &[])?;
         let direct = event.direct.as_ref().ok_or(Refusal::Shape("direct object"))?;
         if let Some(id) = self.playlist_ref(direct) {
-            let playlist = self.writable_playlist(id)?;
-            return if playlist.track_count == 0 && playlist.entries.is_empty() { Ok(()) } else { Err(Refusal::NotEmpty(id)) };
+            return self.writable_playlist(id).map(|_| ());
         }
         if let Some(id) = self.folder_ref(direct) {
             let folder = self.writable_folder(id)?;
@@ -834,7 +836,8 @@ pub mod build {
         event(code::CORE, code::DUPLICATE, Some(library_track(library_playlist, track)), vec![(code::TO, user_playlist(to))])
     }
 
-    pub fn delete_empty_playlist(id: i64) -> AppleEvent {
+    /// Deletes a playlist; Music keeps its tracks in the library.
+    pub fn delete_playlist(id: i64) -> AppleEvent {
         event(code::CORE, code::DELETE, Some(user_playlist(id)), vec![])
     }
 
@@ -1285,9 +1288,14 @@ mod tests {
                     Effect::LibraryTrackDeleted(_) | Effect::FileTouched | Effect::Unknown => false,
                     Effect::EntryRemoved { playlist, .. } | Effect::Appended(playlist) | Effect::Reordered(playlist) => self.plain(*playlist),
                     Effect::Moved { playlist, to } => self.plain(*playlist) && self.plain_folder(*to),
+                    // A plain playlist with its entries (its tracks stay in the
+                    // library: `delete_playlist` deletes the library's only
+                    // for a built-in one), or a folder with nothing in it.
                     Effect::PlaylistDeleted(id) => {
                         let p = &self.playlists[id];
-                        p.ticked && p.entries.is_empty() && self.descendants(*id).len() == 1 && p.special != SPECIAL_MUSIC
+                        (self.plain(*id) || (self.plain_folder(*id) && p.entries.is_empty()))
+                            && self.descendants(*id).len() == 1
+                            && p.special != SPECIAL_MUSIC
                     }
                     Effect::Renamed(id) => self.plain(*id) || self.plain_folder(*id),
                     Effect::FieldSet { track, field } => {
@@ -1359,7 +1367,7 @@ mod tests {
             build::remove_entry(HOUSE, 203),
             build::append(LIB_PLAYLIST, 1003, HOUSE),
             build::append(LIB_PLAYLIST, 1005, EMPTY),
-            build::delete_empty_playlist(EMPTY),
+            build::delete_playlist(EMPTY),
             build::delete_empty_folder(EMPTY_FOLDER),
             build::make(USER_PLAYLIST, "New", None),
             build::make(FOLDER_PLAYLIST, "Crates", Some(DJ)),
@@ -1466,22 +1474,20 @@ mod tests {
     }
 
     #[test]
-    fn only_empty_playlists_and_folders_with_no_playlists_are_deleted() {
-        assert_eq!(refuses(&build::delete_empty_playlist(HOUSE)), Refusal::NotEmpty(HOUSE));
+    fn plain_playlists_with_their_entries_and_folders_with_no_playlists_are_deleted() {
+        // A plain, ticked playlist goes with its entries: they stay in the library.
+        accepts(&build::delete_playlist(HOUSE));
+        accepts(&build::delete_playlist(EMPTY));
         assert_eq!(refuses(&build::delete_empty_folder(DJ)), Refusal::NotEmpty(DJ));
         // No tracks, but a playlist inside: deleting it would delete that playlist.
         assert_eq!(refuses(&build::delete_empty_folder(HOLLOW_FOLDER)), Refusal::NotEmpty(HOLLOW_FOLDER));
         // A folder named as a playlist, and a playlist named as a folder.
-        assert_eq!(refuses(&build::delete_empty_playlist(EMPTY_FOLDER)), Refusal::NotWritable(EMPTY_FOLDER));
+        assert_eq!(refuses(&build::delete_playlist(EMPTY_FOLDER)), Refusal::NotWritable(EMPTY_FOLDER));
         assert_eq!(refuses(&build::delete_empty_folder(EMPTY)), Refusal::NotWritable(EMPTY));
         // Built-in, smart and unticked playlists are never deleted.
-        refuses(&build::delete_empty_playlist(MUSIC));
-        refuses(&build::delete_empty_playlist(SMART));
-        refuses(&build::delete_empty_playlist(HOLLOW_CHILD));
-        // Hidden cloud-only entries count: the facts' Apple Event count wins.
-        let mut facts = Fake::new().facts();
-        facts.playlists.get_mut(&EMPTY).unwrap().track_count = 1;
-        assert_eq!(check(&build::delete_empty_playlist(EMPTY), Some(&context(&facts))).unwrap_err(), Refusal::NotEmpty(EMPTY));
+        refuses(&build::delete_playlist(MUSIC));
+        refuses(&build::delete_playlist(SMART));
+        refuses(&build::delete_playlist(HOLLOW_CHILD));
     }
 
     #[test]
@@ -1853,7 +1859,8 @@ mod tests {
         let valid = [
             build::remove_entry(HOUSE, 201),
             build::append(LIB_PLAYLIST, 1003, HOUSE),
-            build::delete_empty_playlist(EMPTY),
+            build::delete_playlist(EMPTY),
+            build::delete_playlist(HOUSE),
             build::delete_empty_folder(EMPTY_FOLDER),
             build::make(USER_PLAYLIST, "New", Some(DJ)),
             build::rename(build::user_playlist(HOUSE), "H"),

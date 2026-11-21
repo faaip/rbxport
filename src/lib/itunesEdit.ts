@@ -7,7 +7,8 @@
  * check holds it; then it is checked and logged without sending, and the
  * notes say why.
  */
-import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicTrackMatch } from "@/ipc/types";
+import type { MusicEdit, MusicEditReport, MusicEditRequest, MusicExpected, MusicNode, MusicTrackMatch } from "@/ipc/types";
+import { inSubtrees } from "@/lib/itunes";
 
 /** A node id (`music:…`) as the persistent ID an edit names. */
 export function musicHex(nodeId: string): string {
@@ -183,4 +184,26 @@ export function reorderRefusal({ node, inMusicOrder, hidden, busy }: ReorderStat
   }
   if (busy) return ANOTHER_EDIT_RUNNING;
   return null;
+}
+
+/**
+ * Every playlist and folder inside a folder, in Music's order (each folder
+ * before what is in it), from the newest read: deleted last first, so a
+ * folder is empty when its turn comes (docs/plans/music-app-live-link.md §9.13c).
+ */
+export function folderContents(nodes: readonly MusicNode[], folderId: string): MusicNode[] {
+  const inside = inSubtrees(nodes, new Set([folderId]), true);
+  return nodes.filter((n) => inside.has(n.id));
+}
+
+/** The one question before a folder and what is in it are deleted. */
+export function folderQuestion(name: string, inside: readonly MusicNode[]): string {
+  const lists = inside.filter((n) => n.kind !== "folder");
+  const folders = inside.length - lists.length;
+  const what = [
+    lists.length === 1 ? "1 playlist" : `${lists.length} playlists`,
+    ...(folders === 0 ? [] : [folders === 1 ? "1 folder" : `${folders} folders`]),
+  ].join(" and ");
+  const named = inside.slice(0, 5).map((n) => `“${n.name}”`).join(", ") + (inside.length > 5 ? ` and ${inside.length - 5} more` : "");
+  return `Delete the folder “${name}” and the ${what} in it (${named})? Their songs stay in your library. They are also removed from your iPhone and other devices. There's no Undo. If it stops partway, what's left stays in the folder.`;
 }

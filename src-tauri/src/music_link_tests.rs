@@ -518,6 +518,11 @@ impl Fake {
                 let s = spec(&target);
                 let id = id_of(&target);
                 if s.class != TRACK {
+                    // A Music that took a deleted playlist's songs with it.
+                    if fault == Some(Fault::DeletesLibraryTrack) {
+                        let gone: Vec<u64> = self.playlists.borrow().iter().filter(|p| p.id == id).flat_map(|p| p.entries.iter().map(|(_, t)| *t)).collect();
+                        self.tracks.borrow_mut().retain(|t| !gone.contains(&t.pid));
+                    }
                     self.playlists.borrow_mut().retain(|p| p.id != id);
                     return Ok(Desc::Null);
                 }
@@ -936,23 +941,16 @@ fn a_large_removal_asks_once_with_its_count() {
 }
 
 #[test]
-fn deleting_a_playlist_removes_every_entry_last_first_then_the_empty_playlist() {
-    let mut music = library();
-    // Each read takes a third of a second: facts go stale within a chunk.
-    music.per_read = Duration::from_millis(333);
-    let env = env_with(music);
+fn deleting_a_playlist_is_one_event_whatever_it_holds() {
+    let env = env();
     let (_dir, journal) = journal();
     let ask = request(&env, MusicEdit::DeletePlaylist { id: BIG });
     let report = run(&env, &mut link(), &journal, &ask);
     assert!(matches!(report.verdict, Verdict::NeedsConfirmation { count: 60, .. }));
     let report = run(&env, &mut link(), &journal, &confirmed(ask, 60));
     assert!(sound(&report), "{report:?}");
-    assert_eq!(report.events.len(), 61);
-    assert!(report.events[0].aeprint.contains("4059"));
-    assert!(report.events[59].aeprint.contains("4000"));
-    assert!(report.events[60].aeprint.contains("delo"));
-    assert_eq!(report.events[60].outcome, EventOutcome::DependsOnEarlier);
-    assert!(env.music.facts_reads.get() > 4, "the facts were read again as they aged: {}", env.music.facts_reads.get());
+    assert_eq!(report.events.len(), 1);
+    assert!(report.events[0].aeprint.contains("delo") && report.events[0].aeprint.contains("cUsP"), "{}", report.events[0].aeprint);
 }
 
 #[test]
@@ -985,18 +983,13 @@ fn every_delete_asks_once_with_its_count_and_needs_a_backup_from_the_last_day() 
 }
 
 #[test]
-fn a_playlist_delete_names_its_songs_in_the_journal_but_not_in_the_window() {
+fn a_playlist_delete_says_its_songs_stay_and_names_none_of_them() {
     let env = env();
     let (_dir, journal) = journal();
     let report = run(&env, &mut link(), &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: DISCO }), 1));
     assert!(sound(&report), "{report:?}");
     assert!(report.what.contains("its songs stay in your library"), "{}", report.what);
     assert!(report.events.iter().all(|e| e.tracks.is_empty()), "{:?}", report.events);
-    let journalled: Vec<Vec<String>> = lines(&journal).into_iter().filter_map(|l| match l {
-        JournalLine::Event { tracks, .. } => Some(tracks),
-        _ => None,
-    }).collect();
-    assert_eq!(journalled[0], vec![format!("track {:X}", track_pid(4))]);
 }
 
 #[test]
@@ -1233,11 +1226,11 @@ fn every_event_is_checked_against_facts_at_most_five_seconds_old() {
         music.per_read = Duration::from_millis(per_read);
         let env = env_with(music);
         let (_dir, journal) = journal();
-        let report = run(&env, &mut link(), &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: BIG }), 60));
+        let report = run(&env, &mut link(), &journal, &empty_big(&env));
         assert!(sound(&report), "{per_read} ms: {report:?}");
-        assert_eq!(report.events.len(), 61);
+        assert_eq!(report.events.len(), 60);
         let ages = env.ages.borrow();
-        assert_eq!(ages.len(), 61);
+        assert_eq!(ages.len(), 60);
         assert!(ages.iter().all(|a| *a <= FRESH), "{per_read} ms: {:?}", ages.iter().max());
     }
 }
@@ -1249,7 +1242,7 @@ fn music_too_slow_to_check_one_event_on_fresh_facts_is_refused_not_retried_for_e
     music.per_read = Duration::from_secs(2);
     let env = env_with(music);
     let (_dir, journal) = journal();
-    let report = run(&env, &mut link(), &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: BIG }), 60));
+    let report = run(&env, &mut link(), &journal, &empty_big(&env));
     assert!(refused(&report).contains("too slowly"), "{report:?}");
     assert!(matches!(lines(&journal).last(), Some(JournalLine::End { outcome: EndOutcome::Refused { .. }, .. })));
 }
@@ -1260,12 +1253,12 @@ fn in_shadow_a_later_chunk_is_compared_with_the_state_first_shown() {
     music.per_read = Duration::from_millis(250);
     let env = env_with(music);
     let (_dir, journal) = journal();
-    let ask = confirmed(request(&env, MusicEdit::DeletePlaylist { id: BIG }), 60);
+    let ask = empty_big(&env);
     // The phone adds to Big once the first chunk has been checked.
     *env.music.change_after.borrow_mut() = Some((env.music.reads.get() + 60, 106));
     let report = run(&env, &mut link(), &journal, &ask);
     assert!(refused(&report).contains("during the edit"), "{report:?}");
-    assert!(!report.events.is_empty() && report.events.len() < 61);
+    assert!(!report.events.is_empty() && report.events.len() < 60);
 }
 
 #[test]
@@ -1584,6 +1577,13 @@ fn s7_passes_on_a_set_another_backup_made_while_it_waited() {
 
 // ---------------------------------------------------------------- sending (§9.13, P4b-1)
 
+/// Removing all 60 entries of Big, last first: a long edit of 60 events.
+fn empty_big(env: &TestEnv) -> EditRequest {
+    let entries = env.music.playlist(106).unwrap().entries.iter().enumerate()
+        .map(|(i, (_, track))| Entry { position: u32::try_from(i).unwrap(), track: *track }).collect();
+    confirmed(request(env, MusicEdit::Remove { playlist: BIG, entries }), 60)
+}
+
 /// A link that sends: [`link`] with this Music's version checked.
 fn sending_link() -> LinkStore {
     LinkStore { passed: Passed::default(), ..link() }
@@ -1676,10 +1676,12 @@ fn the_send_decision_table() {
     assert!(sends(&on(&[]), make(None)));
     assert!(sends(&on(&[DJ]), make_folder(Some(DJ))));
     assert!(!sends(&on(&[LOOSE]), make_folder(Some(DJ))));
-    // (ii) Deletes never, whatever is on.
+    // (ii) Deletes only with their own switch.
     let all = on(&[DJ, LOOSE]);
+    let deleting = LinkStore { send_deletes: true, ..all.clone() };
     for edit in [MusicEdit::DeletePlaylist { id: DISCO }, MusicEdit::DeleteFolder { id: EMPTYDIR }] {
-        assert!(not_sent_for(&all, &edit).unwrap().contains("deleting"));
+        assert!(not_sent_for(&all, &edit).unwrap().contains("Delete playlists and folders is off"));
+        assert!(sends(&deleting, edit));
     }
     // (iv) The version, (v) the library, (vi) the suspension.
     let env = self::env();
@@ -1752,19 +1754,43 @@ fn a_non_canary_edit_never_sends_while_the_version_is_unpassed() {
 }
 
 #[test]
-fn deletes_never_send() {
+fn deletes_are_sent_only_with_their_own_switch_and_keep_every_song() {
     let env = self::env();
+    let songs = env.music.tracks.borrow().len();
+    // Sending on, deleting off: checked, not sent.
     let mut store = sending_link();
-    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::DeletePlaylist { id: DISCO });
-    assert!(matches!(report.verdict, Verdict::NeedsConfirmation { .. }));
     for (edit, count) in [(MusicEdit::DeletePlaylist { id: DISCO }, 1), (MusicEdit::DeleteFolder { id: EMPTYDIR }, 0)] {
         let (dir, journal) = self::journal();
         let report = run(&env, &mut store, &journal, &confirmed(request(&env, edit), count));
         drop(dir);
-        assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("deleting")), "{report:?}");
+        assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("Delete playlists and folders is off")), "{report:?}");
     }
     assert_eq!(env.music.sends.get(), 0);
-    assert!(env.music.playlist(102).is_some() && env.music.playlist(105).is_some());
+    // On: a playlist with its songs goes in one event, an empty folder too;
+    // every song is still in the library.
+    store.send_deletes = true;
+    let (report, _dir, _j) = send(&env, &mut store, MusicEdit::DeletePlaylist { id: DISCO });
+    assert!(matches!(report.verdict, Verdict::NeedsConfirmation { count: 1, .. }), "asked first: {report:?}");
+    let (dir, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: DISCO }), 1));
+    drop(dir);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert!(env.music.playlist(102).is_none());
+    env.refresh().unwrap();
+    let (dir, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &confirmed(request(&env, MusicEdit::DeleteFolder { id: EMPTYDIR }), 0));
+    drop(dir);
+    assert_eq!(report.verdict, Verdict::Sent { events: 1 }, "{report:?}");
+    assert!(env.music.playlist(105).is_none());
+    assert_eq!(env.music.tracks.borrow().len(), songs, "no song left the library");
+    // A folder with playlists in it is not deleted whole: the window deletes
+    // what is in it first.
+    env.refresh().unwrap();
+    let (dir, journal) = self::journal();
+    let report = run(&env, &mut store, &journal, &confirmed(request(&env, MusicEdit::DeleteFolder { id: DJ }), 0));
+    drop(dir);
+    assert!(!matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    assert!(env.music.playlist(100).is_some());
 }
 
 // -------- read-backs that must pass
@@ -1954,6 +1980,34 @@ fn a_held_playlist_takes_no_edit_and_a_top_level_create_holds_nothing() {
 }
 
 // -------- the hard rule
+
+#[test]
+fn a_playlist_delete_that_takes_songs_from_the_library_is_caught() {
+    let env = faulty(Fault::DeletesLibraryTrack, 1);
+    let mut store = LinkStore { send_deletes: true, ..sending_link() };
+    let (dir, journal) = self::journal();
+    *env.music.journal.borrow_mut() = Some(journal.path().to_path_buf());
+    let report = run(&env, &mut store, &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: HOUSE }), 4));
+    drop(dir);
+    assert!(!matches!(report.verdict, Verdict::Sent { .. }), "{report:?}");
+    assert!(store.suspended.is_some(), "sending stops");
+    assert!(store.holds.iter().any(|h| h.id == HOUSE), "{:?}", store.holds);
+    assert_eq!(store.passed.0, [], "this Music version is not trusted again until it passes");
+}
+
+#[test]
+fn a_delete_has_no_undo_and_deleting_is_asked_about_each_time_sending_goes_on() {
+    let deleted = Recorded::Deleted { id: DISCO, parent: Some(DJ), name: "Disco".into(), folder: false };
+    assert!(!on_undo(&deleted));
+    assert!(on_undo(&Recorded::Renamed { id: DISCO, from: "a".into(), to: "b".into() }));
+    let mut store = sending_link();
+    store.set_deletes(true).unwrap();
+    store.set_mode(Mode::ReadOnly);
+    assert!(!store.send_deletes, "off with sending");
+    assert!(store.set_deletes(true).is_err(), "not while edits are not sent");
+    store.set_mode(Mode::Shadow);
+    assert!(!store.send_deletes, "sending back on does not turn deleting back on");
+}
 
 #[test]
 fn a_remove_that_deletes_the_library_track_is_caught_after_the_first_event() {
@@ -2576,11 +2630,11 @@ fn undo_of_a_create_is_refused_once_it_holds_anything_or_was_not_rbxports() {
     // A window request can never claim to be an undo: the purpose is not read.
     let json = serde_json::json!({"request": "r", "edit": {"kind": "deleteFolder", "id": "00000000000000D2"}, "expected": [], "purpose": "undo"});
     assert_eq!(serde_json::from_value::<EditRequest>(json).unwrap().purpose, Purpose::Window);
-    // Deleting from the window still runs in shadow, the switch on or not.
+    // Deleting from the window runs in shadow while its switch is off.
     let mut request = request;
     request.purpose = Purpose::Window;
     let report = run(&env, &mut store, &journal, &request);
-    assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("deleting")), "{report:?}");
+    assert!(matches!(&report.verdict, Verdict::Checked { not_sent, .. } if not_sent.contains("Delete playlists and folders is off")), "{report:?}");
 }
 
 #[test]
@@ -3437,13 +3491,13 @@ fn removes_appends_and_their_undo_and_redo_pass_while_music_swaps_the_ids_of_cop
 }
 
 #[test]
-fn a_playlist_delete_in_shadow_checks_out_while_music_swaps_the_ids_of_copies() {
+fn emptying_a_playlist_in_shadow_checks_out_while_music_swaps_the_ids_of_copies() {
     // Big holds five tracks twelve times each; read again chunk by chunk.
     let env = swapping();
     let (_dir, journal) = journal();
-    let report = run(&env, &mut link(), &journal, &confirmed(request(&env, MusicEdit::DeletePlaylist { id: BIG }), 60));
+    let report = run(&env, &mut link(), &journal, &empty_big(&env));
     assert!(sound(&report), "{report:?}");
-    assert_eq!(report.events.len(), 61);
+    assert_eq!(report.events.len(), 60);
     assert!(env.music.facts_reads.get() > 4, "{}", env.music.facts_reads.get());
 }
 

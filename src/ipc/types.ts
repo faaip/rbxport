@@ -1156,6 +1156,8 @@ export interface Backend {
    * and records it. Every window hears `onItunesLinkChanged`.
    */
   itunesSetMode(mode: MusicLinkState["mode"]): Promise<MusicLinkState>;
+  /** Settings › iTunes › Delete playlists and folders. Every window hears `onItunesLinkChanged`. */
+  itunesSetDeletes(on: boolean): Promise<MusicLinkState>;
   /** Pause iTunes Edits: refuses every edit until unpaused. */
   itunesPause(on: boolean): Promise<MusicLinkState>;
   /** Stop: the running iTunes edit ends cleanly before its next event. */
@@ -2498,6 +2500,8 @@ export interface MusicLinkState {
   mode: "readOnly" | "shadow";
   /** Ticked node ids (`music:…`); a ticked folder covers what is in it. */
   ticks: string[];
+  /** Settings › iTunes › Delete playlists and folders: a delete asked for is sent. */
+  sendDeletes: boolean;
   holds: MusicHold[];
   /** Why nothing is sent until the person has checked Music, or null. */
   suspended: { reason: string; at: string } | null;

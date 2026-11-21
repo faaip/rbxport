@@ -755,6 +755,7 @@ pub fn run() {
             music_link::app::itunes_link_state,
             music_link::app::itunes_set_ticks,
             music_link::app::itunes_set_mode,
+            music_link::app::itunes_set_deletes,
             music_link::app::itunes_pause,
             music_link::app::itunes_stop,
             music_link::app::itunes_clear_holds,

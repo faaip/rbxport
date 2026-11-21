@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { MusicCanary, MusicEditReport, MusicLinkState, TreeNode } from "@/ipc/types";
+import { folderContents, folderQuestion } from "@/lib/itunesEdit";
 import type { Itunes } from "./useItunes";
 import { useItunesEditing, type ItunesEditing } from "./useItunesEditing";
 
@@ -14,11 +15,11 @@ declare global {
 /** The backend the hook reaches: what it answers, and what was called. */
 const held = vi.hoisted(() => {
   const answers: { verdict: unknown; canary: unknown[] } = { verdict: null, canary: [] };
-  return { calls: new Array<string>(), logged: new Array<string>(), requests: new Array<unknown>(), ...answers };
+  return { calls: new Array<string>(), logged: new Array<string>(), requests: new Array<unknown>(), onEdit: null as ((request: unknown) => void) | null, ...answers };
 });
 
 const LINK: MusicLinkState = {
-  mode: "shadow", ticks: [], holds: [], suspended: null, paused: false, journal: "/j", pending: [], late: [],
+  mode: "shadow", ticks: [], sendDeletes: false, holds: [], suspended: null, paused: false, journal: "/j", pending: [], late: [],
 };
 
 vi.mock("@/ipc/client", () => ({
@@ -26,6 +27,7 @@ vi.mock("@/ipc/client", () => ({
     itunesEdit: (request: unknown) => {
       held.calls.push("edit");
       held.requests.push(request);
+      held.onEdit?.(request);
       return Promise.resolve<MusicEditReport>({ what: "rename \"HOUSE\" to \"x\"", verdict: held.verdict as MusicEditReport["verdict"], checks: [], events: [], journal: "/j" });
     },
     itunesLinkState: () => Promise.resolve(LINK),
@@ -118,6 +120,7 @@ beforeEach(() => {
   shownLink = LINK;
   named = [];
   held.requests = [];
+  held.onEdit = null;
   held.calls = [];
   held.logged = [];
   held.canary = [];
@@ -272,5 +275,118 @@ describe("a reorder by drag (reorder-in-music.md §11)", () => {
     await act(async () => { await editing.reorder(7, ["e1", "e0"]); });
     expect(said.asked).toEqual(["Reorder “HOUSE” in Music in 11 steps?"]);
     expect(held.calls.filter((c) => c === "edit")).toHaveLength(1);
+  });
+});
+
+describe("deleting a folder with playlists in it", () => {
+  const nodeOf = (id: string, parentId: string, kind: "folder" | "playlist" | "smart", name: string, count = 0, notDownloaded = 0) => ({
+    id, parentId, kind, name, depth: parentId === "" ? 0 : parentId === "music:00000000000000F1" ? 1 : 2, count, notDownloaded,
+    expected: kind === "folder" ? { kind: "folder", id: id.slice(6), name, parent: null, children: [] } : { kind: "playlist", id: id.slice(6), name, parent: null, count, order: "0" },
+  });
+  const sets = (smart = false) => ({
+    generation: 1,
+    top: null,
+    nodes: [
+      nodeOf("music:00000000000000F1", "", "folder", "Sets"),
+      nodeOf("music:00000000000000A2", "music:00000000000000F1", smart ? "smart" : "playlist", "Warmup", 3, 1),
+      nodeOf("music:00000000000000F3", "music:00000000000000F1", "folder", "Old"),
+      nodeOf("music:00000000000000A4", "music:00000000000000F3", "playlist", "2019", 5),
+    ],
+  }) as unknown as ReturnType<typeof libraryWith>;
+  const sets_ = { id: "music:00000000000000F1", kind: "itunesFolder", name: "Sets" } as TreeNode;
+
+  /** Music's library shows each delete at once. */
+  const dropsDeleted = () => {
+    held.onEdit = (request) => {
+      const id = `music:${(request as { edit: { id: string } }).edit.id}`;
+      shownLibrary = { ...shownLibrary, nodes: shownLibrary.nodes.filter((n) => (n as { id: string }).id !== id) };
+    };
+  };
+
+  it("asks once, listing what is in it, then deletes it deepest first, each confirmed, the folder last", async () => {
+    shownLibrary = sets();
+    dropsDeleted();
+    held.verdict = { kind: "sent", events: 1 };
+    answers = [true];
+    act(() => root.render(<Probe />));
+    await settle();
+    act(() => editing.remove(sets_));
+    await settle();
+    expect(said.asked).toEqual([folderQuestion("Sets", folderContents(sets().nodes as never, "music:00000000000000F1"))]);
+    expect(said.asked[0]).toContain("2 playlists and 1 folder in it (“Warmup”, “Old”, “2019”)");
+    const sent = (held.requests as { edit: { kind: string; id: string }; confirmed: { count: number } | null }[]).map((r) => `${r.edit.kind}:${r.edit.id}:${r.confirmed?.count}`);
+    expect(sent).toEqual([
+      "deletePlaylist:00000000000000A4:5", "deleteFolder:00000000000000F3:0", "deletePlaylist:00000000000000A2:4", "deleteFolder:00000000000000F1:0",
+    ]);
+  });
+
+  it("waits for Music's library to show a delete, and stops when it never does", async () => {
+    vi.useFakeTimers();
+    try {
+      shownLibrary = sets();
+      held.verdict = { kind: "sent", events: 1 };
+      answers = [true];
+      act(() => root.render(<Probe />));
+      await settle();
+      act(() => editing.remove(sets_));
+      for (let i = 0; i < 40; i++) {
+        await settle();
+        await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      }
+      expect(held.requests).toHaveLength(1);
+      expect(said.refused[0]).toContain("hasn't shown that “2019” is gone yet");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves a playlist moved out of the folder since the question, and stops", async () => {
+    held.verdict = { kind: "sent", events: 1 };
+    // Music's library shows 2019 deleted, and Warmup moved to the top meanwhile.
+    const warmup = sets().nodes[1] as object;
+    shownLibrary = sets();
+    held.onEdit = (request) => {
+      const id = `music:${(request as { edit: { id: string } }).edit.id}`;
+      // What is left in Sets, and Warmup moved to the top meanwhile.
+      const left = (shownLibrary.nodes as { id: string }[]).filter((n) => n.id !== id && n.id !== "music:00000000000000A2" && n.id !== "music:00000000000000A4");
+      shownLibrary = { ...shownLibrary, nodes: [...left, { ...warmup, parentId: "", depth: 0 }] } as typeof shownLibrary;
+    };
+    answers = [true];
+    act(() => root.render(<Probe />));
+    await settle();
+    act(() => editing.remove(sets_));
+    await settle();
+    const sent = (held.requests as { edit: { id: string } }[]).map((r) => r.edit.id);
+    expect(sent).toEqual(["00000000000000A4", "00000000000000F3"]);
+    expect(said.refused).toEqual(["“Warmup” is no longer in “Sets”, so it wasn't deleted. What's left stays in the folder."]);
+  });
+
+  it("deletes nothing when declined, or when a smart playlist is inside", async () => {
+    shownLibrary = sets();
+    answers = [false];
+    act(() => root.render(<Probe />));
+    await settle();
+    act(() => editing.remove(sets_));
+    await settle();
+    expect(held.requests).toEqual([]);
+    shownLibrary = sets(true);
+    act(() => root.render(<Probe />));
+    await settle();
+    act(() => editing.remove(sets_));
+    await settle();
+    expect(held.requests).toEqual([]);
+    expect(said.refused).toEqual(["Sets holds the smart playlist Warmup. Delete it in Music first."]);
+  });
+
+  it("stops when Music asks again: more would go than was asked about", async () => {
+    shownLibrary = sets();
+    held.verdict = { kind: "needsConfirmation", count: 9, text: "Delete the playlist?" };
+    answers = [true];
+    act(() => root.render(<Probe />));
+    await settle();
+    act(() => editing.remove(sets_));
+    await settle();
+    expect(held.requests).toHaveLength(1);
+    expect(said.refused[0]).toContain("changed in Music since you were asked");
   });
 });

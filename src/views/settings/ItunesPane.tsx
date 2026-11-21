@@ -6,7 +6,8 @@
  *
  * On, an edit is sent to every ticked playlist and folder and to the top
  * level; the link's own checks (the version check, Pause, holds) can still
- * keep one in shadow. Songs are never deleted from the library (S1).
+ * keep one in shadow. Under it, Delete playlists and folders lets a delete
+ * be sent too (§9.13c). Songs are never deleted from the library (S1).
  */
 import { useEffect, useId, useState } from "react";
 
@@ -18,6 +19,10 @@ import { Note, Section } from "./controls";
 import layout from "./PaneLayout.module.css";
 import controls from "./Preferences.module.css";
 import option from "./UsbExportPane.module.css";
+
+/** What turning Delete playlists and folders on asks first. */
+export const DELETES_QUESTION =
+  "Allow deleting playlists and folders? A deleted playlist is removed from Music and your iPhone and other devices, with no Undo. Its songs stay in your library.";
 
 /** What turning Send edits to Music on asks first. */
 export function sendEditsQuestion(ticked: number): string {
@@ -55,14 +60,15 @@ export function ItunesPane() {
   }, [shown]);
 
   const sending = link?.mode === "shadow";
-  const flip = async (on: boolean) => {
+  /** Turns one switch on (asking `question` first) or off. */
+  const change = async (on: boolean, question: string, yes: string, set: (on: boolean) => Promise<MusicLinkState>) => {
     if (link === null) return;
     setProblem("");
     const backend = await getBackend();
-    if (on && !(await backend.confirm(sendEditsQuestion(link.ticks.length), { yes: "Send Edits", no: "Cancel" }))) return;
+    if (on && !(await backend.confirm(question, { yes, no: "Cancel" }))) return;
     setBusy(true);
     try {
-      setLink(await backend.itunesSetMode(on ? "shadow" : "readOnly"));
+      setLink(await set(on));
     } catch (e) {
       // Turning it on asks Music which library is open: Music closed, or
       // access declined, says why here.
@@ -71,6 +77,9 @@ export function ItunesPane() {
       setBusy(false);
     }
   };
+  const flip = (on: boolean) =>
+    change(on, sendEditsQuestion(link?.ticks.length ?? 0), "Send Edits", async (yes) => (await getBackend()).itunesSetMode(yes ? "shadow" : "readOnly"));
+  const flipDeletes = (on: boolean) => change(on, DELETES_QUESTION, "Allow", async (yes) => (await getBackend()).itunesSetDeletes(yes));
 
   return (
     <Section title="Editing">
@@ -88,6 +97,22 @@ export function ItunesPane() {
           checked={sending}
           disabled={link === null || busy}
           onChange={(event) => void flip(event.target.checked)} />
+      </label>
+      {/* Under the first: greyed while edits are not sent (§9.13c). */}
+      <label className={`${layout.summary} ${option.option}`} style={{ marginLeft: 24 }}>
+        <span className={option.details}>
+          <strong id={`${id}-delete`}>Delete playlists and folders</strong>
+          <span id={`${id}-delete-help`} className={option.description}>
+            Deleting one under iTunes deletes it in Music and on your devices, with no Undo. Its songs stay in your library.
+            A folder is deleted with what is in it, after one question that lists it.
+          </span>
+          <span className={option.default}>Default: Off</span>
+        </span>
+        <input type="checkbox" role="switch" className={controls.toggle}
+          aria-labelledby={`${id}-delete`} aria-describedby={`${id}-delete-help`}
+          checked={sending && link?.sendDeletes === true}
+          disabled={!sending || busy}
+          onChange={(event) => void flipDeletes(event.target.checked)} />
       </label>
       {!shown ? <Note>Turn on iTunes in View › Layout › Media Browser to use this.</Note>
         : link === null ? <Note>Open the iTunes section in the main window to use this.</Note>

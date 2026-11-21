@@ -626,6 +626,7 @@ async function realBackend(): Promise<Backend> {
     itunesLinkState: () => invoke<MusicLinkState>("itunes_link_state"),
     itunesSetTicks: (ticks) => invoke<MusicLinkState>("itunes_set_ticks", { ticks: [...ticks] }),
     itunesSetMode: (mode) => invoke<MusicLinkState>("itunes_set_mode", { mode }),
+    itunesSetDeletes: (on) => invoke<MusicLinkState>("itunes_set_deletes", { on }),
     itunesPause: (on) => invoke<MusicLinkState>("itunes_pause", { on }),
     itunesStop: () => invoke<void>("itunes_stop"),
     itunesClearHolds: () => invoke<MusicLinkState>("itunes_clear_holds"),

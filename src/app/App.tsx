@@ -1240,7 +1240,6 @@ function AppBody() {
       editing: itunesEdit.editing && !itunesEdit.busy && !node.held && !leaving(node),
       paused: link?.paused === true,
       folders: itunesFolders.filter((f) => f.id !== parentOf && f.id !== node.id),
-      emptyFolder: !(itunes.library?.nodes.some((n) => n.parentId === node.id) ?? true),
     };
   }, [itunes.link, itunes.library, itunesEdit.editing, itunesEdit.busy, itunesFolders]);
   const onItunesAction = useCallback((action: ItunesTreeAction, node: TreeNode) => {

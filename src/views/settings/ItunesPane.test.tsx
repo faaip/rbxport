@@ -5,14 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { DEFAULT_PREFERENCES } from "@/lib/preferences";
 import { PreferencesProvider } from "@/store/usePreferences";
-import { ItunesPane, sendEditsQuestion } from "./ItunesPane";
+import { DELETES_QUESTION, ItunesPane, sendEditsQuestion } from "./ItunesPane";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean;
 }
 
 const held = vi.hoisted(() => ({
-  link: null as null | { mode: "readOnly" | "shadow"; ticks: string[] },
+  link: null as null | { mode: "readOnly" | "shadow"; ticks: string[]; sendDeletes?: boolean },
   answer: true,
   asked: [] as string[],
   modes: [] as string[],
@@ -30,6 +30,11 @@ vi.mock("@/ipc/client", () => ({
     confirm: (message: string) => {
       held.asked.push(message);
       return Promise.resolve(held.answer);
+    },
+    itunesSetDeletes: (on: boolean) => {
+      held.modes.push(`deletes:${on}`);
+      held.link = { ...(held.link ?? { mode: "shadow", ticks: [] }), sendDeletes: on };
+      return Promise.resolve({ ...held.link });
     },
     itunesSetMode: (mode: "readOnly" | "shadow") => {
       held.modes.push(mode);
@@ -69,7 +74,8 @@ async function render(itunes = true) {
   await settle();
 }
 
-const toggle = () => host.querySelector<HTMLInputElement>('input[role="switch"]');
+const toggle = () => host.querySelector<HTMLInputElement>('input[aria-labelledby$="-send"]');
+const deletes = () => host.querySelector<HTMLInputElement>('input[aria-labelledby$="-delete"]');
 
 it("asks before sending, names how many ticked lists it covers, and turns sending on", async () => {
   await render();
@@ -132,4 +138,23 @@ it("words the question for one list, and for none", () => {
     "Send edits to Music? Edits to the 1 ticked playlist or folder and new playlists under iTunes will change them in Music, your iPhone and other devices. Songs are never deleted from your library.",
   );
   expect(sendEditsQuestion(0)).toContain("Edits to new playlists under iTunes");
+});
+
+it("offers deleting only while edits are sent, asks before turning it on, and turns it off without asking", async () => {
+  await render();
+  expect(deletes()?.disabled).toBe(true);
+  held.link = { mode: "shadow", ticks: [] };
+  act(() => held.changed?.());
+  await settle();
+  expect(deletes()?.disabled).toBe(false);
+  expect(deletes()?.checked).toBe(false);
+  act(() => deletes()?.click());
+  await settle();
+  expect(held.asked).toEqual([DELETES_QUESTION]);
+  expect(held.modes).toEqual(["deletes:true"]);
+  expect(deletes()?.checked).toBe(true);
+  act(() => deletes()?.click());
+  await settle();
+  expect(held.asked).toHaveLength(1);
+  expect(held.modes).toEqual(["deletes:true", "deletes:false"]);
 });

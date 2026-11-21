@@ -1654,9 +1654,51 @@ and wording reviewed by two Opus reviewers, approved by the user):
   was on, it is turned off, so nothing starts sending to a playlist it did
   not before. The person turns it on again in Settings › iTunes.
 - Phase 2: sending playlist and folder deletes, with a second switch
-  *Delete playlists and folders* under the first, shown only once it works
-  (full review loop). Editing song details stays hidden until it is built.
+  *Delete playlists and folders* under the first (§9.13c). Editing song details stays hidden until it is built.
   Deleting songs from the library stays impossible (§8c item 3).
+
+### 9.13c Sending playlist and folder deletes (the user, 2026-11-21)
+
+The user chose, after the interview the "no undo" note above asked for:
+
+- **A playlist with songs is deleted in one event**, like Music, not emptied
+  first. The firewall's delete rule for a playlist is now the playlist
+  allowlist alone (ticked, plain user playlist: never smart, genius or
+  built-in); a folder is still deleted only with no playlists in it. The
+  pessimistic Music agrees: deleting a plain playlist takes only the
+  playlist, a built-in one would take library tracks and is never writable.
+- **A folder with playlists in it** is deleted after one question that
+  lists what is in it. The window then sends one checked delete per
+  playlist and folder inside, deepest first, each confirmed for the count
+  that question showed, and the folder last. A count that grew since stops
+  it; what is left stays in the folder. A smart playlist inside stops it
+  before anything is deleted ("Delete it in Music first").
+- **Its own switch**, Settings › iTunes › *Delete playlists and folders*,
+  under *Send edits to Music*, off by default, asked about when turned on
+  (`LinkStore::send_deletes`; not_sent (ii)). `may_delete` lets a window
+  delete be sent only for the one playlist or folder the edit names; an
+  undo of rbxport's own Create still needs it empty.
+- Every delete keeps one confirmation, no Undo, the verified Music backup
+  before it, and the hard rule around its event: the library's track count
+  is read before and after, and a smaller count holds the playlist,
+  suspends sending and takes the version off (tested with a Music that
+  drops the songs of a deleted playlist).
+- The user's rule: deleting must never delete songs or files from the
+  library. Besides the count, the playlist's first, middle and last library
+  tracks must still be in the library after its delete; one gone takes the
+  version off.
+- A sent delete is drawn as waiting but never goes on Edit › Undo.
+- The window waits (up to 30 s, reading Music itself every 5th second)
+  for Music's library to show each child of a folder gone before the next
+  delete, which is checked against that read. A child no longer in the
+  folder by then (moved out meanwhile) stops it, untouched.
+- Turning *Send edits to Music* off turns deleting off too; it is asked
+  about again after sending is turned back on.
+- This supersedes the empty-first wording earlier in this plan (the
+  operations table in §4, §8c item 3's `delete` rules and §8a item 11's
+  step list): a playlist is no longer emptied before it is deleted, and a
+  folder's children are deleted by the window after one question, not each
+  confirmed.
 
 ### 9.14 TODO: make the iTunes window make sense (XML import vs the live link)
 

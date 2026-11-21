@@ -15,7 +15,7 @@ const library: MusicLibrary = {
     { id: "music:0000000000000020", parentId: "", name: "Disco", kind: "playlist", depth: 0, count: 10, notDownloaded: 0, expected: null },
   ],
 };
-const link = { mode: "readOnly", ticks: ["music:0000000000000010"], holds: [], suspended: null, paused: false, journal: "", pending: [], late: [] } as MusicLinkState;
+const link = { mode: "readOnly", ticks: ["music:0000000000000010"], sendDeletes: false, holds: [], suspended: null, paused: false, journal: "", pending: [], late: [] } as MusicLinkState;
 
 const drop: MusicQuestion = { pid: "0000000000000011", name: "HOUSE", kind: "drop", before: 64, after: 3, held: false };
 const gone: MusicQuestion = { pid: "0000000000000020", name: "Disco", kind: "gone", before: 10, after: 0, held: false };
