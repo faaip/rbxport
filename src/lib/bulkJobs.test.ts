@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ImportReport } from "@/ipc/types";
-import { importInSlices, removeInSlices } from "./bulkJobs";
+import { importInSlices, importReloading, removeInSlices } from "./bulkJobs";
 
 const ids = (n: number, prefix = "t") => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
 
@@ -105,5 +105,23 @@ describe("importInSlices", () => {
     const done = await importInSlices(ids(10), lib.importSlice, stop.signal);
     expect(done.reached).toBe(0);
     expect(lib.calls).toEqual([]);
+  });
+});
+
+describe("importReloading", () => {
+  it("re-reads the library once when a slice landed, after a failed slice too, and not when none did", async () => {
+    let reloads = 0;
+    const reloadLibrary = () => Promise.resolve(void (reloads += 1));
+    const lib = library();
+    const done = await importReloading(ids(150, "/m/"), { importPathsSlice: lib.importSlice, reloadLibrary }, new AbortController().signal);
+    expect(done.imported).toBe(150);
+    expect(reloads).toBe(1);
+    const held = library(ids(5, "/m/"));
+    await importReloading(ids(5, "/m/"), { importPathsSlice: held.importSlice, reloadLibrary }, new AbortController().signal);
+    expect(reloads).toBe(1);
+    let call = 0;
+    const failing = (paths: string[]) => (call++ === 0 ? lib.importSlice(paths.map((p) => `${p}x`)) : Promise.reject(new Error("disk")));
+    await expect(importReloading(ids(150, "/n/"), { importPathsSlice: failing, reloadLibrary }, new AbortController().signal)).rejects.toThrow("disk");
+    expect(reloads).toBe(2);
   });
 });

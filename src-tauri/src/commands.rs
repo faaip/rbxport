@@ -1922,6 +1922,29 @@ fn music_part(
     MusicSide::Read(Arc::new(MusicPart { export, read }))
 }
 
+/// The files the playlists ticked under iTunes hold that no Collection
+/// track has, in Music's order, each once: what Settings › iTunes › *Add
+/// songs to the Collection* adds (`music-to-usb.md` §11). From the newest
+/// read of Music, never a new one, and empty while the section is off or
+/// the link is not open. Only reads: nothing is written here, to Music or
+/// the library; the window imports through the usual import.
+#[tauri::command]
+pub async fn itunes_songs_to_add(state: State<'_, Arc<AppState>>) -> AppResult<Vec<String>> {
+    let library = state.library()?;
+    blocking("itunes_songs_to_add", move || {
+        let Some(snapshot) = crate::itunes_link::latest_for_export() else { return Ok(Vec::new()) };
+        let ticked: Vec<u64> = crate::music_link::app::ticked(&snapshot).into_iter().collect();
+        Ok(songs_to_add(crate::music_export::plan_in(&snapshot, &ticked, &library)))
+    })
+    .await
+}
+
+/// `export`'s files to add, as the window's import takes them: a path that
+/// isn't Unicode can't be named to it, so it is left out.
+fn songs_to_add(export: crate::music_export::MusicExport) -> Vec<String> {
+    export.to_add.into_iter().filter_map(|path| path.into_os_string().into_string().ok()).collect()
+}
+
 /// What exporting the folder at `folder` writes, in tree order: the
 /// playlists (plain and intelligent) under it at any depth, and the folder
 /// itself with every folder under it, so empty ones keep their place.
@@ -6163,5 +6186,17 @@ mod tests {
 
         let files = expand_import_paths(&[dir.path().to_string_lossy().into_owned()]);
         assert_eq!(names(&files), ["real.mp3"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn songs_to_add_keeps_music_order_and_leaves_out_a_path_that_is_not_unicode() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/m/\xff.mp3".to_vec()));
+        let export = crate::music_export::MusicExport {
+            to_add: vec!["/m/b.mp3".into(), odd, "/m/a.mp3".into()],
+            ..Default::default()
+        };
+        assert_eq!(super::songs_to_add(export), ["/m/b.mp3", "/m/a.mp3"]);
     }
 }

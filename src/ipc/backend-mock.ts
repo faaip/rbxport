@@ -3791,6 +3791,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       return wait({ ...musicLink });
     },
     itunesLinkState: () => wait({ ...musicLink }),
+    itunesSongsToAdd: () => wait([]),
     itunesSetTicks: (ticks) => wait((musicLink = { ...musicLink, ticks: [...ticks] })),
     itunesSetMode: (mode) => wait((musicLink = { ...musicLink, mode })),
     itunesSetDeletes: (sendDeletes) => wait((musicLink = { ...musicLink, sendDeletes })),

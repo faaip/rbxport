@@ -1729,5 +1729,12 @@
   "Reading your Music library…",
   "{count} · {missing} not downloaded",
   "Right-click here to choose playlists",
-  "rbxport could not read your Music library. Allow it in System Settings › Privacy & Security › Media & Apple Music."
+  "rbxport could not read your Music library. Allow it in System Settings › Privacy & Security › Media & Apple Music.",
+  "Adding songs from Music to your Collection",
+  "Added 1 song from Music to your Collection, to be analysed",
+  "Added {count} songs from Music to your Collection, to be analysed",
+  "Add {count} songs from your iTunes playlists to your Collection and analyse them? Analysing this many can take a while.",
+  "Add Songs",
+  "Not Now",
+  "No songs from Music were added to your Collection"
 ]

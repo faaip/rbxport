@@ -133,6 +133,12 @@ export interface ViewPreferences {
    * it now and what is put in it later.
    */
   itunesPlaylists: string[];
+  /**
+   * Settings › iTunes › Add songs to the Collection: songs in the playlists
+   * ticked under iTunes that the Collection lacks are added and analysed
+   * whenever Music changes. Off unless turned on.
+   */
+  itunesAddSongs: boolean;
   /** Browser panel › Display Cue Markers on Preview. */
   previewCueMarkers: boolean;
   /** Browser panel › Display All Tracks in the Playlists. */
@@ -396,6 +402,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     explorer: true,
     itunes: false,
     itunesPlaylists: [],
+    itunesAddSongs: false,
     previewCueMarkers: true,
     allTracks: true,
     playlistCounts: false,
@@ -583,6 +590,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       explorer: bool(view.explorer, d.view.explorer),
       itunes: bool(view.itunes, d.view.itunes),
       itunesPlaylists: strings(view.itunesPlaylists),
+      itunesAddSongs: bool(view.itunesAddSongs, d.view.itunesAddSongs),
       previewCueMarkers: bool(view.previewCueMarkers, d.view.previewCueMarkers),
       allTracks: bool(view.allTracks, d.view.allTracks),
       playlistCounts: bool(view.playlistCounts, d.view.playlistCounts),

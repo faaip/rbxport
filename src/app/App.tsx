@@ -2,7 +2,7 @@ import { ConfirmHost } from "@/components/ConfirmDialog";
 import type { DuplicateAnswer } from "@/components/DuplicateTracksDialog";
 import type { FolderClashAnswer } from "@/lib/folderDrop";
 import { JobQueue, slices, type JobView } from "@/lib/jobQueue";
-import { importInSlices, removeInSlices } from "@/lib/bulkJobs";
+import { importReloading, removeInSlices } from "@/lib/bulkJobs";
 import { INITIAL_SYNC, deckStartedPlaying, isFollowing, pressMaster, toggleBeatSync, type SyncState } from "@/lib/syncMaster";
 import { skippedTail } from "@/lib/importSkips";
 import { useBackupProgress } from "@/store/useBackupProgress";
@@ -75,7 +75,8 @@ import { columnContextFor, useColumns, type ColumnContext } from "@/store/useCol
 import { useExplorer } from "@/store/useExplorer";
 import { useItunes } from "@/store/useItunes";
 import { useItunesEditing } from "@/store/useItunesEditing";
-import { itunesLabel, leaving } from "@/lib/itunes";
+import { importMusicSongs, useMusicAutoAdd } from "@/store/useMusicAutoAdd";
+import { ITUNES_AVAILABLE, itunesLabel, leaving } from "@/lib/itunes";
 import { reorderRefusal } from "@/lib/itunesEdit";
 import type { ItunesMenuOptions, ItunesTreeAction } from "@/lib/contextMenus";
 import type { ConfirmLabels } from "@/ipc/confirmHost";
@@ -1330,19 +1331,7 @@ function AppBody() {
           const noun = (n: number) => `${n} track${n === 1 ? "" : "s"}`;
           // Importing is the first half of the bar and adding the second.
           update({ total: total * 2, done: 0, pendingRows: total, label: t("Importing {count} into {name}", { count: total, name }) });
-          // One re-read of the library for the whole import, not one a
-          // slice, and one even when a slice fails, so the slices that
-          // landed are shown.
-          let landed = 0;
-          let sliced;
-          try {
-            sliced = await importInSlices(files, (slice) => backend.importPathsSlice(slice), signal, (reached, sofar) => {
-              landed = sofar.imported;
-              update({ done: reached });
-            });
-          } finally {
-            if (landed > 0) await backend.reloadLibrary();
-          }
+          const sliced = await importReloading(files, backend, signal, (reached) => update({ done: reached }));
           // Files the library already held still belong in the playlist.
           const { ids: toAdd, tracks: fresh, skipped, existing } = sliced;
           update({ label: t("Adding {count} to {name}", { count: total, name }) });
@@ -1391,16 +1380,7 @@ function AppBody() {
           return;
         }
         update({ total: files.length });
-        let landed = 0;
-        let imported;
-        try {
-          imported = await importInSlices(files, (slice) => backend.importPathsSlice(slice), signal, (reached, sofar) => {
-            landed = sofar.imported;
-            update({ done: reached });
-          });
-        } finally {
-          if (landed > 0) await backend.reloadLibrary();
-        }
+        const imported = await importReloading(files, backend, signal, (reached) => update({ done: reached }));
         if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
         const already = imported.existing > 0 ? `; ${imported.existing} already in the library` : "";
         report(`Imported ${imported.imported} of ${files.length} files${skippedTail(imported.skipped)}${already}.`);
@@ -2197,18 +2177,7 @@ function AppBody() {
         total: paths.length,
         run: async ({ signal, update }) => {
           const backend = await getBackend();
-          let landed = 0;
-          let imported;
-          try {
-            imported = await importInSlices(paths, (slice) => backend.importPathsSlice(slice), signal, (reached, sofar) => {
-              landed = sofar.imported;
-              update({ done: reached });
-            });
-          } finally {
-            // One re-read for the whole import, and one after a failed slice
-            // too, so the slices that landed are shown.
-            if (landed > 0) await backend.reloadLibrary();
-          }
+          const imported = await importReloading(paths, backend, signal, (reached) => update({ done: reached }));
           if (analysisPrefs.auto && imported.tracks.length > 0) analysis.add(imported.tracks);
           const values = {
             imported: imported.imported, total: imported.imported + imported.skipped.length,
@@ -2224,6 +2193,55 @@ function AppBody() {
     },
     [afterWrite, analysisPrefs.auto, analysis, jobs, t],
   );
+
+  // Settings › iTunes › Add songs to the Collection (music-to-usb.md §11):
+  // the songs in the ticked Music playlists that the Collection lacks, added
+  // as Import To Collection adds them and analysed whatever auto-analysis
+  // says, as a sync's add step does, so the sync finds them ready.
+  const addMusicSongs = useCallback(
+    (paths: string[]) => new Promise<readonly string[]>((settle) => {
+      // Settled once: with what the import reached, or, should the job never
+      // get that far, nothing (tried again later); dropped while it waited,
+      // as a Stop, everything.
+      jobs.add({
+        label: t("Adding songs from Music to your Collection"),
+        total: paths.length,
+        onDropped: () => settle(paths),
+        run: async (context) => {
+          try {
+            const backend = await getBackend();
+            const imported = await importMusicSongs(paths, backend, context, (tracks) => analysis.add(tracks), settle);
+            if (imported.imported === 0 && imported.skipped.length === 0) return;
+            const count = imported.imported;
+            const said = count === 0
+              ? t("No songs from Music were added to your Collection")
+              : count === 1
+              ? t("Added 1 song from Music to your Collection, to be analysed")
+              : t("Added {count} songs from Music to your Collection, to be analysed", { count });
+            await afterWrite(`${said}${skippedTail(imported.skipped)}.`);
+          } finally {
+            settle([]);
+          }
+        },
+      });
+    }),
+    [afterWrite, analysis, jobs, t],
+  );
+  const askMusicSongs = useCallback(
+    async (count: number) => (await getBackend()).confirm(
+      t("Add {count} songs from your iTunes playlists to your Collection and analyse them? Analysing this many can take a while.", { count }),
+      { yes: t("Add Songs"), no: t("Not Now") },
+    ),
+    [t],
+  );
+  useMusicAutoAdd({
+    enabled: ITUNES_AVAILABLE && viewPrefs.itunes && viewPrefs.itunesAddSongs,
+    // Not until the library is known: rekordbox may be open at launch.
+    writable: summary !== null && !readOnly && summary.testMode !== true,
+    trigger: `${itunes.revision} ${itunes.link?.ticks.join(",") ?? ""}`,
+    ask: askMusicSongs,
+    add: addMusicSongs,
+  });
 
   // Analysis Lock: the GRID panel's lock, set from the list on every
   // selected track.

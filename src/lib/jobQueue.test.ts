@@ -29,9 +29,11 @@ describe("JobQueue", () => {
       },
     });
     let ran = false;
-    const second = queue.add({ label: "b", run: () => { ran = true; return Promise.resolve(); } });
+    let dropped = 0;
+    const second = queue.add({ label: "b", run: () => { ran = true; return Promise.resolve(); }, onDropped: () => { dropped += 1; } });
     await settle();
     queue.stop(second);
+    expect(dropped).toBe(1);
     expect(queue.getSnapshot().map((j) => j.label)).toEqual(["a"]);
     queue.stop(first);
     expect(queue.getSnapshot()[0]?.state).toBe("stopping");

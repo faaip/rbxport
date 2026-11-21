@@ -50,11 +50,14 @@ export interface JobSpec {
   /** Defaults to false. */
   holdsAnalysis?: boolean;
   run: (context: JobContext) => Promise<void>;
+  /** Heard when the job is stopped while waiting, so `run` never runs. */
+  onDropped?: () => void;
 }
 
 interface Entry {
   view: JobView;
   run: JobSpec["run"];
+  onDropped: (() => void) | undefined;
   abort: AbortController;
 }
 
@@ -84,6 +87,7 @@ export class JobQueue {
         stoppable: spec.stoppable ?? true, holdsAnalysis: spec.holdsAnalysis ?? false,
       },
       run: spec.run,
+      onDropped: spec.onDropped,
       abort: new AbortController(),
     });
     this.publish();
@@ -121,6 +125,7 @@ export class JobQueue {
     if (!entry || !entry.view.stoppable) return;
     if (entry.view.state === "queued") {
       this.entries = this.entries.filter((e) => e !== entry);
+      entry.onDropped?.();
     } else {
       entry.view = { ...entry.view, state: "stopping" };
       entry.abort.abort();

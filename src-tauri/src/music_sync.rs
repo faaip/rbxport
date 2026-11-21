@@ -467,6 +467,7 @@ mod tests {
         let parts = [
             &source[..source.find("#[cfg(test)]").unwrap()],
             sync("sync_devices"), sync("estimate_sync"), sync("sync_one_device"), sync("music_part"),
+            sync("itunes_songs_to_add"), sync("songs_to_add"),
             sync("write_export_registered"), sync("write_export_with_phase"),
             method("for_sync"), method("for_stick_inspected"), method("music_for_stick"), method("without_kept"), method("without_music"),
         ];

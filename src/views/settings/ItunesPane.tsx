@@ -8,6 +8,9 @@
  * level; the link's own checks (the version check, Pause, holds) can still
  * keep one in shadow. Under it, Delete playlists and folders lets a delete
  * be sent too (§9.13c). Songs are never deleted from the library (S1).
+ *
+ * Add songs to the Collection is a preference, not the link's: it only
+ * writes the library, as an import does (music-to-usb.md §11).
  */
 import { useEffect, useId, useState } from "react";
 
@@ -31,7 +34,7 @@ export function sendEditsQuestion(ticked: number): string {
 }
 
 export function ItunesPane() {
-  const { preferences } = usePreferencesContext();
+  const { preferences, update } = usePreferencesContext();
   const shown = preferences.view.itunes;
   const id = useId();
   const [link, setLink] = useState<MusicLinkState | null>(null);
@@ -82,6 +85,7 @@ export function ItunesPane() {
   const flipDeletes = (on: boolean) => change(on, DELETES_QUESTION, "Allow", async (yes) => (await getBackend()).itunesSetDeletes(yes));
 
   return (
+    <>
     <Section title="Editing">
       <label className={`${layout.summary} ${option.option}`}>
         <span className={option.details}>
@@ -119,5 +123,24 @@ export function ItunesPane() {
           : null}
       {problem !== "" ? <Note failed>{problem}</Note> : null}
     </Section>
+    <Section title="Collection">
+      <label className={`${layout.summary} ${option.option}`}>
+        <span className={option.details}>
+          <strong id={`${id}-add`}>Add songs to the Collection</strong>
+          <span id={`${id}-add-help`} className={option.description}>
+            Songs in the playlists under iTunes that aren't in your Collection are added to it and analysed whenever
+            Music changes, so they are ready to sync. A song you remove from the Collection comes back while one of
+            those playlists holds it. Music itself is not changed.
+          </span>
+          <span className={option.default}>Default: Off</span>
+        </span>
+        <input type="checkbox" role="switch" className={controls.toggle}
+          aria-labelledby={`${id}-add`} aria-describedby={`${id}-add-help`}
+          checked={preferences.view.itunesAddSongs}
+          disabled={!shown}
+          onChange={(event) => update("view", { itunesAddSongs: event.target.checked })} />
+      </label>
+    </Section>
+    </>
   );
 }

@@ -624,6 +624,7 @@ async function realBackend(): Promise<Backend> {
     onItunesLinkChanged: (listener) => subscribe<null>("itunes:link", () => listener()),
     itunesLinkOpen: (legacyTicks) => invoke<MusicLinkState>("itunes_link_open", { legacyTicks: [...legacyTicks] }),
     itunesLinkState: () => invoke<MusicLinkState>("itunes_link_state"),
+    itunesSongsToAdd: () => invoke<string[]>("itunes_songs_to_add"),
     itunesSetTicks: (ticks) => invoke<MusicLinkState>("itunes_set_ticks", { ticks: [...ticks] }),
     itunesSetMode: (mode) => invoke<MusicLinkState>("itunes_set_mode", { mode }),
     itunesSetDeletes: (on) => invoke<MusicLinkState>("itunes_set_deletes", { on }),

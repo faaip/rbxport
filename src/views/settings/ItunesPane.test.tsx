@@ -65,9 +65,9 @@ async function settle() {
   for (let i = 0; i < 10; i++) await act(() => Promise.resolve());
 }
 
-async function render(itunes = true) {
+async function render(itunes = true, update = vi.fn(), itunesAddSongs = false) {
   act(() => root.render(
-    <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, itunes } }, update: vi.fn(), reset: vi.fn() }}>
+    <PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, view: { ...DEFAULT_PREFERENCES.view, itunes, itunesAddSongs } }, update, reset: vi.fn() }}>
       <ItunesPane />
     </PreferencesProvider>,
   ));
@@ -157,4 +157,22 @@ it("offers deleting only while edits are sent, asks before turning it on, and tu
   await settle();
   expect(held.asked).toHaveLength(1);
   expect(held.modes).toEqual(["deletes:true", "deletes:false"]);
+});
+
+const addSongs = () => host.querySelector<HTMLInputElement>('input[aria-labelledby$="-add"]');
+
+it("turns Add songs to the Collection on and off as a preference, off by default, and greys it while the section is off", async () => {
+  expect(DEFAULT_PREFERENCES.view.itunesAddSongs).toBe(false);
+  const update = vi.fn();
+  await render(true, update);
+  expect(addSongs()?.checked).toBe(false);
+  act(() => addSongs()?.click());
+  expect(update).toHaveBeenLastCalledWith("view", { itunesAddSongs: true });
+  await render(true, update, true);
+  expect(addSongs()?.checked).toBe(true);
+  act(() => addSongs()?.click());
+  expect(update).toHaveBeenLastCalledWith("view", { itunesAddSongs: false });
+  expect(held.modes).toEqual([]);
+  await render(false, update);
+  expect(addSongs()?.disabled).toBe(true);
 });

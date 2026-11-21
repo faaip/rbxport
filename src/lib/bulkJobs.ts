@@ -56,6 +56,28 @@ export async function importInSlices(
 }
 
 /**
+ * {@link importInSlices} through `backend`, then one re-read of the library
+ * for the whole import, not one a slice, and one after a failed slice too,
+ * so the slices that landed are shown.
+ */
+export async function importReloading(
+  files: readonly string[],
+  backend: { importPathsSlice: (paths: string[]) => Promise<ImportReport>; reloadLibrary: () => Promise<unknown> },
+  signal: AbortSignal,
+  progress: (reached: number, sofar: SlicedImport) => void = () => undefined,
+): Promise<SlicedImport> {
+  let landed = 0;
+  try {
+    return await importInSlices(files, (slice) => backend.importPathsSlice(slice), signal, (reached, sofar) => {
+      landed = sofar.imported;
+      progress(reached, sofar);
+    });
+  } finally {
+    if (landed > 0) await backend.reloadLibrary();
+  }
+}
+
+/**
  * Removes `ids` from the collection a slice at a time, stopping between
  * slices once `signal` is aborted, and answers how many were removed.
  * `progress` hears the running count after each slice. A slice that fails

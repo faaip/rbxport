@@ -579,3 +579,54 @@ U2 and U3 can be one batch, as the reorder batches were.
   Mac awake (`src-tauri/src/awake.rs`): an `NSProcessInfo` user-initiated
   activity from the first export reservation to the last, let go after 10
   minutes without progress.
+
+## 11. Add songs to the Collection (auto-import)
+
+The user's decisions (2026-11-21 interview):
+- **Which songs:** those in every playlist ticked under iTunes (Choose
+  Playlists, folders covering what is in them), not only the last sync's.
+- **When:** whenever Music changes: each read of Music's library (Music's
+  notification, the window coming to the front), the first read included,
+  and whenever the ticks change.
+- **Switch:** Settings › iTunes › *Add songs to the Collection*, off by
+  default. A preference (`view.itunesAddSongs`), not the link's: it never
+  touches Music.
+- **Analysis:** always, with the saved analysis settings, whatever
+  auto-analysis says (as §4's add step does).
+
+How:
+- **Backend, read only:** `itunes_songs_to_add` plans `music_export::plan_in`
+  over the newest read (`latest_for_export`, never a new read) and the
+  ticked set (`music_link::app::ticked`), and answers its `to_add`: shown
+  files no Collection track has, by `path_key`, in Music's order. Empty while
+  the section is off. Covered by the sync's never-sends-to-Music test.
+- **Window** (`useMusicAutoAdd`, `importMusicSongs`, `App.addMusicSongs`):
+  one pass at a time; a change heard during a pass runs one more after it.
+  Files tried this session are left out, so a file the import refuses isn't
+  tried at every change; turning the switch off and on tries them again.
+  *Tried* is what the import reached; a slice refused or failed whole
+  (rekordbox opened meanwhile) is tried again at the next change. More than
+  100 at once asks first (*Add Songs* / *Not Now*); Not Now, a Stop, and a
+  job dropped while it waited count every file as tried. The import is
+  Import To Collection's (`importReloading`: `importPathsSlice` in slices
+  under a status-bar job, one library re-read, `edit_gate` serialising it
+  with a sync's add step, Stop keeping the slices that landed), then
+  `analysis.add` of whatever landed, even when a later slice failed.
+- **Not while** the library isn't known yet, rekordbox is open, Library
+  Protection is on, or `RBXPORT_TEST` is set: it starts when the library
+  can be written again.
+- **Accepted:** a sync's add step racing a pass finds the pass's files
+  already held and doesn't analyse them itself; they are in the analysis
+  queue. Turning the switch off doesn't stop a job already queued (Stop
+  does). A copy of a Collection song at another path is added without a
+  question below 101 files, as §3 matches by path.
+- **Never** deletes, from Music or the library (S1). A song the user removes
+  from the Collection is added again while a ticked playlist holds it; the
+  switch's help says so.
+
+- **§11 review round 1: CHANGES NEEDED, fixed.** A unix-only test ungated
+  for Windows CI; a job dropped while queued never settled, leaving the
+  hook stuck (JobQueue `onDropped`); a refused write counted the whole batch
+  as tried and left landed songs unanalysed (tried = reached; analysed in
+  `finally`; `testMode` and an unknown library count as not writable). NITs:
+  the switch toggled during the question; strings through `t()`.

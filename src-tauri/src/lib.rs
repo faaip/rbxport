@@ -671,6 +671,7 @@ pub fn run() {
             report::open_report_attachment,
             commands::sync_devices,
             commands::estimate_sync,
+            commands::itunes_songs_to_add,
             commands::validate_export_files,
             commands::eject_device,
             commands::format_device,

@@ -1151,6 +1151,13 @@ export interface Backend {
   itunesLinkOpen(legacyTicks: readonly string[]): Promise<MusicLinkState>;
   /** The link's state now, as a read of Music may have held a playlist that shrank. */
   itunesLinkState(): Promise<MusicLinkState>;
+  /**
+   * The files the playlists ticked under iTunes hold that the Collection
+   * doesn't, in Music's order, from Music's newest read: what Settings ›
+   * iTunes › Add songs to the Collection adds. Only reads; empty while the
+   * section is off.
+   */
+  itunesSongsToAdd(): Promise<string[]>;
   itunesSetTicks(ticks: readonly string[]): Promise<MusicLinkState>;
   /**
    * Settings › iTunes › Send edits to Music: "shadow" sends edits to every
