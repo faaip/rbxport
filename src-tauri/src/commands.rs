@@ -1341,6 +1341,7 @@ pub async fn link_take_master_tempo(state: State<'_, Arc<AppState>>) -> AppResul
 /// rekordbox 7.2.18 manual p. 256); only the Sync Manager's SYNC makes a
 /// stick hold exactly a selection (#304).
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "one IPC field each, as the frontend sends them")]
 pub async fn export_playlist<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
@@ -1351,6 +1352,8 @@ pub async fn export_playlist<R: tauri::Runtime>(
     defaults: Option<crate::device_settings::StickDefaultsDto>,
     delete_unlisted_music: Option<bool>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    // The picked stick's `stickId` (sync-safety.md §1a); absent: not checked.
+    expected_stick_id: Option<String>,
 ) -> AppResult<ExportReportDto> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1358,7 +1361,7 @@ pub async fn export_playlist<R: tauri::Runtime>(
     let progress_app = app.clone();
     let report = blocking("export_playlist", move || {
         let destination = std::path::Path::new(&destination);
-        let reservation = reserve_export(&progress_app, destination)?;
+        let reservation = reserve_export(&progress_app, destination, expected_stick_id.as_deref())?;
         let selection = playlist_export_selection(&state, &library, &share, destination, &playlist, delete_unlisted_music.unwrap_or(false))?;
         write_export_registered(&progress_app, destination, &selection, None, defaults.as_ref(), compatibility_format, &reservation)
     })
@@ -1453,6 +1456,9 @@ pub async fn sync_devices<R: tauri::Runtime>(
     // The Music playlists ticked for the sync and each stick's instruction
     // (`music-to-usb.md` §5). Absent: every stick keeps its Music playlists.
     music: Option<crate::music_sync::MusicRequest>,
+    // Each picked stick's `stickId` by path, taken when it was ticked
+    // (sync-safety.md §1a): another stick at that path is refused.
+    expected: Option<std::collections::BTreeMap<String, String>>,
 ) -> AppResult<Vec<SyncDeviceReportDto>> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1465,7 +1471,9 @@ pub async fn sync_devices<R: tauri::Runtime>(
             }
             unique.push(destination);
         }
-        let reservations: Vec<_> = destinations.iter().map(|path| reserve_export(&app, std::path::Path::new(path)).map(|mut ticket| {
+        // A destination missing from a map that was sent is refused, never
+        // left unchecked.
+        let reservations: Vec<_> = destinations.iter().map(|path| expected_for(expected.as_ref(), path).and_then(|wanted| reserve_export(&app, std::path::Path::new(path), wanted)).map(|mut ticket| {
             ticket.verify_all = verify_all.unwrap_or(false); ticket
         })).collect();
         // Music read again first, once for every stick (§3).
@@ -1630,6 +1638,9 @@ pub async fn estimate_sync(
     // As `sync_devices` takes it. Planned from the newest read of Music,
     // which the window shows; the sync reads Music again (§3).
     music: Option<crate::music_sync::MusicRequest>,
+    // As `sync_devices` takes it: a stick that isn't the picked one gets
+    // this refusal as its estimate's error, never another stick's estimate.
+    expected: Option<std::collections::BTreeMap<String, String>>,
 ) -> AppResult<Vec<crate::dto::SyncEstimateDto>> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1647,9 +1658,10 @@ pub async fn estimate_sync(
             .map(|path| {
                 let selected = selection.as_ref().map_or(0, |selection| selection.tracks.len());
                 let on_stick = music.as_ref().map(|m| m.for_stick(&path)).unwrap_or_default();
-                let plan = match &selection {
-                    Err(e) => Err(rbl_export::ExportError::Conflict(e.full_message())),
-                    Ok(selection) => {
+                let not_picked = expected_for(expected.as_ref(), &path).and_then(|wanted| check_picked(std::path::Path::new(&path), wanted)).err();
+                let plan = match (not_picked.as_ref(), &selection) {
+                    (Some(e), _) | (None, Err(e)) => Err(rbl_export::ExportError::Conflict(e.full_message())),
+                    (None, Ok(selection)) => {
                         let options = rbl_export::ExportOptions { sync: Some(&selection.sync), compatibility: compatibility_format,
                             cache: Some(&EXPORT_CACHE), ..Default::default() };
                         selection.for_stick_inspected(&state, &library, &share, std::path::Path::new(&path), false, &on_stick)
@@ -1711,6 +1723,7 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
     destination: String,
     defaults: Option<crate::device_settings::StickDefaultsDto>,
     compatibility_format: Option<rbl_export::CompatibilityFormat>,
+    expected_stick_id: Option<String>,
 ) -> AppResult<ExportReportDto> {
     let library = state.library()?;
     let share = state.share_root();
@@ -1718,7 +1731,7 @@ pub async fn export_tracks_to_device<R: tauri::Runtime>(
     let progress_app = app.clone();
     let report = blocking("export_tracks_to_device", move || {
         let stick = std::path::Path::new(&destination);
-        let reservation = reserve_export(&progress_app, stick)?;
+        let reservation = reserve_export(&progress_app, stick, expected_stick_id.as_deref())?;
         let selection = track_export_selection(&state, &library, &share, stick, &tracks)?;
         write_export_registered(&progress_app, stick, &selection, None, defaults.as_ref(), compatibility_format, &reservation)
     })
@@ -2467,12 +2480,49 @@ impl<R: tauri::Runtime> Drop for ExportReservation<R> {
     }
 }
 
-fn reserve_export<R: tauri::Runtime>(app: &tauri::AppHandle<R>, destination: &std::path::Path) -> AppResult<ExportReservation<R>> {
+/// What a writing command says when the USB at the path isn't the one the
+/// window picked (docs/plans/sync-safety.md §1a).
+pub(crate) const NOT_PICKED: &str = "This isn't the USB you picked. Pick it again.";
+
+/// Refuses when the volume's id `now` isn't `expected`, the `stickId` the
+/// window listed for the stick the user picked. No `expected`, or `""` (no
+/// id could be read when it was listed), compares nothing here: the
+/// directory handle is still compared by the identity.
+pub(crate) fn picked(now: Option<&str>, expected: Option<&str>) -> AppResult<()> {
+    match (expected.filter(|e| !e.is_empty()), now) {
+        (None, _) => Ok(()),
+        (Some(expected), Some(now)) if now == expected => Ok(()),
+        (Some(_), Some(_)) => Err(AppError::new(ErrorKind::NotFound, NOT_PICKED)),
+        (Some(_), None) => Err(AppError::new(ErrorKind::NotFound, "This USB couldn't be identified. Pick it again.")),
+    }
+}
+
+/// The picked stick's id for `path` in the window's `expected` map: none
+/// when no map was sent; a path the map doesn't name is refused, as an
+/// unchecked stick (sync-safety.md §1a).
+pub(crate) fn expected_for<'a>(expected: Option<&'a std::collections::BTreeMap<String, String>>, path: &str) -> AppResult<Option<&'a str>> {
+    match expected {
+        None => Ok(None),
+        Some(map) => map.get(path).map(|id| Some(id.as_str())).ok_or_else(|| AppError::new(ErrorKind::NotFound, NOT_PICKED)),
+    }
+}
+
+/// [`picked`] for the volume mounted at `path` now: what a command that
+/// writes to, erases or reads a stick into the library checks first.
+pub(crate) fn check_picked(path: &std::path::Path, expected: Option<&str>) -> AppResult<()> {
+    if expected.is_none_or(str::is_empty) { return Ok(()); }
+    picked(rbl_core::durable::volume_uuid(path).as_deref(), expected)
+}
+
+fn reserve_export<R: tauri::Runtime>(app: &tauri::AppHandle<R>, destination: &std::path::Path, expected: Option<&str>) -> AppResult<ExportReservation<R>> {
     if rbl_db::is_rekordbox_app_running() { return Err(AppError::new(ErrorKind::ReadOnly, "Quit rekordbox before syncing this USB.")); }
     if !destination.is_dir() {
         return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected. It may have been unplugged or renamed."));
     }
     let volume = rbl_core::durable::VolumeIdentity::capture(destination).map_err(|e| AppError::new(ErrorKind::NotFound, e.to_string()))?;
+    // The stick picked in the window, before its questions were answered;
+    // from here on the identity holds this volume to the publish.
+    picked(volume.uuid(), expected)?;
     let path = destination.to_string_lossy().into_owned();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let id = NEXT_EXPORT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
@@ -2581,9 +2631,16 @@ pub fn export_progress() -> Vec<ExportProgressDto> {
 }
 
 #[tauri::command]
-pub async fn eject_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String) -> AppResult<()> {
+pub async fn eject_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String, expected_stick_id: Option<String>) -> AppResult<()> {
     let handle = Arc::clone(&state);
     blocking("eject_device", move || {
+        // Only a definite other stick is refused: an id that can't be read
+        // just now must not keep a stick from being ejected.
+        if expected_stick_id.as_deref().is_some_and(|e| !e.is_empty())
+            && rbl_core::durable::volume_uuid(std::path::Path::new(&path)).is_some_and(|now| Some(now.as_str()) != expected_stick_id.as_deref())
+        {
+            return Err(AppError::new(ErrorKind::NotFound, NOT_PICKED));
+        }
         // Keep new exports from starting until the OS has finished ejecting.
         let jobs = EXPORT_CANCEL.lock().map_err(|e| AppError::internal(e.to_string()))?;
         if jobs.keys().any(|active| active == &path || rbl_core::durable::same_root(std::path::Path::new(active), std::path::Path::new(&path)).unwrap_or(false)) {
@@ -2611,12 +2668,16 @@ pub enum FormatLayout {
 
 /// Erases every partition on the stick at `path` and formats it, keeping its name.
 #[tauri::command]
-pub async fn format_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String, layout: FormatLayout) -> AppResult<()> {
+pub async fn format_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: String, layout: FormatLayout, expected_stick_id: Option<String>) -> AppResult<()> {
     blocking("format_device", move || {
         // A Mac asleep mid-erase can leave the stick unreadable.
         let _awake = crate::awake::Awake::hold();
         // Keep new exports from starting until the stick has been formatted.
         let jobs = EXPORT_CANCEL.lock().map_err(|e| AppError::internal(e.to_string()))?;
+        // The stick the confirm was answered for, not one swapped in while
+        // it was open or this waited for the lock: an erase can't be undone
+        // (sync-safety.md §1a).
+        check_picked(std::path::Path::new(&path), expected_stick_id.as_deref())?;
         if jobs.keys().any(|active| active == &path || rbl_core::durable::same_root(std::path::Path::new(active), std::path::Path::new(&path)).unwrap_or(false)) {
             return Err(AppError::internal("This device is being exported to. Wait for the export to finish."));
         }
@@ -2890,6 +2951,7 @@ pub async fn list_devices<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> AppRes
                     file_system: device.file_system,
                     removable: device.removable,
                     volume_id: device.volume_id,
+                    stick_id: device.stick_id,
                     export: found.map(|export| DeviceExportDto {
                         tracks: u32::try_from(export.tracks).unwrap_or(u32::MAX),
                         playlists: u32::try_from(export.playlists).unwrap_or(u32::MAX),
@@ -5409,6 +5471,72 @@ pub async fn filter_values(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{expand_import_paths, read_analysis};
+
+    /// Every command that writes to a stick, or reads one into the library,
+    /// refuses a stick other than the picked one and leaves it as it was
+    /// (sync-safety.md §1a). Format and Eject are not run here: should their
+    /// check regress, the test would erase or eject a real disk; their
+    /// order is read in the code and `picked` is tested below.
+    #[test]
+    fn every_writer_refuses_a_stick_other_than_the_picked_one() {
+        use std::sync::Arc;
+        use tauri::Manager;
+        // Each folder reads as its own volume, the same every time.
+        rbl_core::durable::set_volume_uuid_reader(|path| Some(format!("ID:{}", path.display())));
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = Arc::new(crate::state::AppState::with_backups(dir.path().join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let stick = tempfile::tempdir().unwrap();
+        let path = stick.path().display().to_string();
+        let other = || Some("ANOTHER-STICK".to_owned());
+        let run = |label: &str, result: crate::error::AppResult<()>| {
+            let error = result.expect_err(label).full_message();
+            assert!(error.contains("isn't the USB you picked"), "{label}: {error}");
+            assert!(std::fs::read_dir(stick.path()).unwrap().next().is_none(), "{label} wrote to the stick");
+        };
+        let defaults: crate::device_settings::StickDefaultsDto = serde_json::from_value(serde_json::json!({
+            "waveformColor": "blue", "waveformPosition": "center", "overviewWaveform": "half", "keyDisplay": "classic",
+            "categories": null, "sorts": null, "subColumn": null,
+        })).unwrap();
+        let settings = crate::device_settings::to_dto(&rbl_devices::settings::DeviceSettings {
+            dev: None, library: None, device_library_background: None, has_device_library: false, has_one_library: false,
+        });
+        run("export_playlist", tauri::async_runtime::block_on(super::export_playlist(app.handle().clone(), app.state(), "1".into(), path.clone(), None, None, None, other())).map(|_| ()));
+        run("export_tracks_to_device", tauri::async_runtime::block_on(super::export_tracks_to_device(app.handle().clone(), app.state(), vec![], path.clone(), None, None, other())).map(|_| ()));
+        run("device_playlist_edit", tauri::async_runtime::block_on(crate::device_library::device_playlist_edit(path.clone(), "deviceLibrary".into(),
+            crate::device_library::DeviceEditDto::Delete { id: "1".into() }, other())).map(|_| ()));
+        run("device_playlist_add_files", tauri::async_runtime::block_on(crate::device_library::device_playlist_add_files(path.clone(), "deviceLibrary".into(), "1".into(), vec![], other())).map(|_| ()));
+        run("device_playlist_import", tauri::async_runtime::block_on(crate::device_library::device_playlist_import(app.handle().clone(), app.state(), path.clone(), "deviceLibrary".into(),
+            "1".into(), crate::device_library::MissingTracks::Matched, None, other())).map(|_| ()));
+        run("write_device_defaults", tauri::async_runtime::block_on(crate::device_settings::write_device_defaults(path.clone(), defaults.clone(), other())).map(|_| ()));
+        run("ensure_device_library", tauri::async_runtime::block_on(crate::device_settings::ensure_device_library(app.state(), path.clone(), Some(defaults), other())).map(|_| ()));
+        run("save_device_settings", tauri::async_runtime::block_on(crate::device_settings::save_device_settings(path.clone(), settings, other())).map(|_| ()));
+        let estimates = tauri::async_runtime::block_on(super::estimate_sync(app.state(), vec![], vec![path.clone()], None, None, None,
+            Some(std::collections::BTreeMap::from([(path.clone(), "ANOTHER-STICK".to_owned())])))).unwrap();
+        assert!(estimates[0].error.as_deref().is_some_and(|e| e.contains("isn't the USB you picked")), "{:?}", estimates[0].error);
+        let unnamed = tauri::async_runtime::block_on(super::estimate_sync(app.state(), vec![], vec![path.clone()], None, None, None, Some(std::collections::BTreeMap::new()))).unwrap();
+        assert!(unnamed[0].error.as_deref().is_some_and(|e| e.contains("isn't the USB you picked")), "a path the map doesn't name is refused");
+    }
+
+    /// The picked stick's id against the one mounted now (sync-safety.md §1a).
+    #[test]
+    fn only_the_picked_stick_is_written() {
+        use super::{check_picked, picked};
+        assert!(picked(Some("A"), Some("A")).is_ok());
+        assert!(picked(Some("B"), None).is_ok(), "no expected id: not compared here");
+        assert!(picked(None, Some("")).is_ok(), "an id that couldn't be listed: the handle alone");
+        assert!(picked(Some("B"), Some("A")).unwrap_err().full_message().contains("isn't the USB you picked"));
+        assert!(picked(None, Some("A")).unwrap_err().full_message().contains("couldn't be identified"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_picked(dir.path(), None).is_ok());
+        assert!(check_picked(dir.path(), Some("")).is_ok());
+        assert!(check_picked(dir.path(), Some("NOT-THIS-STICK")).is_err());
+    }
 
     #[test]
     fn imported_dat_grid_correction_reaches_track_beats_and_metronome() {

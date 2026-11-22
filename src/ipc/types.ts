@@ -1511,6 +1511,12 @@ export interface Device {
    * point, so `path` goes stale while this stays the same.
    */
   volumeId: string;
+  /**
+   * The volume's own id (its Volume UUID; the volume serial on Windows), ""
+   * where none can be read. What tells two sticks at one mount path apart:
+   * a writing command is handed it back as `expected` (sync-safety.md §1).
+   */
+  stickId?: string;
   /** What is already on it, null when it holds no export. */
   export: DeviceExport | null;
 }

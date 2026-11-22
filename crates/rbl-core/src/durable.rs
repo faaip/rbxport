@@ -329,19 +329,61 @@ pub fn same_root(left: &Path, right: &Path) -> std::io::Result<bool> {
     same_file::is_same_file(left, right)
 }
 
+/// Reads a mounted volume's own id (its Volume UUID on macOS and Linux, its
+/// serial on Windows), or None where it has none or can't be read.
+pub type VolumeUuidReader = fn(&Path) -> Option<String>;
+
+static VOLUME_UUID_READER: std::sync::OnceLock<VolumeUuidReader> = std::sync::OnceLock::new();
+
+/// Registers how a volume's id is read; the app does this once at start
+/// (`rbl_devices::volume_uuid`). Without one, identities compare the
+/// directory handle alone, as before (docs/plans/sync-safety.md §1a).
+pub fn set_volume_uuid_reader(reader: VolumeUuidReader) {
+    let _ = VOLUME_UUID_READER.set(reader);
+}
+
+/// The id of the volume mounted at `root`, through the registered reader.
+#[must_use]
+pub fn volume_uuid(root: &Path) -> Option<String> {
+    VOLUME_UUID_READER.get().and_then(|read| read(root))
+}
+
+/// Fails only when the volume at `root` now has an id other than `seen`:
+/// one that can't be read now leaves the handle check to stand, so a slow
+/// card reader never throws away a long sync (a swapped stick's publish is
+/// blocked by its stage anyway).
+fn check_uuid(seen: Option<&str>, root: &Path) -> std::io::Result<()> {
+    match (seen, volume_uuid(root)) {
+        (Some(seen), Some(now)) if now != seen => Err(std::io::Error::other(format!(
+            "A different USB is now mounted here (volume {seen} at the start, {now} now)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Holds the directory identity across planning and staging, including Windows.
 /// Reusing a mount path for another device must not redirect an active export.
-pub struct VolumeIdentity { handle: same_file::Handle, seen: String }
+/// On Unix a handle is (device, inode): the device number is the disk slot,
+/// which the next stick plugged in can get, and every HFS+ root is inode 2,
+/// so the volume's own id is compared too.
+pub struct VolumeIdentity { handle: same_file::Handle, seen: String, uuid: Option<String> }
 
 impl VolumeIdentity {
     pub fn capture(root: &Path) -> std::io::Result<Self> {
-        Ok(Self { handle: same_file::Handle::from_path(root)?, seen: describe(root) })
+        Ok(Self { handle: same_file::Handle::from_path(root)?, seen: describe(root), uuid: volume_uuid(root) })
     }
 
-    /// Fails when `root` no longer names the directory captured at the start.
-    /// The message carries the device and inode seen at each end so a report
-    /// shows which part of the identity moved (#778: reported on a freshly
-    /// formatted stick under macOS with no device change).
+    /// The volume's id when it was captured, if it had one that could be read.
+    #[must_use]
+    pub fn uuid(&self) -> Option<&str> {
+        self.uuid.as_deref()
+    }
+
+    /// Fails when `root` no longer names the directory captured at the start,
+    /// or the volume there is another one. The message carries the device and
+    /// inode seen at each end so a report shows which part of the identity
+    /// moved (#778: reported on a freshly formatted stick under macOS with no
+    /// device change).
     pub fn check(&self, root: &Path) -> std::io::Result<()> {
         if self.handle != same_file::Handle::from_path(root)? {
             return Err(std::io::Error::other(format!(
@@ -350,7 +392,7 @@ impl VolumeIdentity {
                 describe(root)
             )));
         }
-        Ok(())
+        check_uuid(self.uuid.as_deref(), root)
     }
 }
 
@@ -374,6 +416,8 @@ pub struct Publication {
     stage: tempfile::TempDir,
     _lock: std::fs::File,
     root_handle: same_file::Handle,
+    /// The volume's id, when the publication was opened for a known one.
+    uuid: Option<String>,
 }
 
 impl Publication {
@@ -408,7 +452,7 @@ impl Publication {
 
     /// Mark independently verified files committed before reclaiming old images.
     pub fn finalize(&self) -> std::io::Result<()> {
-        self.check_root()?;
+        self.check_volume()?;
         Self::finalize_at(&self.root, &self.journal)
     }
 
@@ -432,7 +476,7 @@ impl Publication {
 
     /// Restore the complete previous generation, with replayable rollback intent.
     pub fn rollback(&self) -> std::io::Result<()> {
-        self.check_root()?;
+        self.check_volume()?;
         write(&self.journal.join(".rollback"), b"1")?;
         Self::rollback_at(&self.root, &self.journal)
     }
@@ -446,7 +490,7 @@ impl Publication {
 
     /// Seal a late validation receipt without losing the journal's expected image.
     pub fn seal(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-        self.check_root()?;
+        self.check_volume()?;
         validate_paths(&[path.to_path_buf()])?;
         let receipt = self.journal.join(".sealed").join(path);
         if let Some(parent) = receipt.parent() { create_dir_all(parent)?; }
@@ -497,8 +541,17 @@ impl Publication {
         Self::retire(root, journal)
     }
     pub fn new(root: &Path, name: &str) -> std::io::Result<Self> {
+        Self::new_for(root, name, None)
+    }
+
+    /// [`new`](Self::new) for the volume `expected` names: checked under the
+    /// lock before a journal is replayed or a leftover removed, so another
+    /// stick mounted at the same path is never touched, and again before
+    /// anything is published (`commit`, `seal`).
+    pub fn new_for(root: &Path, name: &str, expected: Option<&VolumeIdentity>) -> std::io::Result<Self> {
         create_dir_all(root)?;
         let lock = lock(root)?;
+        if let Some(expected) = expected { expected.check(root)?; }
         let journal = root.join(name);
         if journal.try_exists()? {
             Self::finish(root, &journal, true)?;
@@ -516,6 +569,7 @@ impl Publication {
                 .map_err(at("create a staging folder in", root))?,
             _lock: lock,
             root_handle: same_file::Handle::from_path(root)?,
+            uuid: expected.and_then(|e| e.uuid.clone()),
         })
     }
 
@@ -526,6 +580,14 @@ impl Publication {
         Ok(())
     }
 
+    /// [`check_root`](Self::check_root) and the volume's own id: before the
+    /// journal is written and a receipt sealed. Not per track, as the id is a
+    /// Disk Arbitration (or udev) read.
+    fn check_volume(&self) -> std::io::Result<()> {
+        self.check_root()?;
+        check_uuid(self.uuid.as_deref(), &self.root)
+    }
+
     pub fn stage(&self) -> &Path {
         self.stage.path()
     }
@@ -533,7 +595,7 @@ impl Publication {
     /// Missing staged files mean deletion. Paths are relative to root, and
     /// are the names the files are published under.
     pub fn commit(&self, paths: &[std::path::PathBuf]) -> std::io::Result<()> {
-        self.check_root()?;
+        self.check_volume()?;
         validate_paths(paths)?;
         let moves = Self::moves(self.stage.path())?;
         let mut entries = Vec::with_capacity(paths.len());
@@ -1095,6 +1157,62 @@ fn lock(root: &Path) -> std::io::Result<std::fs::File> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What the fake reader answers: the stick "mounted" now.
+        static MOUNTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+    /// Registers the fake reader (for this test process; a thread that never
+    /// mounts reads no id, as without a reader) and mounts `uuid`.
+    fn mount(uuid: Option<&str>) {
+        set_volume_uuid_reader(fake_reader);
+        MOUNTED.with(|m| *m.borrow_mut() = uuid.map(str::to_owned));
+    }
+    fn fake_reader(_: &Path) -> Option<String> { MOUNTED.with(|m| m.borrow().clone()) }
+
+    /// Same directory handle (the slot and the HFS+ root inode a swapped
+    /// stick shares), other volume: refused; an id unreadable later is not
+    /// a refusal; no reader at all behaves as before.
+    #[test]
+    fn a_different_volume_at_the_same_handle_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        mount(Some("A"));
+        let identity = VolumeIdentity::capture(dir.path()).unwrap();
+        assert_eq!(identity.uuid(), Some("A"));
+        identity.check(dir.path()).unwrap();
+        mount(Some("B"));
+        let refused = identity.check(dir.path()).unwrap_err().to_string();
+        assert!(refused.contains("different USB") && refused.contains('A') && refused.contains('B'), "{refused}");
+        mount(None);
+        identity.check(dir.path()).unwrap();
+        let unread = VolumeIdentity::capture(dir.path()).unwrap();
+        assert_eq!(unread.uuid(), None);
+        mount(Some("B"));
+        unread.check(dir.path()).unwrap();
+    }
+
+    /// A publication opened for a volume refuses another one before it
+    /// replays a journal or removes a leftover, and before it publishes.
+    #[test]
+    fn a_publication_for_one_volume_touches_nothing_on_another() {
+        let dir = tempfile::tempdir().unwrap();
+        mount(Some("A"));
+        let identity = VolumeIdentity::capture(dir.path()).unwrap();
+        let leftover = dir.path().join(format!("{STAGE_PREFIX}old"));
+        std::fs::create_dir(&leftover).unwrap();
+        mount(Some("B"));
+        assert!(Publication::new_for(dir.path(), ".rbxport-publication", Some(&identity)).is_err());
+        assert!(leftover.exists(), "another stick's files are left alone");
+        mount(Some("A"));
+        let publication = Publication::new_for(dir.path(), ".rbxport-publication", Some(&identity)).unwrap();
+        publication.check_volume().unwrap();
+        mount(Some("B"));
+        publication.check_root().unwrap();
+        assert!(publication.check_volume().is_err(), "checked before anything is published");
+        assert!(publication.commit(&[]).is_err());
+        mount(None);
+        publication.check_volume().unwrap();
+    }
 
     /// A look at a stick never waits for our writer: while the write lock is
     /// held it answers at once that the stick is being synced, and leases as

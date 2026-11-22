@@ -3283,7 +3283,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         vec![second.clone()],
         stick.path().display().to_string(),
         None,
-        None,
+        None, None,
     ))
     .unwrap();
     assert_eq!((written.tracks, written.playlists), (1, 0));
@@ -3302,7 +3302,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         None,
         None,
         None,
-        None, None
+        None, None, None
     ))
     .unwrap();
     let synced = reports[0].report.as_ref().expect("written");
@@ -3320,7 +3320,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         vec![first],
         stick.path().display().to_string(),
         None,
-        None,
+        None, None,
     ))
     .unwrap();
     assert_eq!((again.tracks, again.playlists, again.removed), (2, 1, 0));
@@ -3334,7 +3334,7 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
     let unrelated_bytes = std::fs::read(&unrelated).unwrap();
     for single_playlist in [false, true] {
         run(commands::export_tracks_to_device(
-            s.handle(), s.state(), vec![second.clone()], stick.path().display().to_string(), None, None,
+            s.handle(), s.state(), vec![second.clone()], stick.path().display().to_string(), None, None, None,
         )).unwrap();
         let before = rbl_export::Manifest::load(stick.path()).unwrap();
         let loose = before.tracks.iter().find(|t| t.library_id.to_string() == second).unwrap();
@@ -3343,12 +3343,12 @@ fn export_track_puts_a_track_on_a_stick_by_itself_and_a_sync_keeps_it_there() {
         assert!(loose_audio.exists());
         let cleaned = if single_playlist {
             run(commands::export_playlist(
-                s.handle(), s.state(), playlist_id(1), stick.path().display().to_string(), None, Some(true), None,
+                s.handle(), s.state(), playlist_id(1), stick.path().display().to_string(), None, Some(true), None, None,
             )).unwrap()
         } else {
             run(commands::sync_devices(
                 s.handle(), s.state(), vec![playlist_id(1)], vec![stick.path().display().to_string()],
-                None, None, None, Some(true), None, None, None
+                None, None, None, Some(true), None, None, None, None
             )).unwrap().remove(0).report.unwrap()
         };
         assert_eq!((cleaned.tracks, cleaned.playlists, cleaned.removed), (1, 1, 1));
@@ -3382,11 +3382,39 @@ fn a_stick_pulled_during_a_sync_is_reported_as_disconnected() {
         }
     });
     let reports = run(commands::sync_devices(
-        s.handle(), s.state(), vec![playlist_id(1)], vec![mount.display().to_string()], None, None, None, None, None, None, None
+        s.handle(), s.state(), vec![playlist_id(1)], vec![mount.display().to_string()], None, None, None, None, None, None, None, None
     ))
     .unwrap();
     let error = reports[0].error.as_deref().expect("the sync failed");
     assert!(error.starts_with("The USB was disconnected during the sync."), "{error}");
+}
+
+/// A sync to a path where the picked stick isn't (another volume now, or
+/// one whose id can't be read) is refused before anything is written
+/// (docs/plans/sync-safety.md §1a); without `expected` it syncs as before.
+#[test]
+fn a_sync_to_a_stick_other_than_the_picked_one_writes_nothing() {
+    // Every folder reads as its own volume: stable for each path, so the
+    // other tests in this process see the same id at both ends.
+    rbl_core::durable::set_volume_uuid_reader(|path| Some(format!("ID:{}", path.display())));
+    let s = shell();
+    let stick = tempfile::tempdir().unwrap();
+    let path = stick.path().display().to_string();
+    let expected = std::collections::BTreeMap::from([(path.clone(), "NOT-THIS-STICK".to_owned())]);
+    let reports = run(commands::sync_devices(
+        s.handle(), s.state(), vec![playlist_id(1)], vec![path.clone()], None, None, None, None, None, None, None, Some(expected),
+    ))
+    .unwrap();
+    let error = reports[0].error.as_deref().expect("refused");
+    assert!(error.contains("isn't the USB you picked"), "{error}");
+    let written: Vec<_> = std::fs::read_dir(stick.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(written.is_empty(), "nothing written to the stick: {written:?}");
+    let blank = std::collections::BTreeMap::from([(path.clone(), String::new())]);
+    let reports = run(commands::sync_devices(
+        s.handle(), s.state(), vec![playlist_id(1)], vec![path], None, None, None, None, None, None, None, Some(blank),
+    ))
+    .unwrap();
+    assert!(reports[0].error.is_none(), "an id that couldn't be listed compares the handle only: {:?}", reports[0].error);
 }
 
 #[test]
@@ -3440,7 +3468,7 @@ fn a_sync_writes_the_same_playlists_to_every_stick_and_each_stick_remembers_them
         Some(true),
         None,
         None,
-        None, None
+        None, None, None
     ))
     .unwrap();
     assert_eq!(reports.len(), 3);
@@ -3516,7 +3544,7 @@ fn exporting_a_folder_writes_the_folder_with_its_playlists_inside() {
 
     let stick = tempfile::tempdir().unwrap();
     let written = run(commands::export_playlist(
-        s.handle(), s.state(), set.id.clone(), stick.path().display().to_string(), None, None, None,
+        s.handle(), s.state(), set.id.clone(), stick.path().display().to_string(), None, None, None, None,
     ))
     .unwrap();
     assert_eq!(written.tracks, 1, "one track, however many playlists hold it");

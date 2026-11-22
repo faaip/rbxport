@@ -264,3 +264,10 @@ after hashing it against the staged copy.
 - **Round 3: GREENLIGHT from both reviewers.** NITs folded in: refusal
   tests for the four added commands, the settings and import rows named in
   1b, adopted receipts carried forward.
+- **Phase 1a built** (Volume UUID via Disk Arbitration / udev / volume
+  serial; `VolumeIdentity` and `Publication::new_for` compare it; `expected`
+  on every writer, a sent map's missing path refused; Format checks after the
+  export lock; Eject refuses only a definite mismatch). Code review round 1:
+  CHANGES NEEDED (refusal tests per command; Format after the lock;
+  finalize/rollback; import re-check; settings order; Linux escapes and the
+  visible mount; Windows root). Round 2: GREENLIGHT.

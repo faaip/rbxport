@@ -43,6 +43,9 @@ pub struct Device {
     pub removable: bool,
     /// A name for the medium that a rename does not change; see [`volume_id`].
     pub volume_id: String,
+    /// The volume's own id ([`volume_uuid`]), `""` where none can be read:
+    /// what tells two sticks at the same mount path apart.
+    pub stick_id: String,
 }
 
 impl Device {
@@ -98,6 +101,7 @@ fn devices_from(disks: &sysinfo::Disks) -> Vec<Device> {
             file_system: filesystem_name(disk.mount_point(), &disk.file_system().to_string_lossy()),
             removable: disk.is_removable(),
             volume_id: volume_id(disk.mount_point()),
+            stick_id: volume_uuid(disk.mount_point()).unwrap_or_default(),
         })
         .collect();
     // The same volume can be reported twice when it is mounted more than once.
@@ -129,6 +133,8 @@ fn fake_device(path: &Path) -> Device {
         file_system: String::new(),
         removable: true,
         volume_id: volume_id(path),
+        // A stand-in directory has no volume of its own.
+        stick_id: String::new(),
     }
 }
 
@@ -152,6 +158,93 @@ pub fn volume_id(mount_point: &Path) -> String {
         }
     }
     format!("path:{}", mount_point.to_string_lossy())
+}
+
+/// The id of the volume mounted at `mount_point`: its Volume UUID (macOS,
+/// from Disk Arbitration in well under a millisecond, never the disk or
+/// partition UUID, which an MBR stick lacks and a reformat keeps; macOS
+/// derives one for FAT and exFAT from the volume serial), the UUID udev
+/// lists for its device (Linux), or its volume serial (Windows). None where
+/// there is none or it can't be read: then only the directory is compared
+/// (docs/plans/sync-safety.md §1a). Nothing is written to the stick.
+#[must_use]
+pub fn volume_uuid(mount_point: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return macos_volume_uuid(mount_point);
+    #[cfg(target_os = "linux")]
+    return linux_volume_uuid(mount_point);
+    #[cfg(windows)]
+    return windows_volume_serial(mount_point);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = mount_point;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_volume_uuid(mount_point: &Path) -> Option<String> {
+    // Field 5 is the mount point (octal-escaped), and the source device
+    // follows " - <fs> ". The last mount at a path is the one visible.
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let wanted = mount_point.canonicalize().ok()?;
+    let source = mounts.lines().rev().find_map(|line| {
+        let (head, tail) = line.split_once(" - ")?;
+        let at = unescape_mount(head.split(' ').nth(4)?);
+        (Path::new(&at) == wanted).then(|| tail.split(' ').nth(1).map(str::to_owned)).flatten()
+    })?;
+    let device = Path::new(&source).canonicalize().ok()?;
+    std::fs::read_dir("/dev/disk/by-uuid").ok()?.flatten().find_map(|link| {
+        (link.path().canonicalize().ok()? == device).then(|| link.file_name().to_string_lossy().into_owned())
+    })
+}
+
+/// A mountinfo path with its `\ooo` octal escapes (space, tab, newline,
+/// backslash) decoded.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mount(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let octal = bytes.get(at + 1..at + 4).filter(|d| bytes[at] == b'\\' && d.iter().all(|b| (b'0'..=b'7').contains(b)));
+        if let Some(byte) = octal.and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok()) {
+            out.push(byte);
+            at += 4;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Reading a Windows volume serial requires Win32 FFI")]
+fn windows_volume_serial(mount_point: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+
+    // The API wants a root with its trailing backslash (`E:\\`).
+    let mut root = mount_point.as_os_str().to_owned();
+    if !root.to_string_lossy().ends_with('\\') { root.push("\\"); }
+    let root = root.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let mut serial = 0_u32;
+    // SAFETY: `root` is NUL-terminated, `serial` is a writable u32, and every
+    // other optional output pointer is null with a zero length.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok != 0 && serial != 0).then(|| format!("{serial:08X}"))
 }
 
 /// Whether a volume should be offered as somewhere to export to.
@@ -297,13 +390,40 @@ fn fat_variant(volume_type: &str) -> Option<&str> {
 /// millisecond. `diskutil info` gives the same name but takes 100 to 200 ms
 /// a stick, and the Sync Manager waits for the device list before it opens.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "reads a CFString constant Disk Arbitration exports")]
+fn volume_type(path: &Path) -> Option<String> {
+    use objc2_core_foundation::CFString;
+    use objc2_disk_arbitration::kDADiskDescriptionVolumeTypeKey;
+    // SAFETY: an immutable CFString constant the framework exports.
+    let key = unsafe { kDADiskDescriptionVolumeTypeKey };
+    let value = disk_description(path)?.get(key)?.downcast::<CFString>().ok()?;
+    Some(value.to_string())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "reads a CFString constant Disk Arbitration exports")]
+fn macos_volume_uuid(path: &Path) -> Option<String> {
+    use objc2_core_foundation::CFUUID;
+    use objc2_disk_arbitration::kDADiskDescriptionVolumeUUIDKey;
+    // SAFETY: an immutable CFString constant the framework exports.
+    let key = unsafe { kDADiskDescriptionVolumeUUIDKey };
+    let uuid = disk_description(path)?.get(key)?.downcast::<CFUUID>().ok()?;
+    Some(CFUUID::new_string(None, Some(&uuid))?.to_string())
+}
+
+/// Disk Arbitration's description of the volume mounted at `path`: well
+/// under a millisecond, where `diskutil info` gives the same facts in 100 to
+/// 200 ms a stick, and the Sync Manager waits for the device list to open.
+#[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
     reason = "Disk Arbitration is a C framework; each object it returns is held by a CFRetained and released on drop"
 )]
-fn volume_type(path: &Path) -> Option<String> {
+fn disk_description(
+    path: &Path,
+) -> Option<objc2_core_foundation::CFRetained<objc2_core_foundation::CFDictionary<objc2_core_foundation::CFString, objc2_core_foundation::CFType>>> {
     use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType, CFURL};
-    use objc2_disk_arbitration::{kDADiskDescriptionVolumeTypeKey, DADisk, DASession};
+    use objc2_disk_arbitration::{DADisk, DASession};
 
     let url = CFURL::from_directory_path(path)?;
     // SAFETY: the default allocator; the session is released when dropped.
@@ -314,18 +434,31 @@ fn volume_type(path: &Path) -> Option<String> {
     let description = unsafe { disk.description() }?;
     // SAFETY: Disk Arbitration's description is keyed by CFString constants,
     // and its values are CF objects of whatever type each key documents.
-    let description: CFRetained<CFDictionary<CFString, CFType>> =
-        unsafe { CFRetained::cast_unchecked(description) };
-    // SAFETY: an immutable CFString constant the framework exports.
-    let key = unsafe { kDADiskDescriptionVolumeTypeKey };
-    let value = description.get(key)?.downcast::<CFString>().ok()?;
-    Some(value.to_string())
+    let description: CFRetained<CFDictionary<CFString, CFType>> = unsafe { CFRetained::cast_unchecked(description) };
+    Some(description)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// The boot volume has a Volume UUID, read as `diskutil` prints it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_volume_uuid_is_read_from_disk_arbitration() {
+        let uuid = volume_uuid(Path::new("/")).expect("the boot volume has a UUID");
+        assert_eq!(uuid.len(), 36, "{uuid}");
+        assert_eq!(uuid, uuid.to_uppercase());
+        assert_eq!(volume_uuid(Path::new("/no/such/volume")), None);
+    }
+
+    #[test]
+    fn mountinfo_escapes_are_decoded() {
+        assert_eq!(unescape_mount(r"/media/USB\040Stick"), "/media/USB Stick");
+        assert_eq!(unescape_mount(r"/a\011b\134c"), "/a\tb\\c");
+        assert_eq!(unescape_mount(r"/plain\x"), r"/plain\x");
+    }
 
     #[test]
     fn fat_variant_is_read_from_the_volume_type() {
@@ -407,6 +540,7 @@ mod tests {
             free_bytes: 400,
             file_system: String::new(),
             volume_id: String::new(),
+            stick_id: String::new(),
             removable: true,
         };
         assert_eq!(device.used_bytes(), 0);

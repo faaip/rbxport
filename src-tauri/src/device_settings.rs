@@ -282,12 +282,14 @@ pub fn dev_defaults(dto: &StickDefaultsDto) -> AppResult<DevSetting> {
 /// when the device panel opens on it — which is when rekordbox writes one
 /// too. A stick that has one keeps it; a stick with no export gets nothing.
 #[tauri::command]
-pub async fn write_device_defaults(path: String, defaults: StickDefaultsDto) -> AppResult<DeviceSettingsDto> {
+pub async fn write_device_defaults(path: String, defaults: StickDefaultsDto, expected_stick_id: Option<String>) -> AppResult<DeviceSettingsDto> {
     crate::commands::blocking("write_device_defaults", move || {
         let mount = Path::new(&path);
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
         }
+        // The stick whose settings were shown (sync-safety.md §1a).
+        crate::commands::check_picked(mount, expected_stick_id.as_deref())?;
         if rbl_devices::inspect(mount).is_some() {
             write_dev_defaults(mount, &defaults)?;
         }
@@ -341,6 +343,7 @@ pub async fn ensure_device_library(
     state: tauri::State<'_, std::sync::Arc<crate::state::AppState>>,
     path: String,
     defaults: Option<StickDefaultsDto>,
+    expected_stick_id: Option<String>,
 ) -> AppResult<DeviceSettingsDto> {
     let state = std::sync::Arc::clone(&state);
     crate::commands::blocking("ensure_device_library", move || {
@@ -351,6 +354,8 @@ pub async fn ensure_device_library(
                 "That device is no longer connected. It may have been unplugged or renamed.",
             ));
         }
+        // The stick a library was asked for (sync-safety.md §1a).
+        crate::commands::check_picked(mount, expected_stick_id.as_deref())?;
         let library = defaults.as_ref().map(library_defaults);
         // The library's tags go on the blank stick, as rekordbox puts them
         // there the moment a drive is connected. A library not loaded yet
@@ -392,12 +397,15 @@ pub async fn device_settings(path: String) -> AppResult<DeviceSettingsDto> {
 pub async fn save_device_settings(
     path: String,
     settings: DeviceSettingsDto,
+    expected_stick_id: Option<String>,
 ) -> AppResult<DeviceSettingsDto> {
     crate::commands::blocking("save_device_settings", move || {
         let mount = Path::new(&path);
         if !mount.is_dir() {
             return Err(AppError::new(ErrorKind::NotFound, "That device is no longer connected."));
         }
+        // The stick whose settings were shown (sync-safety.md §1a).
+        crate::commands::check_picked(mount, expected_stick_id.as_deref())?;
         let current = rbl_devices::settings::read(mount);
         let next = apply(&current, &settings)?;
         rbl_devices::settings::write_changes(mount, &current, &next)

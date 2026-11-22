@@ -280,8 +280,12 @@ fn library_dto(library: &device::Library) -> DeviceLibraryDto {
 
 /// Applies one edit to one library on the stick at `path`.
 #[tauri::command]
-pub async fn device_playlist_edit(path: String, format: String, edit: DeviceEditDto) -> AppResult<DeviceEditResultDto> {
-    blocking("device_playlist_edit", move || apply_edit(&path, &format, edit, rbl_db::is_rekordbox_app_running())).await
+pub async fn device_playlist_edit(path: String, format: String, edit: DeviceEditDto, expected_stick_id: Option<String>) -> AppResult<DeviceEditResultDto> {
+    blocking("device_playlist_edit", move || {
+        // The stick whose tree the edit was made in (sync-safety.md §1a).
+        crate::commands::check_picked(std::path::Path::new(&path), expected_stick_id.as_deref())?;
+        apply_edit(&path, &format, edit, rbl_db::is_rekordbox_app_running())
+    }).await
 }
 
 /// Analyse loose audio already on this stick and add it to its playlist.
@@ -292,8 +296,10 @@ pub async fn device_playlist_add_files(
     format: String,
     playlist: String,
     tracks: Vec<String>,
+    expected_stick_id: Option<String>,
 ) -> AppResult<DeviceEditResultDto> {
     blocking("device_playlist_add_files", move || {
+        crate::commands::check_picked(std::path::Path::new(&path), expected_stick_id.as_deref())?;
         if let Some(refused) = edit_refusal(rbl_db::is_rekordbox_app_running()) {
             return Err(refused);
         }
@@ -562,6 +568,7 @@ pub async fn device_playlist_import_plan(
 /// written in one transaction. If that write fails, the copies this import
 /// made are removed again.
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "one IPC field each, as the frontend sends them")]
 pub async fn device_playlist_import<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
@@ -570,9 +577,15 @@ pub async fn device_playlist_import<R: tauri::Runtime>(
     id: String,
     missing: MissingTracks,
     destination: Option<String>,
+    expected_stick_id: Option<String>,
 ) -> AppResult<DeviceImportResultDto> {
     let reading = Arc::clone(&state);
-    let plan = blocking("device_playlist_import", move || read_plan(&reading, &path, &format, &id)).await?;
+    let expected = expected_stick_id.clone();
+    let plan = blocking("device_playlist_import", move || {
+        // A swapped stick's playlist is never read into the library.
+        crate::commands::check_picked(std::path::Path::new(&path), expected.as_deref())?;
+        read_plan(&reading, &path, &format, &id)
+    }).await?;
     let none = |cancelled: bool| DeviceImportResultDto {
         id: None,
         name: plan.name.clone(),
@@ -602,7 +615,11 @@ pub async fn device_playlist_import<R: tauri::Runtime>(
             }
             let (entries, copies, carried) = blocking("device_playlist_import_copy", {
                 let plan = plan.clone();
-                move || copy_missing(&plan, &to_copy, &copy_destination(destination.as_deref())?)
+                // Again before its files are read off the stick.
+                move || {
+                    crate::commands::check_picked(&plan.mount, expected_stick_id.as_deref())?;
+                    copy_missing(&plan, &to_copy, &copy_destination(destination.as_deref())?)
+                }
             })
             .await?;
             (entries, Some(copies), carried)
@@ -1379,7 +1396,7 @@ mod tests {
         let path = root.to_str().unwrap().to_owned();
         let id = playlist.id.to_string();
         let row = rbl_index::folder::loose_id(&wav);
-        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()]));
+        let add = || tauri::async_runtime::block_on(device_playlist_add_files(path.clone(), "deviceLibrary".into(), id.clone(), vec![row.clone()], None));
         assert_eq!(add().unwrap().changed, 1);
         let legacy = device::read(root, Format::DeviceLibrary).unwrap();
         let one = device::read(root, Format::OneLibrary).unwrap();

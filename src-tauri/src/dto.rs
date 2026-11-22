@@ -453,6 +453,9 @@ pub struct DeviceDto {
     pub removable: bool,
     /// Names the medium across a rename; `rbl_devices::volume_id`.
     pub volume_id: String,
+    /// The volume's own id (`rbl_devices::volume_uuid`), `""` where none
+    /// can be read: a writing command is handed it back as `expected`.
+    pub stick_id: String,
     /// What is already on it, absent when it holds no export.
     pub export: Option<DeviceExportDto>,
 }

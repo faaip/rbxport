@@ -1165,8 +1165,9 @@ fn export_cancellable_inner(
         progress(&ExportProgress { stage: "recovering", ..Default::default() });
     }
     recover(destination)?;
-    let publication = rbl_core::durable::Publication::new(destination, PUBLICATION)?;
-    if let Some(volume) = expected_volume { volume.check(destination)?; }
+    // Checked under the lock before a journal is replayed or a leftover
+    // removed, and by every `check_root` after (sync-safety.md §1a).
+    let publication = rbl_core::durable::Publication::new_for(destination, PUBLICATION, expected_volume)?;
     let mut previous = Manifest::load(destination);
     let mut full_source_hashes = BTreeMap::new();
     if verify_all && previous.is_some() {

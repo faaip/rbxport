@@ -456,6 +456,9 @@ pub fn run() {
         .manage(Arc::new(crate::update::Updates::default()))
         .manage(crate::test_port::TestPort::default())
         .setup(|app| {
+            // Sticks are told apart by their volume's own id, not only the
+            // mount path (docs/plans/sync-safety.md §1a).
+            rbl_core::durable::set_volume_uuid_reader(rbl_devices::volume_uuid);
             // The system webview runs the whole interface, and on macOS its
             // version follows the Safari installed rather than the OS: Big Sur
             // stopped shipping Safari with its updates after 11.6. A page that
