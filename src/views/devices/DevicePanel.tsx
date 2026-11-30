@@ -11,7 +11,7 @@
  * write resolves to what the stick now holds, which is what is shown, so a
  * write that did not take cannot leave the panel claiming it did.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
 import type { Device, DeviceSettings, TreeNode } from "@/ipc/types";
@@ -68,18 +68,24 @@ export function DevicePanel({
   // an export on its own leaves the stick without.
   const stickDefaults = usePreferences().djSystem;
   const hasExport = device.export !== null;
+  // The stick the shown settings were read from: a save is refused on
+  // another stick at the same path (docs/plans/sync-safety.md §1).
+  const readFrom = useRef<string | undefined>(undefined);
   useEffect(() => {
     let cancelled = false;
+    const stickId = device.stickId;
     setSettings(null);
     void getBackend()
       .then(async (backend) => {
         const read = await backend.deviceSettings(device.path);
         // A stick with an export but no DEVSETTING.DAT gets the defaults.
         if (read.hasDevSetting || !hasExport) return read;
-        return backend.writeDeviceDefaults(device.path, stickDefaults);
+        return backend.writeDeviceDefaults(device.path, stickDefaults, stickId);
       })
       .then((read) => {
-        if (!cancelled) setSettings(read);
+        if (cancelled) return;
+        readFrom.current = stickId;
+        setSettings(read);
       })
       .catch((e: unknown) => {
         if (!cancelled) onError?.(errorMessage(e));
@@ -91,14 +97,14 @@ export function DevicePanel({
     // read again only when the device or its export changes. A preference
     // changed while the panel is open is for the next stick.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [device.path, exportStamp, hasExport, onError]);
+  }, [device.path, device.stickId, exportStamp, hasExport, onError]);
 
   // Every change is written at once and the panel shows what came back.
   const save = useCallback(
     (next: DeviceSettings) => {
       setSettings(next);
       void getBackend()
-        .then((backend) => backend.saveDeviceSettings(device.path, next))
+        .then((backend) => backend.saveDeviceSettings(device.path, next, readFrom.current))
         .then(setSettings)
         .catch((e: unknown) => {
           onError?.(errorMessage(e));

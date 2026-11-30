@@ -117,7 +117,9 @@ what DA reports (and for a zero serial) before relying on it.
   Format's confirm, the Devices tree's edits and adds, Export Playlist /
   Tracks, Eject, the stick-settings rows and the playlist import.
 - When two sticks have the same name, each row shows its size and "last
-  synced" under the name.
+  synced" under the name. *(Built as: not needed. Rows are named from the
+  mount path, so macOS's second "Frederik Tollund" already shows as
+  "Frederik Tollund 1"; on Windows each has its own drive letter.)*
 - Tests: a stick unticked and ticked again recaptures its id; a different
   `stickId` at the same path clears its state and drops its estimate; the
   Format, settings, tree-edit and import rows pass the id they show.
@@ -271,3 +273,16 @@ after hashing it against the staged copy.
   CHANGES NEEDED (refusal tests per command; Format after the lock;
   finalize/rollback; import re-check; settings order; Linux escapes and the
   visible mount; Windows root). Round 2: GREENLIGHT.
+- **Phase 1b built** (the window passes each picked stick's id: the Sync
+  manager's `listed: Map<path, stickId>` taken before the click's refresh,
+  `forgetSticks` on a different id or a gone path, `""` as unknown; the
+  Devices tree records the id with the tree it read and every tree write
+  takes it before its dialog; the device panel saves with the id it read;
+  Export Track, Export Playlist and Eject take it at handler start). Review
+  round 1: CHANGES NEEDED (tree edits and device settings read the id after
+  their dialog / from the current stick); fixed and re-checked: GREENLIGHT.
+  Left as NITs: rename takes the id at commit, not when typing starts (worst
+  case a playlist name on the other stick); more 1b tests (state clearing,
+  each writer's id); an in-flight `readDevice` landing after a swap; result
+  lines of a pulled stick dropped from the next summary; the same-name
+  subtitle (not needed, see above).

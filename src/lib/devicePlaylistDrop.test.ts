@@ -17,11 +17,12 @@ describe("prepareDevicePlaylistDrop", () => {
     const ask = vi.fn().mockResolvedValue(false);
 
     const edit = await prepareDevicePlaylistDrop(
-      backend, "/Volumes/TEST", format, "7", ["100", "101", "102"], undefined, undefined, ask, "Set",
+      backend, "/Volumes/TEST", format, "7", ["100", "101", "102"], undefined, undefined, ask, "Set", "UUID-TEST",
     );
 
     expect(ask).toHaveBeenCalledWith(1, 3, "Set");
-    expect(backend.exportTracksToDevice).toHaveBeenCalledWith(["101"], "/Volumes/TEST", undefined, undefined);
+    // The stick the drop was made on: another one at its path is refused.
+    expect(backend.exportTracksToDevice).toHaveBeenCalledWith(["101"], "/Volumes/TEST", undefined, undefined, "UUID-TEST");
     expect(edit).toEqual({ kind: "add", playlist: "7", tracks: ["device-3", "device-2"], duplicates: false });
   });
 

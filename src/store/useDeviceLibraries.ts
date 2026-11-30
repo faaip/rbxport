@@ -20,10 +20,18 @@ export interface DeviceLibraries {
   expand: (node: TreeNode) => void;
   /**
    * Changes one library's playlists on a stick, then reads the stick again.
-   * Rejects with the backend's reason, having changed nothing.
+   * Rejects with the backend's reason, having changed nothing. `expected`
+   * is the `stickIdOf(path)` the caller took when the user acted, before
+   * any question: another stick at the path is refused.
    */
-  edit: (path: string, format: DeviceFormat, edit: DevicePlaylistEdit) => Promise<DevicePlaylistEditResult>;
+  edit: (path: string, format: DeviceFormat, edit: DevicePlaylistEdit, expected: string | undefined) => Promise<DevicePlaylistEditResult>;
   refresh: (path: string) => Promise<void>;
+  /**
+   * The `stickId` of the stick whose libraries the tree shows at `path`, as
+   * it was when they were read: what a write acting on that tree expects to
+   * find there (docs/plans/sync-safety.md §1). Undefined before a read.
+   */
+  stickIdOf: (path: string) => string | undefined;
   /** Bumped after every edit, so a view of a stick's library opens again. */
   revision: number;
 }
@@ -39,8 +47,13 @@ export function useDeviceLibraries(devices: readonly Device[]): DeviceLibraries 
     known.current = loaded;
   }, [loaded]);
 
+  // The stick each tree was read from, by path (see `stickIdOf`).
+  const listedDevices = useRef(devices);
+  listedDevices.current = devices;
+  const readFrom = useRef(new Map<string, string>());
   const read = useCallback(async (path: string) => {
     pending.current.add(path);
+    const stickId = listedDevices.current.find((d) => d.path === path)?.stickId ?? "";
     const backend = await getBackend();
     let found: readonly DeviceLibrary[] = [];
     try {
@@ -50,6 +63,8 @@ export function useDeviceLibraries(devices: readonly Device[]): DeviceLibraries 
       // shows a folder it may not open.
     }
     pending.current.delete(path);
+    // Recorded with the tree it describes, when that tree is shown.
+    readFrom.current.set(path, stickId);
     setLoaded((current) => new Map(current).set(path, found));
   }, []);
 
@@ -70,15 +85,17 @@ export function useDeviceLibraries(devices: readonly Device[]): DeviceLibraries 
       const kept = new Map([...current].filter(([path]) => present.has(path)));
       return kept.size === current.size ? current : kept;
     });
+    for (const path of readFrom.current.keys()) if (!present.has(path)) readFrom.current.delete(path);
     for (const path of known.current.keys()) {
       if (present.has(path) && !pending.current.has(path)) void read(path);
     }
   }, [devices, read]);
 
+  const stickIdOf = useCallback((path: string) => readFrom.current.get(path), []);
   const edit = useCallback(
-    async (path: string, format: DeviceFormat, change: DevicePlaylistEdit) => {
+    async (path: string, format: DeviceFormat, change: DevicePlaylistEdit, expected: string | undefined) => {
       const backend = await getBackend();
-      const result = await backend.devicePlaylistEdit(path, format, change);
+      const result = await backend.devicePlaylistEdit(path, format, change, expected);
       if (result.changed > 0) {
         await read(path);
         setRevision((r) => r + 1);
@@ -95,5 +112,5 @@ export function useDeviceLibraries(devices: readonly Device[]): DeviceLibraries 
 
   const nodes = useMemo(() => withDeviceLibraries(deviceNodes(devices), loaded), [devices, loaded]);
 
-  return useMemo(() => ({ nodes, expand, edit, refresh, revision }), [nodes, expand, edit, refresh, revision]);
+  return useMemo(() => ({ nodes, expand, edit, refresh, stickIdOf, revision }), [nodes, expand, edit, refresh, stickIdOf, revision]);
 }

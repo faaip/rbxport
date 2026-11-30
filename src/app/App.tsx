@@ -211,6 +211,12 @@ function AppBody() {
   // Connected volumes. Asked for, never polled: a 1 Hz scan of every mount
   // point is exactly the kind of idle work the budgets forbid.
   const [devices, setDevices] = useState<readonly Device[]>([]);
+  // The `stickId` listed for a path: a write there is refused on another
+  // stick at the same path (docs/plans/sync-safety.md §1). Read through a
+  // ref, so the callbacks that write keep their identity as the list polls.
+  const listedDevices = useRef(devices);
+  listedDevices.current = devices;
+  const stickIdAt = useCallback((path: string) => listedDevices.current.find((d) => d.path === path)?.stickId, []);
   // What each stick's own libraries hold, read when a stick is opened.
   const deviceLibraries = useDeviceLibraries(devices);
   const [syncing, setSyncing] = useState(false);
@@ -2322,7 +2328,7 @@ function AppBody() {
       void (async () => {
         try {
           const backend = await getBackend();
-          const written = await backend.exportTracksToDevice([...ids], path, stickDefaults, compatibilityFormat);
+          const written = await backend.exportTracksToDevice([...ids], path, stickDefaults, compatibilityFormat, device?.stickId);
           report(exportSummary(name, written, t));
           setDevices(await backend.listDevices());
         } catch (e) {
@@ -2798,11 +2804,13 @@ function AppBody() {
   const ejectDeviceFromTree = useCallback(async (node: TreeNode) => {
     const path = devicePath(node.id);
     if (!path || ejectingDeviceRef.current || syncing || exportRunning) return;
+    // The stick whose row was clicked, taken before anything is awaited.
+    const expected = stickIdAt(path);
     ejectingDeviceRef.current = true;
     setEjectingDeviceId(node.id);
     try {
       const backend = await getBackend();
-      await backend.ejectDevice(path);
+      await backend.ejectDevice(path, expected);
       // Leave the device view before removing the row. This also keeps the
       // disconnect watcher from reporting an intentional eject as a loss.
       setSelectedNode((current) => current?.id === node.id
@@ -2816,7 +2824,7 @@ function AppBody() {
       ejectingDeviceRef.current = false;
       setEjectingDeviceId(null);
     }
-  }, [syncing, exportRunning, tree, report, refuse]);
+  }, [syncing, exportRunning, tree, report, refuse, stickIdAt]);
 
   // A stick renamed while the panel is open moves to another mount point on
   // macOS, so the node that was selected names a path that no longer
@@ -2911,8 +2919,11 @@ function AppBody() {
   // Devices tree does. Nothing here touches the collection.
   const deviceBusy = syncing || exportRunning || ejectingDeviceId !== null;
   // `said` is the note once it is done, from how many entries changed.
+  // `expected` is `deviceLibraries.stickIdOf(path)` taken when the user
+  // acted, before any question: another stick at the path is refused
+  // (docs/plans/sync-safety.md §1).
   const editDevice = useCallback(
-    async (node: TreeNode, edit: DevicePlaylistEdit, said: (changed: number) => string) => {
+    async (node: TreeNode, edit: DevicePlaylistEdit, said: (changed: number) => string, expected: string | undefined) => {
       const ref = parseDeviceNodeId(node.id);
       if (!ref) return;
       if (deviceBusy) {
@@ -2920,7 +2931,7 @@ function AppBody() {
         return;
       }
       try {
-        const result = await deviceLibraries.edit(ref.path, ref.format, edit);
+        const result = await deviceLibraries.edit(ref.path, ref.format, edit, expected);
         if (result.changed > 0) report(said(result.changed));
       } catch (e) {
         refuse(e instanceof Error ? e.message : t("The device library could not be changed."));
@@ -2937,12 +2948,14 @@ function AppBody() {
       refuse(t("Wait for the device to finish before changing its playlists."));
       return;
     }
+    // The stick this playlist's tree was read from (docs/plans/sync-safety.md §1).
+    const expected = deviceLibraries.stickIdOf(ref.path);
     setSyncing(true);
     void (async () => {
       try {
         const backend = await getBackend();
         if (holdsLooseFiles(drag.sourceKind) && drag.ids.some((id) => id.startsWith("file:"))) {
-          const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, [...drag.ids]);
+          const result = await backend.devicePlaylistAddFiles(ref.path, ref.format, ref.id, [...drag.ids], expected);
           if (result.changed > 0) report(t("Added to {name}.", { name: node.name }));
           await deviceLibraries.refresh(ref.path);
           setDevices(await backend.listDevices());
@@ -2957,11 +2970,11 @@ function AppBody() {
           })()
           : await prepareDevicePlaylistDrop(
             backend, ref.path, ref.format, ref.id, drag.ids, stickDefaults, compatibilityFormat,
-            askDuplicates, node.name,
+            askDuplicates, node.name, expected,
           );
         if (edit === null) return;
         if (edit.tracks.length === 0) return;
-        const result = await deviceLibraries.edit(ref.path, ref.format, edit);
+        const result = await deviceLibraries.edit(ref.path, ref.format, edit, expected);
         if (result.changed > 0) report(t("Added to {name}.", { name: node.name }));
         // Export Track can add loose files before the playlist edit. Re-read
         // both the volume list and the playlist tree after the full operation.
@@ -2980,16 +2993,18 @@ function AppBody() {
       // rekordbox's own names for a new one [OBS 7.2.14, Winrig 2026-10-08],
       // in the interface's language as rekordbox's are.
       const name = folder ? t("Untitled Folder") : t("Untitled Playlist");
-      void editDevice(parent, { kind: "create", parent: at, name, folder }, () => t("Created {name}.", { name }));
+      const ref = parseDeviceNodeId(parent.id);
+      void editDevice(parent, { kind: "create", parent: at, name, folder }, () => t("Created {name}.", { name }),
+        ref ? deviceLibraries.stickIdOf(ref.path) : undefined);
     },
-    [editDevice, t],
+    [editDevice, deviceLibraries, t],
   );
   const renameOnDevice = useCallback(
     (node: TreeNode, name: string) => {
       const ref = parseDeviceNodeId(node.id);
-      if (ref) void editDevice(node, { kind: "rename", id: ref.id, name }, () => t("Renamed to {name}.", { name }));
+      if (ref) void editDevice(node, { kind: "rename", id: ref.id, name }, () => t("Renamed to {name}.", { name }), deviceLibraries.stickIdOf(ref.path));
     },
-    [editDevice, t],
+    [editDevice, t, deviceLibraries],
   );
   // Asked first, in rekordbox's own words [OBS 7.2.14, `rekordbox-19`]: a
   // stick's playlists have no undo here. The tracks stay on the stick.
@@ -2997,6 +3012,9 @@ function AppBody() {
     (node: TreeNode) => {
       const ref = parseDeviceNodeId(node.id);
       if (!ref) return;
+      // The stick the user chose Delete on, taken before the confirm: one
+      // swapped in while it is open is refused (docs/plans/sync-safety.md §1).
+      const expected = deviceLibraries.stickIdOf(ref.path);
       void (async () => {
         const ask = node.kind === "deviceFolder" ? DEVICE_ASKS.deleteFolder : DEVICE_ASKS.deletePlaylist;
         // OK and Cancel, as rekordbox's own box has.
@@ -3007,10 +3025,10 @@ function AppBody() {
           const heading = deviceNodeId({ ...ref, role: "playlists", id: "0" });
           setSelectedNode(treeNodes.find((n) => n.id === heading) ?? null);
         }
-        await editDevice(node, { kind: "delete", id: ref.id }, () => t("Deleted {name}.", { name: node.name }));
+        await editDevice(node, { kind: "delete", id: ref.id }, () => t("Deleted {name}.", { name: node.name }), expected);
       })();
     },
-    [editDevice, selectedNode, treeNodes, t, confirmRemoval],
+    [editDevice, selectedNode, treeNodes, t, confirmRemoval, deviceLibraries],
   );
   // Import Playlist over a stick's playlist: a playlist at the end of the
   // collection's top level with the stick's entries, as rekordbox's Devices
@@ -3039,6 +3057,9 @@ function AppBody() {
     (node: TreeNode) => {
       const ref = parseDeviceNodeId(node.id);
       if (!ref) return;
+      // The stick this playlist's tree was read from, taken before the copy
+      // dialog: one swapped in while it is open is refused.
+      const expected = deviceLibraries.stickIdOf(ref.path);
       void (async () => {
         const backend = await getBackend();
         try {
@@ -3055,7 +3076,7 @@ function AppBody() {
               destination = answer;
             }
           }
-          const result = await backend.devicePlaylistImport(ref.path, ref.format, ref.id, missing, destination);
+          const result = await backend.devicePlaylistImport(ref.path, ref.format, ref.id, missing, destination, expected);
           if (result.cancelled) {
             refuse(`${t("Cannot import the playlist:")} ${result.name} ${result.missing === 1
               ? t("{count} track is not in the collection.", { count: result.missing })
@@ -3090,7 +3111,7 @@ function AppBody() {
         }
       })();
     },
-    [afterWrite, refuse, t, advancedPrefs.deviceImportMissing],
+    [afterWrite, refuse, t, advancedPrefs.deviceImportMissing, deviceLibraries],
   );
   // Tracks of the selected stick library, into one of its playlists or out
   // of the one open.
@@ -3129,13 +3150,14 @@ function AppBody() {
         const target = devicePlaylistsOf(treeNodes, selectedDeviceRef.path, selectedDeviceRef.format).find((p) => p.id === playlist);
         const name = target?.name ?? "";
         const tracks = [...ids];
+        const expected = deviceLibraries.stickIdOf(selectedDeviceRef.path);
         void (async () => {
           try {
             const backend = await getBackend();
             const held = await backend.devicePlaylistDuplicates(selectedDeviceRef.path, selectedDeviceRef.format, playlist, tracks);
             const duplicates = await askDuplicates(held.length, tracks.length, name);
             if (duplicates === null) return;
-            await editDevice(selectedNode, { kind: "add", playlist, tracks, duplicates }, () => t("Added to {name}.", { name }));
+            await editDevice(selectedNode, { kind: "add", playlist, tracks, duplicates }, () => t("Added to {name}.", { name }), expected);
           } catch (error) {
             refuse(error instanceof Error ? error.message : t("The device library could not be changed."));
           }
@@ -3147,14 +3169,15 @@ function AppBody() {
       // together, as in the collection's playlists.
       onRemove: (ids: readonly string[]) => {
         if (!inPlaylist || ids.length === 0) return;
+        const expected = deviceLibraries.stickIdOf(selectedDeviceRef.path);
         void (async () => {
           if (!(await confirmRemoval(t(DEVICE_ASKS.removeTracks)))) return;
           await editDevice(selectedNode, { kind: "remove", playlist: selectedDeviceRef.id, tracks: [...ids] }, (changed) =>
-            changed === 1 ? t("Removed {count} track.", { count: changed }) : t("Removed {count} tracks.", { count: changed }));
+            changed === 1 ? t("Removed {count} track.", { count: changed }) : t("Removed {count} tracks.", { count: changed }), expected);
         })();
       },
     };
-  }, [selectedNode, selectedDeviceRef, treeNodes, editDevice, deviceBusy, t, confirmRemoval, askDuplicates, refuse]);
+  }, [selectedNode, selectedDeviceRef, treeNodes, editDevice, deviceBusy, t, confirmRemoval, askDuplicates, refuse, deviceLibraries]);
   const selectedDevice = useMemo(
     () => devices.find((device) => deviceId(device) === selectedNode?.id) ?? null,
     [devices, selectedNode],
@@ -3167,11 +3190,13 @@ function AppBody() {
    */
   const writeToDevice = useCallback(
     async (playlistId: string, device: { name: string; path: string }): Promise<string> => {
+      // The stick listed at that path now, taken before anything is awaited.
+      const expected = stickIdAt(device.path);
       setSyncing(true);
       report(t("Writing to {device}…", { device: device.name }));
       try {
         const backend = await getBackend();
-        const written = await backend.exportPlaylist(playlistId, device.path, stickDefaults, deleteUnlistedMusic, compatibilityFormat);
+        const written = await backend.exportPlaylist(playlistId, device.path, stickDefaults, deleteUnlistedMusic, compatibilityFormat, expected);
         const said = exportSummary(device.name, written, t);
         report(said);
         setDevices(await backend.listDevices());
@@ -3187,7 +3212,7 @@ function AppBody() {
         setSyncing(false);
       }
     },
-    [report, refuse, stickDefaults, deleteUnlistedMusic, compatibilityFormat, t],
+    [report, refuse, stickDefaults, deleteUnlistedMusic, compatibilityFormat, t, stickIdAt],
   );
 
   const syncToDevice = useCallback(

@@ -339,16 +339,19 @@ async function realBackend(): Promise<Backend> {
       if (typeof picked !== "string") return null;
       return invoke<number>("export_xml", { path: picked });
     },
-    exportPlaylist: (playlistId, destination, defaults, deleteUnlistedMusic, compatibilityFormat) =>
+    exportPlaylist: (playlistId, destination, defaults, deleteUnlistedMusic, compatibilityFormat, expectedStickId) =>
       invoke<ExportReport>("export_playlist", {
         playlist: playlistId,
         destination,
         defaults: defaults ?? null,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
+        expectedStickId: expectedStickId ?? null,
       }),
-    exportTracksToDevice: (tracks, destination, defaults, compatibilityFormat) =>
-      invoke<ExportReport>("export_tracks_to_device", { tracks, destination, defaults: defaults ?? null, compatibilityFormat: compatibilityFormat ?? null }),
+    exportTracksToDevice: (tracks, destination, defaults, compatibilityFormat, expectedStickId) =>
+      invoke<ExportReport>("export_tracks_to_device", {
+        tracks, destination, defaults: defaults ?? null, compatibilityFormat: compatibilityFormat ?? null, expectedStickId: expectedStickId ?? null,
+      }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
     onExportProgress: (listener) => subscribe<ExportProgress>("export:progress", listener),
@@ -582,7 +585,7 @@ async function realBackend(): Promise<Backend> {
       await invoke<void>("open_sync_window");
       return true;
     },
-    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, music) =>
+    syncDevices: (playlists, destinations, defaults, automatic, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, music, expected) =>
       invoke<SyncDeviceReport[]>("sync_devices", {
         playlists,
         destinations,
@@ -593,28 +596,31 @@ async function realBackend(): Promise<Backend> {
         compatibilityFormat: compatibilityFormat ?? null,
         verifyAll: verifyAll ?? false,
         music: music ?? null,
+        expected: expected ?? null,
       }),
-    estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat, music) =>
+    estimateSync: (playlists, destinations, deleteUnlistedMusic, compatibilityFormat, music, expected) =>
       invoke<SyncEstimate[]>("estimate_sync", {
         playlists,
         destinations,
         deleteUnlistedMusic: deleteUnlistedMusic ?? false,
         compatibilityFormat: compatibilityFormat ?? null,
         music: music ?? null,
+        expected: expected ?? null,
       }),
     validateExportFiles: (playlists) => invoke<MissingExportFile[]>("validate_export_files", { playlists }),
     importUsb: (path, cues, history, settings, ratings) => invoke("import_usb", { path, cues, history, settings, ratings }),
-    ejectDevice: (path) => invoke<void>("eject_device", { path }),
-    formatDevice: (path, layout) => invoke<void>("format_device", { path, layout }),
+    ejectDevice: (path, expectedStickId) => invoke<void>("eject_device", { path, expectedStickId: expectedStickId ?? null }),
+    formatDevice: (path, layout, expectedStickId) => invoke<void>("format_device", { path, layout, expectedStickId: expectedStickId ?? null }),
     deviceSyncState: (path) => invoke<DeviceSyncState>("device_sync_state", { path }),
     smartRule: (playlist) => invoke<SmartRule>("smart_rule", { playlist }),
     onSyncProgress: (listener) => subscribe<SyncProgress>("sync:progress", listener),
     deviceSettings: (path) => invoke<DeviceSettings>("device_settings", { path }),
-    writeDeviceDefaults: (path, defaults) => invoke<DeviceSettings>("write_device_defaults", { path, defaults }),
-    saveDeviceSettings: (path, settings) =>
-      invoke<DeviceSettings>("save_device_settings", { path, settings }),
-    ensureDeviceLibrary: (path, defaults) =>
-      invoke<DeviceSettings>("ensure_device_library", { path, defaults: defaults ?? null }),
+    writeDeviceDefaults: (path, defaults, expectedStickId) =>
+      invoke<DeviceSettings>("write_device_defaults", { path, defaults, expectedStickId: expectedStickId ?? null }),
+    saveDeviceSettings: (path, settings, expectedStickId) =>
+      invoke<DeviceSettings>("save_device_settings", { path, settings, expectedStickId: expectedStickId ?? null }),
+    ensureDeviceLibrary: (path, defaults, expectedStickId) =>
+      invoke<DeviceSettings>("ensure_device_library", { path, defaults: defaults ?? null, expectedStickId: expectedStickId ?? null }),
     explorerRoots: () => invoke<ExplorerRoot[]>("explorer_roots"),
     explorerChildren: (path) => invoke<ExplorerChildren>("explorer_children", { path }),
     itunesLibrary: (reload) => invoke<MusicLibrary>("itunes_library", { reload }),
@@ -644,14 +650,14 @@ async function realBackend(): Promise<Backend> {
     deviceLibraries: (path) => invoke<DeviceLibrary[]>("device_libraries", { path }),
     devicePlaylistCollectionTracks: (path, format, tracks) =>
       invoke<(string | null)[]>("device_playlist_collection_tracks", { path, format, tracks }),
-    devicePlaylistEdit: (path, format, edit) =>
-      invoke<DevicePlaylistEditResult>("device_playlist_edit", { path, format, edit }),
-    devicePlaylistAddFiles: (path, format, playlist, tracks) =>
-      invoke<DevicePlaylistEditResult>("device_playlist_add_files", { path, format, playlist, tracks }),
+    devicePlaylistEdit: (path, format, edit, expectedStickId) =>
+      invoke<DevicePlaylistEditResult>("device_playlist_edit", { path, format, edit, expectedStickId: expectedStickId ?? null }),
+    devicePlaylistAddFiles: (path, format, playlist, tracks, expectedStickId) =>
+      invoke<DevicePlaylistEditResult>("device_playlist_add_files", { path, format, playlist, tracks, expectedStickId: expectedStickId ?? null }),
     devicePlaylistDuplicates: (path, format, playlist, tracks) =>
       invoke<string[]>("device_playlist_duplicates", { path, format, playlist, tracks }),
-    devicePlaylistImport: (path, format, id, missing, destination) =>
-      invoke<DevicePlaylistImportResult>("device_playlist_import", { path, format, id, missing, destination: destination ?? null }),
+    devicePlaylistImport: (path, format, id, missing, destination, expectedStickId) =>
+      invoke<DevicePlaylistImportResult>("device_playlist_import", { path, format, id, missing, destination: destination ?? null, expectedStickId: expectedStickId ?? null }),
     devicePlaylistImportPlan: (path, format, id, destination) =>
       invoke<DevicePlaylistImportPlan>("device_playlist_import_plan", { path, format, id, destination: destination ?? null }),
     onLibraryChanged: (listener) => {

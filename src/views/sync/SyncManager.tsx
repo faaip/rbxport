@@ -280,6 +280,29 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [lastImport, setLastImport] = useState<readonly ImportKind[] | null>(null);
   const [importFailed, setImportFailed] = useState(false);
   const [completedReports, setCompletedReports] = useState<ReadonlyMap<string, ExportReport>>(new Map());
+  // Each stick is read as soon as it is listed, so what it holds shows
+  // without ticking or opening it (#178). A stick is read once per
+  // appearance, not on every re-scan; one pulled and plugged back is new.
+  // Keyed by path, holding the `stickId` seen there: another stick at the
+  // same path (two sticks with one name, swapped) is a new appearance too,
+  // and the id is what a write is handed back as `expected`
+  // (docs/plans/sync-safety.md §1b).
+  const listed = useRef(new Map<string, string>());
+  /** The `stickId` each stick had when it was listed and ticked: what a write expects to find there. */
+  const expectedFor = useCallback((paths: readonly string[]) =>
+    Object.fromEntries(paths.map((path) => [path, listed.current.get(path) ?? ""] as const)), []);
+  /** Drops everything this window holds for `paths`: another stick is there now, or none. */
+  const forgetSticks = useCallback((paths: readonly string[]) => {
+    const drop = <T,>(current: ReadonlyMap<string, T>) =>
+      paths.some((path) => current.has(path)) ? new Map([...current].filter(([path]) => !paths.includes(path))) : current;
+    setTickedDevices((current) => paths.some((path) => current.has(path)) ? new Set([...current].filter((path) => !paths.includes(path))) : current);
+    setStates(drop);
+    setDeviceErrors(drop);
+    setEstimates(drop);
+    setCompletedReports(drop);
+    setMusicReady(drop);
+    for (const path of paths) results.current.delete(path);
+  }, []);
   // DJ System in Preferences is what a stick with no settings of its own
   // gets, as it is on every export from the shell.
   const preferences = usePreferences();
@@ -365,12 +388,12 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     let live = true;
     const timer = window.setTimeout(() => {
       void getBackend()
-        .then((backend) => backend.estimateSync(ids, destinations, deleteUnlistedMusic, compatibilityFormat, musicFor(destinations)))
+        .then((backend) => backend.estimateSync(ids, destinations, deleteUnlistedMusic, compatibilityFormat, musicFor(destinations), expectedFor(destinations)))
         .then((found) => { if (live) { setEstimates(new Map(found.map((e) => [e.path, e] as const))); setEstimatesLoading(false); } })
         .catch(() => { if (live) { setEstimates(new Map(destinations.map(path => [path, { path, copyBytes: 0, freeBytes: 0, reuseBytes: 0, tracksNew: 0, tracksChanged: 0, tracksKept: 0, tracksRemoved: 0, tracksMissing: 0, approximate: true, unknownSize: true, error: t("Could not calculate space. Refresh the device and try again.") }]))); setEstimatesLoading(false); } });
     }, 200);
     return () => { live = false; window.clearTimeout(timer); };
-  }, [nodes, ticked, musicPicks, musicFor, estimateDevices, capacityRevision, deleteUnlistedMusic, compatibilityFormat, reported, t]);
+  }, [nodes, ticked, musicPicks, musicFor, expectedFor, estimateDevices, capacityRevision, deleteUnlistedMusic, compatibilityFormat, reported, t]);
   const pickedCount = selectedCount + musicPicks.length;
   const playlistCount = pickedCount === 1 ? t("{count} playlist", { count: pickedCount }) : t("{count} playlists", { count: pickedCount });
   const deviceCount = tickedDevices.size === 1 ? t("{count} USB device", { count: tickedDevices.size }) : t("{count} USB devices", { count: tickedDevices.size });
@@ -615,30 +638,33 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     }
   }, [readDevice]);
 
-  // Each stick is read as soon as it is listed, so what it holds shows
-  // without ticking or opening it (#178). A stick is read once per
-  // appearance, not on every re-scan; one pulled and plugged back is new.
-  const listed = useRef(new Set<string>());
+
   // A stick has appeared since one was last chosen for the window.
   const [choosePending, setChoosePending] = useState(false);
   useEffect(() => {
-    const present = new Set(devices.map((d) => d.path));
-    for (const path of listed.current) if (!present.has(path)) listed.current.delete(path);
-    const fresh = devices.filter((d) => !listed.current.has(d.path)).map((d) => d.path);
+    const present = new Map(devices.map((d) => [d.path, d.stickId ?? ""] as const));
+    // Gone, or another stick there now: what was ticked, read, estimated,
+    // reported or answered for that path was the other stick's. An id that
+    // can't be read on one poll ("") is unknown, not another stick; one read
+    // later fills in what is expected there.
+    const gone = [...listed.current].filter(([path, id]) => {
+      const now = present.get(path);
+      return now === undefined || (id !== "" && now !== "" && now !== id);
+    }).map(([path]) => path);
+    for (const path of gone) listed.current.delete(path);
+    for (const [path, id] of listed.current) {
+      const now = present.get(path);
+      if (id === "" && now) listed.current.set(path, now);
+    }
+    if (gone.length > 0) forgetSticks(gone);
+    const fresh = devices.filter((d) => !listed.current.has(d.path));
     if (fresh.length === 0) return;
-    for (const path of fresh) listed.current.add(path);
-    // What was read from a path before it was pulled is not this stick's.
-    setStates((current) => {
-      if (!fresh.some((path) => current.has(path))) return current;
-      const next = new Map(current);
-      for (const path of fresh) next.delete(path);
-      return next;
-    });
+    for (const device of fresh) listed.current.set(device.path, device.stickId ?? "");
     setChoosePending(true);
-    for (const path of fresh) {
+    for (const { path } of fresh) {
       void readDevice(path, false).catch(e => setDeviceErrors(current => new Map(current).set(path, e instanceof Error ? e.message : t("Could not read this USB device."))));
     }
-  }, [devices, readDevice, t]);
+  }, [devices, readDevice, forgetSticks, t]);
 
   // rekordbox's Sync Manager opens on a device, choosing the first one whose
   // sync record it finds, and shows that record's selection ticked
@@ -788,15 +814,11 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     setStatus([t("Formatting {device}…", { device: device.name })]);
     try {
       const backend = await getBackend();
-      await backend.formatDevice(device.path, layout);
+      await backend.formatDevice(device.path, layout, device.stickId);
       // A FAT volume comes back upper-cased, so it may mount somewhere new:
-      // what was read from the old path is gone either way.
-      const forget = <T,>(current: ReadonlyMap<string, T>) => { const next = new Map(current); next.delete(device.path); return next; };
-      // It stays open, as it was to reach Format, so what it holds now shows.
-      setTickedDevices(current => new Set([...current].filter(path => path !== device.path)));
-      setStates(forget);
-      setDeviceErrors(forget);
-      setCompletedReports(forget);
+      // what was read from the old path is gone either way. It stays open,
+      // as it was to reach Format, so what it holds now shows.
+      forgetSticks([device.path]);
       // Read again when it is listed, wherever it mounts.
       listed.current.delete(device.path);
       await refreshDevices().catch(() => {});
@@ -817,13 +839,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     setStatus([`Ejecting ${device.name}…`]);
     try {
       const backend = await getBackend();
-      await backend.ejectDevice(device.path);
+      await backend.ejectDevice(device.path, device.stickId);
       setDevices(current => current.filter(d => d.path !== device.path));
-      setTickedDevices(current => new Set([...current].filter(path => path !== device.path)));
       setExpandedDevices(current => new Set([...current].filter(path => path !== device.path)));
-      setStates(current => { const next = new Map(current); next.delete(device.path); return next; });
-      setDeviceErrors(current => { const next = new Map(current); next.delete(device.path); return next; });
-      results.current.delete(device.path);
+      forgetSticks([device.path]);
       setStatus([`${device.name}: Safely ejected.`]);
       onSynced?.();
     } catch (e) {
@@ -901,6 +920,10 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         // The device list can go stale between the last mount notification and
         // this click. Read it immediately before any import or export so a
         // stale /Volumes/name path cannot be handed to the sync workers.
+        // The sticks the user ticked, as they were when ticked: taken before
+        // the list is read again, so one swapped in meanwhile is refused
+        // by the backend rather than written (docs/plans/sync-safety.md §1).
+        const picked = expectedFor([...tickedDevices]);
         const currentDevices = await refreshDevices();
         const destinations = currentDevices.filter((d) => tickedDevices.has(d.path) && !syncingPaths.has(d.path)).map((d) => d.path);
         const nameOf = (path: string) => currentDevices.find((d) => d.path === path)?.name ?? path;
@@ -931,7 +954,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         let answers = new Map<string, MusicAnswer[]>();
         let sized: ReadonlyMap<string, SyncEstimate> = estimates;
         if (musicShown) {
-          const estimateNow = async () => new Map((await backend.estimateSync(playlists, destinations, deleteUnlistedMusic, compatibilityFormat, musicFor(destinations, answers))).map((e) => [e.path, e] as const));
+          const estimateNow = async () => new Map((await backend.estimateSync(playlists, destinations, deleteUnlistedMusic, compatibilityFormat, musicFor(destinations, answers), picked)).map((e) => [e.path, e] as const));
           const reportsOf = (found: ReadonlyMap<string, SyncEstimate>) => new Map<string, MusicStickReport | undefined>([...found].map(([path, e]) => [path, e.music]));
           /** Asks what no answer settles: "cancel", or whether anything was asked. */
           const ask = async (found: ReadonlyMap<string, SyncEstimate>) => {
@@ -1011,7 +1034,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         preparing = false;
         setOperation(null);
         const reports: SyncDeviceReport[] = [
-          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, musicFor(eligible.filter((path) => stillRead.has(path)), answers)),
+          ...await backend.syncDevices(playlists, eligible, stickDefaults, false, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, musicFor(eligible.filter((path) => stillRead.has(path)), answers), picked),
           ...[...ineligible].map(([path, error]) => ({ path, error })),
         ];
         setCompletedReports((current) => new Map([...current, ...reports.flatMap(r => r.report ? [[r.path, r.report] as const] : [])]));
@@ -1066,7 +1089,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
         if (preparing) setOperation(null);
       }
     })();
-  }, [canSync, nodes, ticked, tickedDevices, devices, syncingPaths, estimates, musicShown, musicFor, musicReady, musicTicked, protectLibrary, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, onSynced, t]);
+  }, [canSync, nodes, ticked, tickedDevices, devices, syncingPaths, estimates, musicShown, musicFor, musicReady, musicTicked, protectLibrary, addSongs, stickDefaults, ejectAfterSync, deleteUnlistedMusic, compatibilityFormat, verifyAll, refreshDevices, readDevice, expectedFor, onSynced, t]);
 
   /** One line for a cue import: what changed, and what already matched. */
   const cuesResult = (device: string, result: { tracks: number; skipped: number; unchanged?: number }) => {

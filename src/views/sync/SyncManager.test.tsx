@@ -43,6 +43,8 @@ const stick = (name: string): Device => ({
   fileSystem: "FAT32",
   removable: true,
   volumeId: "dev:1",
+  // The volume's own id: what a write is handed back as `expected`.
+  stickId: `UUID-${name}`,
   export: null,
 });
 const DEVICES = [stick("USB A"), stick("USB B")];
@@ -279,6 +281,36 @@ describe("SyncManager", () => {
     expect(syncDevices).not.toHaveBeenCalled();
     expect(status()).toContain("selected USB device is no longer connected");
   });
+  it("hands a sync the stick that was ticked, so one swapped in at its path before the click is refused (sync-safety.md §1)", async () => {
+    click(box("Closing"));
+    click(box("USB B"));
+    await settle();
+    // Another stick with the same name now sits at USB B's path; the click
+    // re-reads the list, but the id taken when USB B was ticked is what the
+    // backend is asked to find there.
+    listDevices.mockResolvedValueOnce([stick("USB A"), { ...stick("USB B"), stickId: "UUID-OTHER" }]);
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
+    await settle();
+    expect(syncDevices.mock.calls[0]?.[9]).toEqual({ "/Volumes/USB B": "UUID-USB B" });
+  });
+  it("forgets a stick's tick and what was read from it when another stick appears at its path", async () => {
+    click(box("USB B"));
+    await settle();
+    expect(box("USB B")?.checked).toBe(true);
+    listDevices.mockResolvedValueOnce([stick("USB A"), { ...stick("USB B"), stickId: "UUID-OTHER" }]);
+    act(() => { devicesChanged?.(); });
+    await settle();
+    await settle();
+    expect(box("USB B")?.checked).toBe(false);
+    // Ticked again, it is the new stick that is expected there.
+    click(box("Closing"));
+    click(box("USB B"));
+    await settle();
+    listDevices.mockResolvedValueOnce([stick("USB A"), { ...stick("USB B"), stickId: "UUID-OTHER" }]);
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
+    await settle();
+    expect(syncDevices.mock.calls[0]?.[9]).toEqual({ "/Volumes/USB B": "UUID-OTHER" });
+  });
   it("lists missing source files in a dialog and requires confirmation before writing", async () => {
     validateExportFiles.mockResolvedValueOnce([
       { title: "Missing One", path: "/Music/missing-one.mp3" },
@@ -332,7 +364,7 @@ describe("SyncManager", () => {
     const eject = host.querySelector<HTMLButtonElement>('button[aria-label="Eject USB A"]');
     click(eject);
     await settle();
-    expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A");
+    expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A", "UUID-USB A");
     expect(eject?.disabled).toBe(true);
     expect(status()).toBe("Ejecting USB A…");
     expect(host.querySelector('button[aria-label="Sync to USB"]')).toHaveProperty("disabled", true);
@@ -379,7 +411,7 @@ describe("SyncManager", () => {
     click(choose("HFS+"));
     click([...document.body.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Erase and Format"));
     await settle();
-    expect(formatDevice).toHaveBeenCalledWith("/Volumes/USB A", "hfsPlus");
+    expect(formatDevice).toHaveBeenCalledWith("/Volumes/USB A", "hfsPlus", "UUID-USB A");
     expect(dialog()).toBeNull();
     expect(status()).toBe("USB A: Formatted.");
     expect(box("USB A")?.checked).toBe(false);
@@ -396,7 +428,7 @@ describe("SyncManager", () => {
     await openFormat("USB B");
     click([...document.body.querySelectorAll<HTMLButtonElement>("dialog button")].find(b => b.textContent === "Erase and Format"));
     await settle();
-    expect(formatDevice).toHaveBeenCalledWith("/Volumes/USB B", "fat32");
+    expect(formatDevice).toHaveBeenCalledWith("/Volumes/USB B", "fat32", "UUID-USB B");
   });
 
   it("keeps the dialog open and says why when formatting fails", async () => {
@@ -471,7 +503,7 @@ describe("SyncManager", () => {
     click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
     await settle();
     // No Music request while the iTunes section isn't shown: every stick keeps its Music playlists.
-    expect(syncDevices.mock.calls[0]?.slice(5)).toEqual([true, "mp3", false, undefined]);
+    expect(syncDevices.mock.calls[0]?.slice(5, 9)).toEqual([true, "mp3", false, undefined]);
   });
 
   it("lists the playlists and folders under rekordbox's [Playlists] row, not All Tracks", () => {
@@ -1427,7 +1459,7 @@ it("frees a stick as soon as it is done, while the others in the same sync are s
   expect(eject("USB B")?.disabled).toBe(true);
   click(eject("USB A"));
   await settle();
-  expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A");
+  expect(ejectDevice).toHaveBeenCalledWith("/Volumes/USB A", "UUID-USB A");
   expect(box("USB A")).toBeNull();
   act(() => finish());
   await settle();
