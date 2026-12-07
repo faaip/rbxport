@@ -125,6 +125,8 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
     // Our manifest also works on legacy-only exports; validate its source path against master.db.
     let manifest = rbl_export::Manifest::load(root).filter(|m| m.db_id == 0 || m.db_id == db_id);
     let mut rating_tracks = HashMap::new();
+    // What the last sync wrote into each matched track's analysis files.
+    let mut synced: HashMap<u32, (&str, &std::collections::BTreeMap<String, u64>)> = HashMap::new();
     if let Some(manifest) = &manifest {
         // The manifest records the path as the index resolved it.
         let drive = state.read_db(|db| Ok(db.drive_mapping())).map_err(write_error)?;
@@ -134,6 +136,7 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
             let matched = stored.is_some_and(|p| drive.as_ref().map_or(std::borrow::Cow::Borrowed(p.as_str()), |d| d.apply(&p)) == t.source.as_str());
             if matched {
                 rating_tracks.insert(t.export_id, id.clone());
+                synced.insert(t.export_id, (t.anlz_dir.as_str(), &t.analysis_hashes));
                 let analysis = if t.anlz_dir.is_empty() { String::new() } else { format!("{}/ANLZ0000.DAT", t.anlz_dir) };
                 tracks.entry(t.export_id).or_insert((id, analysis));
             }
@@ -146,7 +149,7 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
         report.skipped += gone;
         // Open the guarded writer even for an empty device; read-only must not look like success.
         state.write(|_| Ok(())).map_err(write_error)?;
-        for (id, analysis) in tracks.values() {
+        for (usb_id, (id, analysis)) in &tracks {
             // Read on the open handle. Opening the library, for the lock
             // bit here and the analysis path below, derives its key again:
             // about 155 ms each, two per track, so a stick of 20,000 tracks
@@ -154,6 +157,12 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
             // an hour (#284).
             if editor.is_locked(id) || state.read_db(|db| crate::grid::locked_in(db, id)).map_err(write_error)? { report.skipped += 1; continue; }
             if analysis.is_empty() { report.skipped += 1; continue; }
+            // Analysis files still as the last sync wrote them were not
+            // edited on a player: there is nothing to bring back, and
+            // bringing them back would undo the library's edits since.
+            if let Some((dir, hashes)) = synced.get(usb_id) {
+                if untouched_since_sync(root, dir, hashes)? { report.unchanged += 1; continue; }
+            }
             let source_path = root.join(analysis.trim_start_matches('/'));
             match std::fs::metadata(&source_path) {
                 Ok(_) => {},
@@ -173,42 +182,60 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
             if source_cues.section(b"PCO2").is_none() { report.skipped += 1; continue; }
             let entries = source_cues.cue_entries();
             let beats = source_dat.beat_grid().unwrap_or_default();
-            let previous_bpm = state.read_db(|db| Ok(db.connection().query_row("SELECT COALESCE(BPM,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [id], |r| r.get::<_,u32>(0))?)).map_err(write_error)?;
-            let bpm = beats.first().map_or(previous_bpm, |b| u32::from(b.tempo_x100));
-            let bpm_changed = bpm != previous_bpm;
             let relative = state.read_db(|db| rbl_db::write::analysis_data_path(db.connection(), id)).map_err(write_error)?;
             let target = rbl_anlz::resolve(&location.share_root, &relative);
+            let dat_path = target.with_extension("DAT");
+            let ext_path = target.with_extension("EXT");
+            let (has_dat, has_ext) = (dat_path.exists(), ext_path.exists());
+            // A track the library has no analysis for is left as it is.
+            if !has_dat && !has_ext { report.skipped += 1; continue; }
+            // A change is what the library would show differently: the cues
+            // in `djmdCue` or the beat grid in the `.DAT`. The library's own
+            // analysis files keep their cue lists empty (the cues are rows),
+            // so they are never compared with the stick's, nor copied in.
+            let change = cue_change(state, id, &entries)?;
             let mut files = Vec::new();
-            // A stick that carries the cues and grid the library already has
-            // is not a change: rewriting it would bump the track's analysis,
-            // drop its grid undo history and reload the whole library for
-            // nothing, and the next sync would copy it all back (#134).
-            let mut differs = false;
-            for extension in ["DAT", "EXT"] {
-                let target = target.with_extension(extension);
-                if !target.exists() { continue; }
-                let mut dest = rbl_anlz::Anlz::read(&target).map_err(err)?;
-                let src = if extension == "DAT" { &source_dat } else { &source_cues };
-                differs |= !dest.sections.iter().filter(|s| s.is_cue_list()).eq(src.sections.iter().filter(|s| s.is_cue_list()));
-                if extension == "DAT" && !beats.is_empty() {
-                    differs |= !dest.sections.iter().filter(|s| s.as_beat_grid().is_some()).eq(source_dat.section(b"PQTZ"));
-                }
-                dest.sections.retain(|s| !s.is_cue_list());
-                dest.sections.extend(src.sections.iter().filter(|s| s.is_cue_list()).cloned());
-                if extension == "DAT" && !beats.is_empty() {
-                    dest.sections.retain(|s| s.as_beat_grid().is_none());
-                    if let Some(grid) = source_dat.section(b"PQTZ") { dest.sections.push(grid.clone()); }
-                }
-                let bytes = if extension == "EXT" { dest.with_extended_grid_cleared().unwrap_or_else(|| dest.to_bytes()) } else { dest.to_bytes() };
-                files.push((target, bytes));
+            // The section the grid was read from, and only a grid a player
+            // could have written.
+            let in_range = beats.iter().all(|b| (rbl_anlz::grid::MIN_BPM_X100..=rbl_anlz::grid::MAX_BPM_X100).contains(&b.tempo_x100));
+            if !beats.is_empty() && !in_range {
+                report.warnings.push(format!("Track {id}: the USB beat grid has a tempo outside 40-499 BPM; the grid was left unchanged."));
             }
-            if files.is_empty() { report.skipped += 1; continue; }
-            if !differs && !bpm_changed && database_cues_match(state, id, &entries)? { report.unchanged += 1; continue; }
-            let journal = crate::file_journal::FileJournal::prepare(state.backup_dir(), &location, id, bpm, None, true, &files)?;
-            if let Err(e) = journal.publish() { journal.rollback()?; return Err(e); }
-            if let Err(e) = state.write(|w| w.import_usb_cues(id, &entries, bpm)) { journal.reconcile(&location)?; return Err(write_error(e)); }
-            journal.commit()?;
-            editor.forget_history(id);
+            let stick_grid = source_dat.sections.iter().find(|s| s.as_beat_grid().is_some()).filter(|_| has_dat && !beats.is_empty() && in_range);
+            if let Some(grid) = stick_grid {
+                let dat = rbl_anlz::Anlz::read(&dat_path).map_err(err)?;
+                if dat.section(b"PQTZ") != Some(grid) {
+                    // The stick's grid, byte for byte, where the library's was.
+                    files.push((dat_path.clone(), dat.with_beat_grid_section(grid.clone())));
+                    // The extended grid is kept only while it still agrees
+                    // with the new grid, as a grid edit does.
+                    if has_ext {
+                        let old = dat.beat_grid().unwrap_or_default();
+                        if let Some(bytes) = rbl_anlz::Anlz::read(&ext_path).map_err(err)?.with_extended_grid_edit(&old, &beats, 0) {
+                            files.push((ext_path.clone(), bytes));
+                        }
+                    }
+                }
+            }
+            if files.is_empty() && change.is_none() { report.unchanged += 1; continue; }
+            let cues = change.as_ref().map(|(remove, add)| rbl_db::write::UsbCueChange { remove, add });
+            if files.is_empty() {
+                state.write(|w| w.import_usb_cues(id, cues, None)).map_err(write_error)?;
+            } else {
+                // A grid of one tempo is the track's BPM. A variable grid's
+                // first beat is not: the track keeps the BPM it has.
+                let bpm = if rbl_anlz::grid::is_dynamic_from(&beats, None) {
+                    state.read_db(|db| Ok(db.connection().query_row("SELECT COALESCE(BPM,0) FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [id], |r| r.get::<_,u32>(0))?)).map_err(write_error)?
+                } else {
+                    u32::from(rbl_anlz::grid::tempo_x100(&beats))
+                };
+                let journal = crate::file_journal::FileJournal::prepare(state.backup_dir(), &location, id, bpm, None, true, &files)?;
+                if let Err(e) = journal.publish() { journal.rollback()?; return Err(e); }
+                if let Err(e) = state.write(|w| w.import_usb_cues(id, cues, Some(bpm))) { journal.reconcile(&location)?; return Err(write_error(e)); }
+                journal.commit()?;
+                // The grid undo history described the grid just replaced.
+                editor.forget_history(id);
+            }
             report.changed.push(id.clone());
             report.tracks += 1;
         }
@@ -275,32 +302,66 @@ fn retain_live(state: &AppState, tracks: &mut HashMap<u32, (String, String)>) ->
     Ok(before - tracks.len())
 }
 
-/// Whether the library's cue rows for `id` are the ones `import_usb_cues`
-/// would write for `entries`. Compared as a set: the order rows were
+/// Whether every analysis file the last sync recorded for a track (`dir`
+/// on the stick) still has the bytes it wrote. False when there is no record
+/// to go by, or a file is missing or different.
+fn untouched_since_sync(root: &Path, dir: &str, hashes: &std::collections::BTreeMap<String, u64>) -> AppResult<bool> {
+    if dir.is_empty() || !hashes.contains_key("DAT") { return Ok(false); }
+    for (extension, expected) in hashes {
+        let relative = format!("{dir}/ANLZ0000.{extension}");
+        let Ok(path) = within(root, &relative) else { return Ok(false) };
+        match std::fs::read(path) {
+            Ok(bytes) if rbl_export::manifest::hash(&bytes) == *expected => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(err(e)),
+        }
+    }
+    Ok(true)
+}
+
+/// What differs between the stick's cue `entries` and the library's cue
+/// rows of `id`: the rows to remove and the entries to add, or `None` when
+/// they agree.
+///
+/// Each row goes through the export's own mapping (an Active Loop goes out
+/// as a memory cue, a negative time as 0, a loop sized in beats with its end
+/// worked out) and is read back as the stick's entries are, so a stick
+/// synced from this library agrees by construction. A row is kept whenever
+/// an entry matches it, keeping what a stick cannot carry; a row the export
+/// cannot write is never removed. Matched as a set: the order rows were
 /// inserted in carries no meaning.
-fn database_cues_match(state: &AppState, id: &str, entries: &[rbl_anlz::CueEntry]) -> AppResult<bool> {
-    // A memory cue's colour is its `Color`, 0-7; any other value is none,
-    // as rekordbox reads it, so 255 and -1 compare as one.
-    type Row = (i64, Option<i64>, i64, Option<i64>, i64, String);
-    let mut wanted: Vec<Row> = entries.iter().map(|cue| {
-        let end = (cue.kind == 2).then_some(i64::from(cue.loop_time_ms));
-        let memory = Some(cue.library_color()).filter(|c| (0..=7).contains(c) && cue.hot_cue == 0);
-        (i64::from(cue.time_ms), end, i64::from(cue.library_kind()), memory, i64::from(cue.library_color_table_index()), cue.comment.clone().unwrap_or_default())
-    }).collect();
-    let mut stored: Vec<Row> = state.read_db(|db| {
-        let mut q = db.connection().prepare(
-            "SELECT COALESCE(InMsec,0), OutMsec, COALESCE(Kind,0),
-                    CASE WHEN Kind IN (0,4) AND Color BETWEEN 0 AND 7 THEN Color END,
-                    COALESCE(ColorTableIndex,0), COALESCE(Comment,'')
-             FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0",
-        )?;
-        let rows = q.query_map([id], |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.filter(|end| *end >= 0), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
-            .collect::<Result<Vec<Row>, _>>()?;
-        Ok(rows)
-    }).map_err(write_error)?;
-    wanted.sort();
-    stored.sort();
-    Ok(wanted == stored)
+fn cue_change(state: &AppState, id: &str, entries: &[rbl_anlz::CueEntry]) -> AppResult<Option<(Vec<String>, Vec<rbl_anlz::CueEntry>)>> {
+    let rows = state.read_db(|db| rbl_db::export_info::track_cues(db.connection(), id)).map_err(write_error)?;
+    let mut library = Vec::with_capacity(rows.len());
+    for (row, cue) in rows {
+        let bytes = rbl_anlz::write::render(&[], &rbl_anlz::cues::sections(std::slice::from_ref(&cue), true));
+        if let [entry] = rbl_anlz::parse(&bytes).map_err(err)?.cue_entries().as_slice() {
+            library.push((row, stored(entry)));
+        }
+    }
+    let mut add = Vec::new();
+    for entry in entries {
+        let wanted = stored(entry);
+        match library.iter().position(|(_, cue)| *cue == wanted) {
+            Some(at) => { library.swap_remove(at); }
+            None => add.push(entry.clone()),
+        }
+    }
+    let remove: Vec<String> = library.into_iter().map(|(row, _)| row).collect();
+    Ok((!remove.is_empty() || !add.is_empty()).then_some((remove, add)))
+}
+
+/// What [`rbl_db::write::Writer::import_usb_cues`] stores of a cue: two
+/// entries that agree here are the same row, whatever else a player wrote
+/// (a colour's RGB, a plain cue's end, no comment or an empty one). An
+/// Active Loop is a memory loop as the stick reads; a memory cue's colour
+/// outside 0-7 is none.
+fn stored(cue: &rbl_anlz::CueEntry) -> (u32, Option<u32>, u32, Option<i64>, u8, String) {
+    let kind = match cue.library_kind() { 4 => 0, kind => kind };
+    let end = (cue.kind == 2).then_some(cue.loop_time_ms);
+    let colour = Some(cue.library_color()).filter(|c| (0..=7).contains(c));
+    (cue.time_ms, end, kind, colour, cue.library_color_table_index(), cue.comment.clone().unwrap_or_default())
 }
 
 fn validate_settings(name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -346,9 +407,7 @@ mod tests {
         let mut changed = rbl_anlz::write::AnlzBuilder::new();
         changed.path("/usb.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(true);
         std::fs::write(usb.join(anlz).join("ANLZ0000.DAT"), changed.finish()).unwrap();
-        rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack { analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into()], audio_hash: 0,
-            export_id: 1, library_id: id.parse().unwrap(), source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
-        }] }.save(&usb).unwrap();
+        save_manifest(&usb, &id, source_path, anlz, &["DAT"]);
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
         assert_eq!(report.tracks, 1);
@@ -400,6 +459,14 @@ mod tests {
         assert_eq!(import(&state, &editor, &usb, true, false, false, false).unwrap().skipped, 1);
     }
 
+    /// A manifest naming the library's track `id` as the stick's track 1,
+    /// with its analysis in `anlz`.
+    fn save_manifest(usb: &Path, id: &str, source: String, anlz: &str, extensions: &[&str]) {
+        rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack { analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: extensions.iter().map(|e| (*e).into()).collect(), audio_hash: 0,
+            export_id: 1, library_id: id.parse().unwrap(), source, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
+        }] }.save(usb).unwrap();
+    }
+
     /// A cue as the master database holds it (`Kind` 0 memory, 1-3 A-C,
     /// 5-17 D-P), for the stick's analysis files.
     fn stick_cue(kind: u8, time_ms: u32, loop_end: Option<u32>, color_code: u8, comment: &str) -> rbl_anlz::cues::ExportCue {
@@ -410,9 +477,12 @@ mod tests {
     /// memory cues and A-C in `PCOB`, D-P and the full lists in `PCO2`, over
     /// one fixed grid.
     fn write_stick(dir: &Path, cues: &[rbl_anlz::cues::ExportCue]) {
-        let grid = [rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }];
+        write_stick_with_grid(dir, &[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }], cues);
+    }
+
+    fn write_stick_with_grid(dir: &Path, grid: &[rbl_anlz::Beat], cues: &[rbl_anlz::cues::ExportCue]) {
         let mut dat = rbl_anlz::write::AnlzBuilder::new();
-        dat.path("/usb.mp3").beat_grid(&grid);
+        dat.path("/usb.mp3").beat_grid(grid);
         for section in rbl_anlz::cues::sections(cues, false) { dat.copy_section(&section); }
         std::fs::write(dir.join("ANLZ0000.DAT"), dat.finish()).unwrap();
         let mut ext = rbl_anlz::write::AnlzBuilder::new();
@@ -459,9 +529,7 @@ mod tests {
             stick_cue(0, 4000, Some(8000), 0, ""),         // a memory loop
         ];
         write_stick(&usb.join(anlz), &cues);
-        rbl_export::Manifest { generation: None, db_id: 0, baseline: None, version: 1, written: String::new(), playlists: vec![], loose: vec![], tracks: vec![rbl_export::manifest::ManifestTrack { analysis_hashes: std::collections::BTreeMap::new(), analysis_extensions: vec!["DAT".into(), "EXT".into()], audio_hash: 0,
-            export_id: 1, library_id: id.parse().unwrap(), source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
-        }] }.save(&usb).unwrap();
+        save_manifest(&usb, &id, source_path, anlz, &["DAT", "EXT"]);
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         let rows = |state: &AppState| state.read_db(|db| {
             let mut q = db.connection().prepare("SELECT InMsec, OutMsec, Kind, ColorTableIndex, Comment FROM djmdCue WHERE ContentID=?1 AND rb_local_deleted=0 ORDER BY InMsec")?;
@@ -549,6 +617,214 @@ mod tests {
         import_then_unchanged("library cue moved");
         assert!(rows(&state).contains(&(1000, None, 0, 0, Some(String::new()))));
         assert_eq!((std::fs::read(&target).unwrap(), std::fs::read(target.with_extension("EXT")).unwrap()), files);
+    }
+
+    /// The import of 2026-12-06: a stick synced from this library, imported
+    /// back. The library keeps its analysis files' cue lists empty (cues are
+    /// rows) and has a filled extended grid; the stick's cue lists carry the
+    /// cues; grids vary in tempo, and the track's BPM is not its first
+    /// beat's. Nothing that matches the library may be written: no row, no
+    /// file, no BPM. A real change writes only what changed.
+    #[test]
+    fn a_stick_synced_from_this_library_changes_nothing_and_changes_write_only_themselves() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, location.clone());
+        let id = rbl_db::fixture::track_id(0);
+        let source_path: String = db.connection().query_row("SELECT FolderPath FROM djmdContent WHERE ID=?1", [&id], |r| r.get(0)).unwrap();
+        drop(db);
+        let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
+        state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12000, key: None, analysis_data_path: &relative })).unwrap();
+        let target = rbl_anlz::resolve(&location.share_root, &relative);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let beat = |n: u16, tempo_x100: u16, time_ms: u32| rbl_anlz::Beat { beat_number: n, tempo_x100, time_ms };
+        let variable = [beat(1, 12100, 250), beat(2, 12200, 740)];
+        let mut dat = rbl_anlz::write::AnlzBuilder::new();
+        dat.path("/original.mp3").waveform_preview(b"PWAV", &[1, 2, 3]).beat_grid(&variable).cue_lists(false);
+        std::fs::write(&target, dat.finish()).unwrap();
+        let pqt2 = rbl_anlz::write::extended_grid_empty_section();
+        let mut ext = rbl_anlz::write::AnlzBuilder::new();
+        ext.path("/original.mp3").raw(pqt2.tag, pqt2.header.clone(), vec![7; 32]).waveform_preview(b"PWV3", &[4, 5, 6]).cue_lists(true);
+        std::fs::write(target.with_extension("EXT"), ext.finish()).unwrap();
+
+        let usb = dir.path().join("usb");
+        let anlz = "PIONEER/USBANLZ/test";
+        std::fs::create_dir_all(usb.join(anlz)).unwrap();
+        let stick = |grid: &[rbl_anlz::Beat], cues: &[rbl_anlz::cues::ExportCue]| write_stick_with_grid(&usb.join(anlz), grid, cues);
+        save_manifest(&usb, &id, source_path, anlz, &["DAT", "EXT"]);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let row = |state: &AppState| state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT BPM, CAST(COALESCE(AnalysisUpdated,'0') AS INTEGER), rb_local_usn FROM djmdContent WHERE ID=?1", [&id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)))?)).unwrap();
+        let cue_rows = |state: &AppState, deleted: bool| state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT COUNT(*) FROM djmdCue WHERE ContentID=?1 AND (rb_local_deleted<>0)=?2", rusqlite::params![&id, deleted], |r| r.get::<_, i64>(0))?)).unwrap();
+        let files = || (std::fs::read(&target).unwrap(), std::fs::read(target.with_extension("EXT")).unwrap());
+        let import_cues = || import(&state, &editor, &usb, true, false, false, false).unwrap();
+
+        // (a) The grid the library has, no cues on either side: unchanged,
+        // though the first beat (121.00) is not the BPM (120.00).
+        stick(&variable, &[]);
+        let before = (row(&state), files());
+        let report = import_cues();
+        assert_eq!((report.tracks, report.unchanged), (0, 1), "a stick that matches is no change");
+        assert_eq!((row(&state), files()), before, "no row, BPM or file is touched");
+
+        // (b) The stick's cues differ, the grid does not: the cue rows are
+        // written, and nothing else. The analysis files keep their empty cue
+        // lists and their extended grid; BPM and AnalysisUpdated stay.
+        let cues = [stick_cue(0, 1000, None, 0, ""), stick_cue(1, 2000, None, 22, "Drop")];
+        stick(&variable, &cues);
+        let (bpm, analysed, _) = row(&state);
+        let report = import_cues();
+        assert_eq!((report.tracks, report.unchanged), (1, 0));
+        assert_eq!(cue_rows(&state, false), 2);
+        assert_eq!(files(), before.1, "the analysis files are untouched");
+        let (bpm_now, analysed_now, _) = row(&state);
+        assert_eq!((bpm_now, analysed_now), (bpm, analysed), "BPM and AnalysisUpdated stay");
+        let settled = (row(&state), files(), cue_rows(&state, true));
+        let report = import_cues();
+        assert_eq!((report.tracks, report.unchanged), (0, 1), "the same stick again is unchanged");
+        assert_eq!((row(&state), files(), cue_rows(&state, true)), settled, "and the cue rows are not rewritten");
+
+        // (c) The stick's grid changed, still variable: the library's grid is
+        // replaced where it was, the extended grid emptied with it, the cue
+        // rows left, and the BPM kept: a variable grid's first beat is not it.
+        let moved = [beat(1, 12100, 300), beat(2, 12300, 790)];
+        stick(&moved, &cues);
+        let tags = |bytes: &[u8]| rbl_anlz::parse(bytes).unwrap().sections.iter().map(|s| s.tag).collect::<Vec<_>>();
+        let report = import_cues();
+        assert_eq!(report.tracks, 1);
+        let (dat_after, ext_after) = files();
+        assert_eq!(tags(&dat_after), tags(&before.1.0), "the DAT keeps its section order");
+        let written = rbl_anlz::parse(&dat_after).unwrap();
+        assert_eq!(written.beat_grid().unwrap()[0].time_ms, 300);
+        assert_eq!(written.waveform(b"PWAV").unwrap().1, &[1, 2, 3]);
+        let ext_now = rbl_anlz::parse(&ext_after).unwrap();
+        assert!(ext_now.section(b"PQT2").unwrap().payload.is_empty(), "the extended grid follows the grid");
+        assert!(ext_now.sections.iter().filter(|s| s.is_cue_list()).all(|s| s.payload.is_empty()), "the library's cue lists stay empty");
+        assert_eq!(row(&state).0, bpm, "a variable grid keeps the track's BPM");
+        assert_eq!(row(&state).1, analysed + 1, "AnalysisUpdated counts the new grid");
+        assert_eq!(cue_rows(&state, true), settled.2, "the cue rows are not rewritten");
+        let report = import_cues();
+        assert_eq!((report.tracks, report.unchanged), (0, 1));
+
+        // (d) A grid of one tempo is the track's BPM.
+        stick(&[beat(1, 12500, 300), beat(2, 12500, 780)], &cues);
+        assert_eq!(import_cues().tracks, 1);
+        assert_eq!(row(&state).0, 12500);
+    }
+
+    /// Cue rows a stick cannot carry as they are: an Active Loop (Kind 4), a
+    /// loop sized in beats with no end of its own, a cue before the track's
+    /// start (#781). A stick synced from them reads back differently, yet is
+    /// no change; a cue edited on a player changes that cue alone, and the
+    /// rows around it keep what the stick could not carry. A stick whose
+    /// analysis files are still the bytes the last sync wrote brings nothing
+    /// back, even when the library has been edited since.
+    #[test]
+    fn rows_a_stick_cannot_carry_survive_and_a_stick_untouched_since_sync_brings_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, location.clone());
+        let id = rbl_db::fixture::track_id(0);
+        let source_path: String = db.connection().query_row("SELECT FolderPath FROM djmdContent WHERE ID=?1", [&id], |r| r.get(0)).unwrap();
+        drop(db);
+        let relative = state.write(|w| w.analysis_data_path_for(&id)).unwrap();
+        state.write(|w| w.register_analysis(&id, &rbl_db::write::AnalysisRegistration { bpm_x100: 12800, key: None, analysis_data_path: &relative })).unwrap();
+        let target = rbl_anlz::resolve(&location.share_root, &relative);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let mut dat = rbl_anlz::write::AnlzBuilder::new();
+        dat.path("/original.mp3").beat_grid(&[rbl_anlz::Beat { beat_number: 1, tempo_x100: 12800, time_ms: 250 }]).cue_lists(false);
+        std::fs::write(&target, dat.finish()).unwrap();
+        let mut ext = rbl_anlz::write::AnlzBuilder::new();
+        ext.path("/original.mp3").cue_lists(true);
+        std::fs::write(target.with_extension("EXT"), ext.finish()).unwrap();
+
+        // The library's rows, as rekordbox leaves them.
+        let active = state.write(|w| w.add_cue(&id, 0, 4000)).unwrap();
+        let hot = state.write(|w| w.add_cue(&id, 1, 2000)).unwrap();
+        let early = state.write(|w| w.add_cue(&id, 0, 500)).unwrap();
+        let writable = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadWrite).unwrap();
+        writable.connection().execute("UPDATE djmdCue SET Kind=4, OutMsec=-1, BeatLoopSize=1048577, ActiveLoop=1 WHERE ID=?1", [&active]).unwrap();
+        writable.connection().execute("UPDATE djmdCue SET InMsec=-121 WHERE ID=?1", [&early]).unwrap();
+        drop(writable);
+        let rows = |state: &AppState| state.read_db(|db| {
+            let mut q = db.connection().prepare("SELECT ID, Kind, InMsec, OutMsec, BeatLoopSize, ActiveLoop, rb_local_deleted FROM djmdCue WHERE ContentID=?1 ORDER BY ID")?;
+            let rows = q.query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<i64>>(4)?, r.get::<_, Option<i64>>(5)?, r.get::<_, i64>(6)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap();
+
+        // The stick a sync writes from those rows.
+        let usb = dir.path().join("usb");
+        let anlz = "PIONEER/USBANLZ/test";
+        std::fs::create_dir_all(usb.join(anlz)).unwrap();
+        let exported = |state: &AppState| state.read_db(|db| rbl_db::export_info::track_cues(db.connection(), &id)).unwrap()
+            .into_iter().map(|(_, cue)| cue).collect::<Vec<_>>();
+        let mut cues = exported(&state);
+        assert_eq!(cues.len(), 3);
+        write_stick(&usb.join(anlz), &cues);
+        save_manifest(&usb, &id, source_path, anlz, &["DAT", "EXT"]);
+        let editor = crate::grid::GridEditor::at(state.backup_dir());
+        let import_cues = || import(&state, &editor, &usb, true, false, false, false).unwrap();
+
+        let before = rows(&state);
+        let report = import_cues();
+        assert_eq!((report.tracks, report.unchanged), (0, 1), "a synced stick is no change, Active Loop and all");
+        assert_eq!(rows(&state), before, "no cue row is touched");
+
+        // Hot cue A moved on a player: that row alone is replaced.
+        let at = cues.iter().position(|c| c.kind == 1).unwrap();
+        cues[at].time_ms = 2500;
+        write_stick(&usb.join(anlz), &cues);
+        assert_eq!(import_cues().tracks, 1);
+        let after = rows(&state);
+        let live = |id: &str| after.iter().find(|r| r.0 == id).unwrap().clone();
+        assert_eq!(live(&active), before.iter().find(|r| r.0 == active).unwrap().clone(), "the Active Loop keeps Kind 4 and its beat-loop size");
+        assert_eq!(live(&early), before.iter().find(|r| r.0 == early).unwrap().clone(), "the cue before the start keeps its time");
+        assert_eq!(live(&hot).6, 1, "the moved cue's old row is removed");
+        assert!(after.iter().any(|r| r.1 == 1 && r.2 == 2500 && r.6 == 0), "and the stick's cue added");
+        assert_eq!(after.iter().filter(|r| r.6 == 0).count(), 3);
+        assert_eq!(import_cues().unchanged, 1, "and then it settles");
+
+        // The last sync's record says the stick's files are its own bytes:
+        // a cue moved in the library since is not undone.
+        let mut manifest = rbl_export::Manifest::load(&usb).unwrap();
+        for extension in ["DAT", "EXT"] {
+            let bytes = std::fs::read(usb.join(anlz).join(format!("ANLZ0000.{extension}"))).unwrap();
+            manifest.tracks[0].analysis_hashes.insert(extension.into(), rbl_export::manifest::hash(&bytes));
+        }
+        manifest.save(&usb).unwrap();
+        state.write(|w| w.move_cue(&early, 900)).unwrap();
+        let edited = rows(&state);
+        assert_eq!(import_cues().unchanged, 1, "a stick untouched since sync brings nothing back");
+        assert_eq!(rows(&state), edited, "the library's edit stays");
+        // Edited on a player after the sync: imported again.
+        cues[at].time_ms = 3000;
+        write_stick(&usb.join(anlz), &cues);
+        assert_eq!(import_cues().tracks, 1);
+    }
+
+    /// A cue is matched on what the library stores of it, so a player that
+    /// writes a field the library keeps nothing of differently does not make
+    /// an untouched cue look changed, and with it lose its row.
+    #[test]
+    fn a_cue_is_matched_on_what_the_library_stores() {
+        let cue = rbl_anlz::CueEntry { active_loop: false, hot_cue: 1, kind: 1, time_ms: 1000, loop_time_ms: u32::MAX, color_id: 0, comment: Some(String::new()), color_code: Some(22), rgb: Some([1, 2, 3]) };
+        let player = rbl_anlz::CueEntry { loop_time_ms: 0, comment: None, rgb: None, ..cue.clone() };
+        assert_eq!(stored(&player), stored(&cue));
+        let memory_loop = rbl_anlz::CueEntry { hot_cue: 0, kind: 2, loop_time_ms: 5000, color_code: Some(0), ..cue.clone() };
+        assert_eq!(stored(&rbl_anlz::CueEntry { active_loop: true, ..memory_loop.clone() }), stored(&memory_loop), "an Active Loop is a memory loop");
+        assert_ne!(stored(&rbl_anlz::CueEntry { loop_time_ms: 6000, ..memory_loop.clone() }), stored(&memory_loop), "a loop's end is stored");
+        assert_ne!(stored(&rbl_anlz::CueEntry { time_ms: 1001, ..cue.clone() }), stored(&cue));
+        assert_ne!(stored(&rbl_anlz::CueEntry { color_code: Some(23), ..cue.clone() }), stored(&cue));
+        assert_ne!(stored(&rbl_anlz::CueEntry { comment: Some("Drop".into()), ..cue.clone() }), stored(&cue));
     }
 
     /// A stick rekordbox wrote to an HFS+ drive (`.PIONEER`, `OneLibrary`

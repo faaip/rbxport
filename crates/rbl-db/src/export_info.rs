@@ -304,44 +304,14 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
             out.entry(id).or_default().analysis = Some(facts);
         }
         if has_table(conn, "djmdCue") {
-            // Kind 4 is the memory loop set as the track's Active Loop. It
-            // goes out in the memory list, flagged active, as rekordbox
-            // 7.2.19's `DatabaseMediator::getExportCue` @0x1009bc884 sends
-            // it: hot slot 0, the PCPT word at 0x10 set to 4 [OBS static].
             let mut stmt = conn.prepare(&format!(
-                "SELECT q.ContentID, q.Kind, q.InMsec, q.OutMsec, q.Color, q.ColorTableIndex,
-                        q.Comment, q.ActiveLoop, q.BeatLoopSize, c.BPM
+                "SELECT q.ContentID, {CUE_COLUMNS}
                  FROM djmdCue q JOIN djmdContent c ON c.ID = q.ContentID
                  WHERE q.rb_local_deleted=0 AND q.Kind IN (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17)
                  AND q.ContentID IN ({marks}) ORDER BY q.rowid DESC"
             ))?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                let kind: u8 = unsigned(r.get_ref(1)?, i64::from(u8::MAX));
-                let color = r.get::<_, Option<i64>>(4)?.unwrap_or(255);
-                let end = r.get::<_, Option<i64>>(3)?.unwrap_or(-1);
-                let beats: u32 = unsigned(r.get_ref(8)?, i64::from(u32::MAX));
-                // Negative in some libraries (#781, -121): the track's start.
-                let time_ms: u32 = unsigned(r.get_ref(2)?, i64::from(u32::MAX));
-                let bpm_x100: u32 = unsigned(r.get_ref(9)?, i64::from(u32::MAX));
-                Ok((
-                    r.get::<_, String>(0)?,
-                    rbl_anlz::cues::ExportCue {
-                        kind,
-                        time_ms,
-                        loop_time_ms: loop_end(time_ms, end, beats, bpm_x100),
-                        // One row up from `Color`, 0 for none (#617).
-                        color_id: if kind == 0 || kind == 4 {
-                            rbl_anlz::cues::memory_colour_row(color)
-                        } else {
-                            0
-                        },
-                        color_code: unsigned(r.get_ref(5)?, i64::from(u8::MAX)),
-                        comment: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                        active_loop: kind == 4 || r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
-                        loop_numerator: u16::try_from(beats >> 16).unwrap_or(0),
-                        loop_denominator: u16::try_from(beats & 0xffff).unwrap_or(0),
-                    },
-                ))
+                Ok((r.get::<_, String>(0)?, export_cue(r)?))
             })?;
             for row in rows {
                 let (id, cue) = row?;
@@ -368,6 +338,54 @@ pub fn track_extras(conn: &Connection, ids: &[String]) -> Result<HashMap<String,
         }
     }
     Ok(out)
+}
+
+/// The cue a sync writes for a `djmdCue` row read with [`CUE_COLUMNS`] from
+/// column 1 on.
+///
+/// Kind 4 is the memory loop set as the track's Active Loop. It goes out in
+/// the memory list, flagged active, as rekordbox 7.2.19's
+/// `DatabaseMediator::getExportCue` @0x1009bc884 sends it: hot slot 0, the
+/// PCPT word at 0x10 set to 4 [OBS static].
+fn export_cue(r: &rusqlite::Row<'_>) -> rusqlite::Result<rbl_anlz::cues::ExportCue> {
+    let kind: u8 = unsigned(r.get_ref(1)?, i64::from(u8::MAX));
+    let color = r.get::<_, Option<i64>>(4)?.unwrap_or(255);
+    let end = r.get::<_, Option<i64>>(3)?.unwrap_or(-1);
+    let beats: u32 = unsigned(r.get_ref(8)?, i64::from(u32::MAX));
+    // Negative in some libraries (#781, -121): the track's start.
+    let time_ms: u32 = unsigned(r.get_ref(2)?, i64::from(u32::MAX));
+    let bpm_x100: u32 = unsigned(r.get_ref(9)?, i64::from(u32::MAX));
+    Ok(rbl_anlz::cues::ExportCue {
+        kind,
+        time_ms,
+        loop_time_ms: loop_end(time_ms, end, beats, bpm_x100),
+        // One row up from `Color`, 0 for none (#617).
+        color_id: if kind == 0 || kind == 4 {
+            rbl_anlz::cues::memory_colour_row(color)
+        } else {
+            0
+        },
+        color_code: unsigned(r.get_ref(5)?, i64::from(u8::MAX)),
+        comment: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+        active_loop: kind == 4 || r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0,
+        loop_numerator: u16::try_from(beats >> 16).unwrap_or(0),
+        loop_denominator: u16::try_from(beats & 0xffff).unwrap_or(0),
+    })
+}
+
+/// The columns [`export_cue`] reads, after one leading column.
+const CUE_COLUMNS: &str = "q.Kind, q.InMsec, q.OutMsec, q.Color, q.ColorTableIndex, q.Comment, q.ActiveLoop, q.BeatLoopSize, c.BPM";
+
+/// A track's live cue rows, each with its `ID` and the cue a sync writes for
+/// it; rows a sync leaves off the stick (a `Kind` past 17) are not listed.
+pub fn track_cues(conn: &Connection, content: &str) -> Result<Vec<(String, rbl_anlz::cues::ExportCue)>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT q.ID, {CUE_COLUMNS}
+         FROM djmdCue q JOIN djmdContent c ON c.ID = q.ContentID
+         WHERE q.rb_local_deleted=0 AND q.Kind BETWEEN 0 AND 17 AND q.ContentID=?1 ORDER BY q.rowid DESC"
+    ))?;
+    let rows = stmt.query_map([content], |r| Ok((r.get::<_, String>(0)?, export_cue(r)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Returns a cue's explicit end, or derives one from rekordbox's beat-loop
