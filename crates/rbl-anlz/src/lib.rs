@@ -777,7 +777,13 @@ impl Anlz {
     /// order in a freshly initialized DAT [OBS].
     #[must_use]
     pub fn with_beat_grid(&self, beats: &[Beat]) -> Vec<u8> {
-        let replacement = write::beat_grid_section(beats);
+        self.with_beat_grid_section(write::beat_grid_section(beats))
+    }
+
+    /// [`Self::with_beat_grid`] with a `PQTZ` section already encoded, such
+    /// as a USB export's, kept byte-for-byte.
+    #[must_use]
+    pub fn with_beat_grid_section(&self, replacement: Section) -> Vec<u8> {
         let mut sections = self.sections.clone();
         if let Some(at) = sections.iter().position(|s| s.tag == FourCc::new(b"PQTZ")) {
             sections[at] = replacement;

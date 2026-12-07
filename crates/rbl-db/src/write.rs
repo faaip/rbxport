@@ -4675,25 +4675,48 @@ impl Writer {
         Ok(())
     }
 
-    /// Replaces a track's cues from a USB export and updates its grid metadata atomically.
-    pub fn import_usb_cues(&mut self, content: &str, cues: &[rbl_anlz::CueEntry], bpm: u32) -> Result<()> {
+    /// Brings a track's cues and grid from a USB export into the library, in
+    /// one transaction.
+    ///
+    /// `cues`, when given, removes the named cue rows of the track and adds
+    /// new ones; every other row stays exactly as it is, with its Active
+    /// Loop, beat-loop size and frames. A row to remove that is no longer
+    /// the track's live row refuses the whole write. `grid_bpm` is `Some`
+    /// when the track's analysis files were given the stick's grid: only then
+    /// is `AnalysisUpdated` counted on, and the BPM it carries stored when
+    /// above 0. A cue-only import never touches the track's BPM or
+    /// `AnalysisUpdated`, as no other cue edit does.
+    pub fn import_usb_cues(&mut self, content: &str, cues: Option<UsbCueChange<'_>>, grid_bpm: Option<u32>) -> Result<()> {
         self.prepare()?;
-        if cues.iter().any(|c| c.hot_cue > 16 || !matches!(c.kind, 1 | 2) || (c.kind == 2 && c.loop_time_ms <= c.time_ms)) {
+        let (remove, add) = cues.map_or((&[][..], &[][..]), |c| (c.remove, c.add));
+        if add.iter().any(|c| c.hot_cue > 16 || !matches!(c.kind, 1 | 2) || (c.kind == 2 && c.loop_time_ms <= c.time_ms)) {
             return Err(DbError::WriteRefused("Invalid USB cue data".into()));
         }
-        let ids: Vec<_> = cues.iter().map(|_| self.unused_id_below("djmdCue", MAX_CUE_ID)).collect::<Result<_>>()?;
-        let uuids: Vec<_> = cues.iter().map(|_| self.rng.uuid4()).collect();
+        let ids: Vec<_> = add.iter().map(|_| self.unused_id_below("djmdCue", MAX_CUE_ID)).collect::<Result<_>>()?;
+        let uuids: Vec<_> = add.iter().map(|_| self.rng.uuid4()).collect();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let owner: String = tx.query_row("SELECT UUID FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [content], |r| r.get(0))?;
         let stamp = time::now();
         let usn = next_usn(&tx)?;
-        tx.execute("UPDATE djmdCue SET rb_local_deleted=1, rb_local_usn=?2, updated_at=?3 WHERE ContentID=?1 AND rb_local_deleted=0", params![content, usn, stamp])?;
-        for ((cue, id), uuid) in cues.iter().zip(ids).zip(uuids) {
-            let end = (cue.kind == 2).then_some(i64::from(cue.loop_time_ms));
-            // A memory cue's colour row goes back into `Color` (#617).
-            tx.execute("INSERT INTO djmdCue (ID, ContentID, InMsec, InFrame, InMpegFrame, InMpegAbs, OutMsec, Kind, Color, ColorTableIndex, ActiveLoop, Comment, ContentUUID, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,0,0,0,?4,?5,?6,?7,0,?8,?9,?10,0,0,0,0,?11,?12,?12)", params![id, content, cue.time_ms, end, cue.library_kind(), cue.library_color(), cue.library_color_table_index(), cue.comment.as_deref().unwrap_or(""), owner, uuid, usn, stamp])?;
+        for cue in remove {
+            let rows = tx.execute("UPDATE djmdCue SET rb_local_deleted=1, rb_local_usn=?3, updated_at=?4 WHERE ID=?1 AND ContentID=?2 AND rb_local_deleted=0", params![cue, content, usn, stamp])?;
+            if rows != 1 { return Err(DbError::WriteRefused("A cue changed while it was being imported".into())); }
         }
-        tx.execute("UPDATE djmdContent SET BPM=CASE WHEN ?2>0 THEN ?2 ELSE BPM END, AnalysisUpdated=CAST(COALESCE(AnalysisUpdated, '0') AS INTEGER)+1, rb_local_usn=?3, updated_at=?4 WHERE ID=?1", params![content, bpm, usn, stamp])?;
+        if !add.is_empty() {
+            let owner: String = tx.query_row("SELECT UUID FROM djmdContent WHERE ID=?1 AND rb_local_deleted=0", [content], |r| r.get(0))?;
+            for ((cue, id), uuid) in add.iter().zip(ids).zip(uuids) {
+                let end = (cue.kind == 2).then_some(i64::from(cue.loop_time_ms));
+                // A memory cue's colour row goes back into `Color` (#617).
+                tx.execute("INSERT INTO djmdCue (ID, ContentID, InMsec, InFrame, InMpegFrame, InMpegAbs, OutMsec, Kind, Color, ColorTableIndex, ActiveLoop, Comment, ContentUUID, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,0,0,0,?4,?5,?6,?7,0,?8,?9,?10,0,0,0,0,?11,?12,?12)", params![id, content, cue.time_ms, end, cue.library_kind(), cue.library_color(), cue.library_color_table_index(), cue.comment.as_deref().unwrap_or(""), owner, uuid, usn, stamp])?;
+            }
+        }
+        let rows = tx.execute(
+            "UPDATE djmdContent SET BPM=CASE WHEN ?2>0 THEN ?2 ELSE BPM END,
+                AnalysisUpdated=CASE WHEN ?3 THEN CAST(COALESCE(AnalysisUpdated, '0') AS INTEGER)+1 ELSE AnalysisUpdated END,
+                rb_local_usn=?4, updated_at=?5
+             WHERE ID=?1 AND rb_local_deleted=0",
+            params![content, grid_bpm.unwrap_or(0), grid_bpm.is_some(), usn, stamp],
+        )?;
+        if rows != 1 { return Err(DbError::WriteRefused("Track no longer exists".into())); }
         set_counter(&tx, usn)?;
         tx.commit()?;
         Ok(())
@@ -6975,4 +6998,14 @@ fn prune_backups(dir: &Path, keep: usize) {
         }
         drop(std::fs::remove_file(path));
     }
+}
+
+/// The cue rows a USB import removes from a track and the cues it adds:
+/// only what differs from the stick, so the rest keep what a stick cannot
+/// carry.
+#[derive(Debug, Clone, Copy)]
+pub struct UsbCueChange<'a> {
+    /// `djmdCue.ID`s of the track's live rows.
+    pub remove: &'a [String],
+    pub add: &'a [rbl_anlz::CueEntry],
 }
