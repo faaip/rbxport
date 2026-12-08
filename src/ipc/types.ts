@@ -1017,12 +1017,14 @@ export interface Backend {
 
   /** What a stick was last synced with, and what it holds now. */
   deviceSyncState(path: string): Promise<DeviceSyncState>;
+  /** A history session's name and day, for Edit Session. */
+  historySession(id: string): Promise<HistorySession>;
   /**
    * Brings cues and grids, play history, CDJ/mixer settings and changed ratings
    * back from a stick. `unchanged` counts tracks whose cues and grid already
    * match the library; they are not rewritten.
    */
-  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean, historyDates?: Record<string, string>): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[]; historiesFiled?: number; historyNeedsDate?: HistoryNeedsDate[] }>;
+  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean, historyDates?: Record<string, string>, historyNames?: Record<string, string>): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[]; historiesFiled?: number; historyNeedsDate?: HistoryNeedsDate[] }>;
 
   /**
    * An intelligent playlist's rule, for the editor; an empty "all" for a
@@ -2009,6 +2011,11 @@ export interface Edits {
   recordPlay(track: string): Promise<number>;
   /** Remove from History: the tracks' plays leave the session. */
   removeFromHistory(history: string, tracks: string[]): Promise<number>;
+  /**
+   * Edit Session: a history session's name, and the day (`yyyy-mm-dd`) it was
+   * played, which files it in that day's month. One step of Edit › Undo.
+   */
+  editHistorySession(id: string, name: string, date: string): Promise<EditHistoryState>;
   /** Remove from Collection: the tracks leave the library and every playlist. The files stay. */
   removeFromCollection(tracks: string[]): Promise<number>;
   /** A new order, or Renumber Track Order: one step of Edit › Undo (#499). */
@@ -2422,7 +2429,8 @@ export interface DeviceSettings {
  * A play history session an import left on the stick until the user says
  * where it goes: a player without a clock keeps no date. Import again with
  * its day (`yyyy-mm-dd`), or {@link CONTINUE_HISTORY} when it `continues` a
- * session, in `historyDates` under `key`.
+ * session, in `historyDates` under `key`, and the name it is filed under in
+ * `historyNames`.
  */
 export interface HistoryNeedsDate {
   key: string;
@@ -2435,6 +2443,15 @@ export interface HistoryNeedsDate {
   undated: boolean;
   /** The library's session it may continue; a day instead files it on its own. */
   continues: string | null;
+}
+
+/** A history session as Edit Session shows it. */
+export interface HistorySession {
+  name: string;
+  /** `yyyy-mm-dd`, or empty when it has no date. */
+  date: string;
+  /** Why it can't be edited, when it can't. */
+  refusal: string | null;
 }
 
 /** The `historyDates` value that adds a session's new plays to the one it continues. */

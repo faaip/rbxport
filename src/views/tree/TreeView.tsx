@@ -13,7 +13,7 @@ import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import styles from "./TreeView.module.css";
 import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SmartListIcon } from "@/components/icons";
 import { ContextMenu } from "@/components/ContextMenu";
-import { deviceTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
+import { deviceTreeMenu, historyMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
 import {
   branchIds, childrenOf, containerOf, emptySources, newlyClosed, nodesForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
@@ -81,7 +81,7 @@ function RenameField({ name, onCommit, onCancel }: {
 const Row = memo(function Row({
   node, selected, branch, open, onSelect, onToggle, droppable, deviceDroppable, onDropTracks, onDropDeviceTracks,
   onDropFiles, onMenu, count,
-  renaming, onRename, onRenameEnd, onRenameStart, doubleClickToEdit,
+  renaming, onRename, onRenameEnd, onRenameStart, doubleClickToEdit, onEditHistory,
   movable, moveEdge, onMoveStart, onMoveOver, onMoveDrop, onMoveEnd,
   onEjectDevice, ejecting, deviceBusy, tracksToDevice, onDropTracksOnDevice, playlistToDevice, onDropNodeOnDevice,
 }: {
@@ -93,6 +93,11 @@ const Row = memo(function Row({
   onRenameEnd: (() => void) | undefined;
   onRenameStart: ((node: TreeNode) => void) | undefined;
   doubleClickToEdit: boolean;
+  /**
+   * A history session opens Edit Session from a double click, F2 and its
+   * menu, rather than renaming in place: its day is part of it.
+   */
+  onEditHistory: ((node: TreeNode) => void) | undefined;
   /** This node can be picked up and moved somewhere else in the tree. */
   movable: boolean;
   /**
@@ -134,11 +139,8 @@ const Row = memo(function Row({
   playlistToDevice: string | null;
   onDropNodeOnDevice: ((nodeId: string, path: string) => void) | undefined;
 }) {
-  // A history node is a session, or the year or month one is filed under —
-  // one kind, told apart by whether anything sits beneath it. A month whose
-  // every session was deleted has nothing beneath it but is still a folder,
-  // which the backend says by sending it an open/closed state.
-  const historyFolder = node.kind === "history" && (branch || node.expanded !== undefined);
+  const historyFolder = isHistoryFolder(node, branch);
+  const onEdit = node.kind === "history" && !historyFolder && onEditHistory ? () => onEditHistory(node) : undefined;
   const Icon =
     node.kind === "folder" || node.kind === "directory" || historyFolder ||
     node.kind === "devicePlaylists" || node.kind === "deviceFolder"
@@ -225,9 +227,10 @@ const Row = memo(function Row({
       onMouseDown={() => node.kind !== "note" && onSelect(node)}
       draggable={movable && !renaming}
       onKeyDown={(e) => {
-        if (e.key !== "F2" || renaming || !onRenameStart) return;
+        const edit = onEdit ?? (onRenameStart ? () => onRenameStart(node) : undefined);
+        if (e.key !== "F2" || renaming || !edit) return;
         e.preventDefault();
-        onRenameStart(node);
+        edit();
       }}
       onDragStart={(e) => {
         if (!movable) return;
@@ -284,7 +287,7 @@ const Row = memo(function Row({
       onContextMenu={(e) => {
         // Only the kinds that have a menu: the fixed roots and a stick's
         // own row and headings, which have nothing to offer here.
-        if (!MENU_KINDS.has(node.kind) || !onMenu) return;
+        if (!(MENU_KINDS.has(node.kind) || onEdit) || !onMenu) return;
         e.preventDefault();
         onMenu(node, { x: e.clientX, y: e.clientY });
       }}
@@ -337,10 +340,12 @@ const Row = memo(function Row({
             pressedOnSelected.current = selected && e.button === 0 && !e.shiftKey && !e.metaKey && !e.ctrlKey;
           }}
           onClick={() => {
-            if (!doubleClickToEdit && pressedOnSelected.current) onRenameStart?.(node);
+            if (!onEdit && !doubleClickToEdit && pressedOnSelected.current) onRenameStart?.(node);
           }}
           onDoubleClick={(e) => {
-            if (doubleClickToEdit && !e.shiftKey && !e.metaKey && !e.ctrlKey) onRenameStart?.(node);
+            if (e.shiftKey || e.metaKey || e.ctrlKey) return;
+            if (onEdit) onEdit();
+            else if (doubleClickToEdit) onRenameStart?.(node);
           }}
         >{node.name}</span>
       )}
@@ -372,6 +377,16 @@ const MENU_KINDS: ReadonlySet<TreeNode["kind"]> = new Set([
   "collection", "playlist", "smartPlaylist", "folder", "devicePlaylists", "deviceFolder", "devicePlaylist",
 ]);
 
+/**
+ * A history node is a session, or the year or month one is filed under —
+ * one kind, told apart by whether anything sits beneath it. A month whose
+ * every session was deleted has nothing beneath it but is still a folder,
+ * which the backend says by sending it an open/closed state.
+ */
+function isHistoryFolder(node: TreeNode, branch: boolean): boolean {
+  return node.kind === "history" && (branch || node.expanded !== undefined);
+}
+
 /** A stick's own playlists and folders, which its menus and renames act on. */
 function isDeviceMenuKind(kind: TreeNode["kind"]): kind is "devicePlaylists" | "deviceFolder" | "devicePlaylist" {
   return kind === "devicePlaylists" || kind === "deviceFolder" || kind === "devicePlaylist";
@@ -397,6 +412,8 @@ export interface TreeViewProps {
   onCreateFolder?: (parent: TreeNode) => void;
   onDeleteNode?: (node: TreeNode) => void;
   onRenameNode?: (node: TreeNode, name: string) => void;
+  /** Edit Session on a history session: its day, party, venue and note. */
+  onEditHistory?: (node: TreeNode) => void;
   /**
    * Put `node` under `parent` at `index` among that parent's children.
    *
@@ -482,7 +499,7 @@ export const TreeView = memo(function TreeView({
   nodes, selectedId, side = "main", onSelect, dragging, canDropToDevicePlaylists, onDropTracks, onDropDeviceTracks,
   onDropFiles, onExport, exportDevices, onExportFile,
   draggingToDevice = false, onDropTracksOnDevice,
-  onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
+  onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onEditHistory, onMoveNode, readOnly = false,
   onExpand, showCounts = false, onOpenSync,
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
@@ -738,6 +755,7 @@ export const TreeView = memo(function TreeView({
             onRenameEnd={endRename}
             onRenameStart={readOnly || !canRename ? undefined : beginRename}
             doubleClickToEdit={doubleClickToEdit}
+            onEditHistory={readOnly ? undefined : onEditHistory}
             movable={
               Boolean(onMoveNode) &&
               (node.kind === "playlist" || node.kind === "smartPlaylist" || node.kind === "folder")
@@ -788,6 +806,18 @@ export const TreeView = memo(function TreeView({
                 onDeviceImport?.(menu.node);
                 break;
             }
+          }}
+          onClose={() => setMenu(null)}
+        />
+      ) : menu?.node.kind === "history" ? (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          rows={historyMenu()}
+          label="History"
+          context={{ inPlaylist: false, hasFile: false, readOnly }}
+          onChoose={(action) => {
+            if (action === "editHistorySession") onEditHistory?.(menu.node);
           }}
           onClose={() => setMenu(null)}
         />

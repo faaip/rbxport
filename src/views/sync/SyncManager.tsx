@@ -35,7 +35,8 @@ import { useExportProgress } from "@/store/useExportProgress";
 import { canStopExport, isExportActive } from "@/lib/exportProgress";
 import { ExportProgressDetails } from "@/components/ExportProgressDetails";
 import { FormatDeviceDialog } from "./FormatDeviceDialog";
-import { HistoryDatesDialog } from "./HistoryDatesDialog";
+import { HistoryDatesDialog, type HistoryChoices } from "./HistoryDatesDialog";
+import { historyVenues } from "@/lib/historyName";
 import { MissingFilesDialog } from "./MissingFilesDialog";
 import { useTranslation } from "@/i18n";
 import styles from "./SyncManager.module.css";
@@ -179,7 +180,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [itunesLoading, setItunesLoading] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
-  const [datesPrompt, setDatesPrompt] = useState<{ device: string; sessions: HistoryNeedsDate[]; resolve: (dates: Record<string, string> | null) => void } | null>(null);
+  const [datesPrompt, setDatesPrompt] = useState<{ device: string; sessions: HistoryNeedsDate[]; resolve: (choices: HistoryChoices | null) => void } | null>(null);
   const [missingPrompt, setMissingPrompt] = useState<{ files: MissingExportFile[]; resolve: (proceed: boolean) => void } | null>(null);
   const [formatTarget, setFormatTarget] = useState<Device | null>(null);
   const busy = operation !== null || [...exportJobs.values()].some(isExportActive);
@@ -815,16 +816,16 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
               // need the user to say where they go stay on the stick until then.
               const undated = result.historyNeedsDate ?? [];
               if (undated.length > 0) {
-                const places = await new Promise<Record<string, string> | null>(resolve => setDatesPrompt({ device: `${device.name} (${device.path})`, sessions: undated, resolve }));
+                const choices = await new Promise<HistoryChoices | null>(resolve => setDatesPrompt({ device: `${device.name} (${device.path})`, sessions: undated, resolve }));
                 setDatesPrompt(null);
-                if (!places) {
+                if (!choices) {
                   // The first pass writes nothing that needs a place.
                   results.push(t("{device}: play history was not imported.", { device: device.name }));
                   results.push(...(result.warnings ?? []).map(warning => `${device.name}: ${warning}`));
                   continue;
                 }
                 // The second pass reads the stick again and says it all again.
-                const placed = await backend.importUsb(device.path, false, true, false, false, places);
+                const placed = await backend.importUsb(device.path, false, true, false, false, choices.places, choices.names);
                 result = { ...placed, histories: result.histories + placed.histories, historiesFiled: (result.historiesFiled ?? 0) + (placed.historiesFiled ?? 0) };
               }
               const filed = kind === "history" ? result.historiesFiled ?? 0 : 0;
@@ -1241,7 +1242,8 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   );
 
   const dialogs = <>
-    {datesPrompt ? <HistoryDatesDialog device={datesPrompt.device} sessions={datesPrompt.sessions} onChoose={datesPrompt.resolve} /> : null}
+    {datesPrompt ? <HistoryDatesDialog device={datesPrompt.device} sessions={datesPrompt.sessions}
+      venues={historyVenues(tree)} onChoose={datesPrompt.resolve} /> : null}
     {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} /> : null}
     {formatTarget ? <FormatDeviceDialog
       device={formatTarget}

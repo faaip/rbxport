@@ -8,7 +8,7 @@ import { detectPlatform } from "@/lib/shortcuts";
 import { confirmHandler } from "./confirmHost";
 import type {
   AnalysisStageDescriptor, AnalysisResult, AudioDevices, Backend, Backup, BackupProgress, BackupSizes, ConfirmReplace, Cue, SyncEstimate, DeckEvent, Device, DeviceLibrary,
-  DevicePlaylistEditResult, DevicePlaylistImportPlan, DevicePlaylistImportResult, DeviceSettings, DeviceSyncState,
+  DevicePlaylistEditResult, DevicePlaylistImportPlan, DevicePlaylistImportResult, DeviceSettings, DeviceSyncState, HistorySession,
   Diagnostics, Duplicates, LogPage, GridState, Limiter, PreferencesRequest, SmartRule, SyncDeviceReport, SyncProgress, UpdateCheck,
   UpdateProgress, UpdateReady, XmlImportReport,
   ExportProgress, ExportReport, ExplorerChildren, ExplorerRoot, FilterValues, FolderPlaylistReport, Phrase, ImportReport,
@@ -598,10 +598,11 @@ async function realBackend(): Promise<Backend> {
         compatibilityFormat: compatibilityFormat ?? null,
       }),
     validateExportFiles: (playlists) => invoke<MissingExportFile[]>("validate_export_files", { playlists }),
-    importUsb: (path, cues, history, settings, ratings, historyDates) => invoke("import_usb", { path, cues, history, settings, ratings, historyDates }),
+    importUsb: (path, cues, history, settings, ratings, historyDates, historyNames) => invoke("import_usb", { path, cues, history, settings, ratings, historyDates, historyNames }),
     ejectDevice: (path) => invoke<void>("eject_device", { path }),
     formatDevice: (path, layout) => invoke<void>("format_device", { path, layout }),
     deviceSyncState: (path) => invoke<DeviceSyncState>("device_sync_state", { path }),
+    historySession: (id) => invoke<HistorySession>("history_session", { id }),
     smartRule: (playlist) => invoke<SmartRule>("smart_rule", { playlist }),
     onSyncProgress: (listener) => subscribe<SyncProgress>("sync:progress", listener),
     deviceSettings: (path) => invoke<DeviceSettings>("device_settings", { path }),
@@ -666,6 +667,7 @@ async function realBackend(): Promise<Backend> {
       resetPlayCount: (tracks) => invoke<EditHistoryState>("reset_play_count", { tracks }),
       recordPlay: (track) => invoke<number>("record_play", { track }),
       removeFromHistory: (history, tracks) => invoke<number>("remove_from_history", { history, tracks }),
+      editHistorySession: (id, name, date) => invoke<EditHistoryState>("edit_history_session", { id, name, date }),
       removeFromCollection: (tracks) => invoke<number>("remove_from_collection", { tracks }),
       reorderPlaylist: (playlist, tracks) =>
         invoke<number>("reorder_playlist", { playlist, tracks }),

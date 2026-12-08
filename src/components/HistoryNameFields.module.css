@@ -1,0 +1,16 @@
+.fields {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 10px;
+  align-items: center;
+  margin-top: 6px;
+}
+.fields input[type="text"], .fields input[type="date"] {
+  min-width: 0;
+  font: inherit;
+}
+.preview {
+  grid-column: 1 / -1;
+  color: var(--c-text-dim);
+  overflow-wrap: anywhere;
+}

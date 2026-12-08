@@ -1153,9 +1153,42 @@ it("imports dated play history, then asks the day each new session was played an
   const today = second!.value;
   click([...dialog!.querySelectorAll("button")].find(button => button.textContent === "Import"));
   await settle();
-  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "2026-11-28", 2: today });
+  // No party, venue or note: the import's own name.
+  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "2026-11-28", 2: today }, {});
   expect(host.textContent).toContain("imported 3 play-history entries");
   expect(host.textContent).toContain("filed 2 play-history sessions under the day they were played");
+});
+
+it("names each session from its party, venue and note, and a second session of the same gig takes the first one's day and name", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false, importButtonRatings: false });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, historyNeedsDate: [
+    { key: "1", name: "HISTORY 001", plays: 2, newPlays: 2, undated: false, continues: null },
+    { key: "2", name: "HISTORY 002", plays: 9, newPlays: 9, undated: false, continues: null },
+  ] });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 11, settings: 0, ratings: 0, skipped: 0, historiesFiled: 2 });
+  click(box("USB A"));
+  await settle();
+  click(importButton());
+  await settle();
+  const dialog = host.querySelector("dialog")!;
+  const type = (input: HTMLInputElement | undefined, value: string) => act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+    input!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const [first] = [...dialog.querySelectorAll("li")];
+  type(first!.querySelector<HTMLInputElement>('input[type="date"]')!, "2026-12-06");
+  const [party, venue, note] = [...first!.querySelectorAll<HTMLInputElement>('input[type="text"]')];
+  type(party, "Klubnacht");
+  type(venue, "Tresor");
+  type(note, "b2b with Selma");
+  expect(first!.textContent).toContain("→ 2026-12-06 Klubnacht @ Tresor · b2b with Selma");
+  const same = [...dialog.querySelectorAll("label")].find(label => label.textContent?.includes("Same gig as above"));
+  click(same?.querySelector("input"));
+  await settle();
+  click([...dialog.querySelectorAll("button")].find(button => button.textContent === "Import"));
+  await settle();
+  const name = "2026-12-06 Klubnacht @ Tresor · b2b with Selma";
+  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "2026-12-06", 2: "2026-12-06" }, { 1: name, 2: name });
 });
 
 it("adds a session's new plays to the one it continues, or files it on its own day, as the user says", async () => {
@@ -1178,7 +1211,7 @@ it("adds a session's new plays to the one it continues, or files it on its own d
   expect(dialog.querySelector('input[type="date"]')).toBeNull();
   click([...dialog.querySelectorAll("button")].find(button => button.textContent === "Import"));
   await settle();
-  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "continue" });
+  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "continue" }, {});
 });
 
 it("leaves the undated play history on the stick when the days are cancelled", async () => {

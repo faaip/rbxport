@@ -1796,5 +1796,17 @@
   "Add its {count} new plays to {session}": "Add its {count} new plays to {session}",
   "Played on": "Played on",
   "{device}: filed {count} play-history sessions under the day they were played.": "{device}: filed {count} play-history sessions under the day they were played.",
-  "{device}: filed 1 play-history session under the day it was played.": "{device}: filed 1 play-history session under the day it was played."
+  "{device}: filed 1 play-history session under the day it was played.": "{device}: filed 1 play-history session under the day it was played.",
+  "A history session needs a name.": "A history session needs a name.",
+  "Edit History Session": "Edit History Session",
+  "Edit Session": "Edit Session",
+  "Edit Session…": "Edit Session…",
+  "Note": "Note",
+  "Party": "Party",
+  "Same gig as above": "Same gig as above",
+  "Save": "Save",
+  "That history session is no longer in the library.": "That history session is no longer in the library.",
+  "The day files the session under that month in History. Party, venue and note become its name, which rekordbox shows.": "The day files the session under that month in History. Party, venue and note become its name, which rekordbox shows.",
+  "The player keeps no date for its play history. Choose the day each session on {device} was played; it is filed under that date in History. A party, venue and note go in its name.": "The player keeps no date for its play history. Choose the day each session on {device} was played; it is filed under that date in History. A party, venue and note go in its name.",
+  "Venue": "Venue"
 }
