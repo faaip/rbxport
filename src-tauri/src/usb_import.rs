@@ -58,16 +58,23 @@ pub struct ImportReport {
 }
 
 /// Explicit imports and Sync Manager imports share identity checks.
+/// `expected_stick_id` is the `stickId` the window listed for the stick the
+/// user picked: another stick at `path` is refused before it is read, so its
+/// cues, history and ratings never reach the library (sync-safety.md,
+/// revised scope 1).
 #[tauri::command]
 #[allow(clippy::too_many_arguments, reason = "Tauri injects the app and state alongside the independent import choices")]
 #[allow(clippy::fn_params_excessive_bools, reason = "independent import choices preserve the existing flat IPC contract")]
-pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String, cues: bool, history: bool, settings: bool, ratings: bool) -> AppResult<ImportReport> {
+pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String, cues: bool, history: bool, settings: bool, ratings: bool, expected_stick_id: Option<String>) -> AppResult<ImportReport> {
     let state = Arc::clone(&state);
     let worker = Arc::clone(&state);
-    if !rbl_devices::list().iter().any(|d| d.mount_point == Path::new(&path)) { return Err(err("Device is no longer connected")); }
     let editor = Arc::clone(&app.state::<Arc<crate::grid::GridEditor>>());
     let log_path = path.clone();
-    let result = blocking("import_usb", move || import(&worker, &editor, Path::new(&path), cues, history, settings, ratings)).await;
+    let result = blocking("import_usb", move || {
+        crate::commands::check_picked(Path::new(&path), expected_stick_id.as_deref())?;
+        if !rbl_devices::list().iter().any(|d| d.mount_point == Path::new(&path)) { return Err(err("Device is no longer connected")); }
+        import(&worker, &editor, Path::new(&path), cues, history, settings, ratings)
+    }).await;
     match result {
         Ok(result) => {
             if result.tracks > 0 || result.histories > 0 || result.ratings > 0 {

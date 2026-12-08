@@ -587,17 +587,17 @@ export interface Backend {
     playlistId: string,
     destination: string,
     /** What a stick with no settings of its own is given; see `StickDefaults`. */
-    defaults?: StickDefaults,
+    defaults: StickDefaults | undefined,
     /** Remove RBXport-exported music outside the playlists being synced. */
-    deleteUnlistedMusic?: boolean,
+    deleteUnlistedMusic: boolean | undefined,
     /** Convert incompatible USB copies; undefined preserves the source format. */
-    compatibilityFormat?: "wav" | "aiff" | "mp3",
+    compatibilityFormat: "wav" | "aiff" | "mp3" | undefined,
     /**
      * The picked stick's `stickId` (docs/plans/sync-safety.md §1): another
      * stick at this path is refused before anything is written. Absent: not
      * compared; "": the folder alone.
      */
-    expectedStickId?: string,
+    expectedStickId: string | undefined,
   ): Promise<ExportReport>;
 
   /**
@@ -606,7 +606,7 @@ export interface Backend {
    * deleteUnlistedMusic is enabled.
    */
   exportTracksToDevice(
-    tracks: string[], destination: string, defaults?: StickDefaults, compatibilityFormat?: "wav" | "aiff" | "mp3", expectedStickId?: string,
+    tracks: string[], destination: string, defaults: StickDefaults | undefined, compatibilityFormat: "wav" | "aiff" | "mp3" | undefined, expectedStickId: string | undefined,
   ): Promise<ExportReport>;
 
   /**
@@ -1020,12 +1020,12 @@ export interface Backend {
   estimateSync(
     playlists: string[],
     destinations: string[],
-    deleteUnlistedMusic?: boolean,
-    compatibilityFormat?: "wav" | "aiff" | "mp3",
+    deleteUnlistedMusic: boolean | undefined,
+    compatibilityFormat: "wav" | "aiff" | "mp3" | undefined,
     /** The Music side, as `syncDevices` takes it; planned from the newest read of Music. */
-    music?: MusicSyncRequest,
+    music: MusicSyncRequest | undefined,
     /** As `syncDevices` takes it: another stick's estimate is that stick's error. */
-    expected?: Record<string, string>,
+    expected: Record<string, string> | undefined,
   ): Promise<SyncEstimate[]>;
 
   /**
@@ -1042,40 +1042,40 @@ export interface Backend {
      * Automatic synchronization: recorded on each stick, so that when it is
      * next plugged in the same playlists are written to it again unasked.
      */
-    automatic?: boolean,
-    ejectAfterSync?: boolean,
+    automatic: boolean | undefined,
+    ejectAfterSync: boolean | undefined,
     /** Remove RBXport-exported music outside the playlists being synced. */
-    deleteUnlistedMusic?: boolean,
+    deleteUnlistedMusic: boolean | undefined,
     /** Convert incompatible USB copies; undefined preserves the source format. */
-    compatibilityFormat?: "wav" | "aiff" | "mp3",
+    compatibilityFormat: "wav" | "aiff" | "mp3" | undefined,
     /** Read every exported asset instead of trusting unchanged receipts. */
-    verifyAll?: boolean,
+    verifyAll: boolean | undefined,
     /**
      * The Music playlists ticked for the sync and each stick's instruction
      * (docs/plans/music-to-usb.md §5). Absent: every stick keeps its Music
      * playlists as they are.
      */
-    music?: MusicSyncRequest,
+    music: MusicSyncRequest | undefined,
     /**
      * Each picked stick's `stickId` by path, taken when it was ticked
      * (docs/plans/sync-safety.md §1): another stick at a path, or a path the
      * map doesn't name, is refused before anything is written.
      */
-    expected?: Record<string, string>,
+    expected: Record<string, string> | undefined,
   ): Promise<SyncDeviceReport[]>;
 
   /** Missing source audio in the exact playlists selected for USB export. */
   validateExportFiles(playlists: string[]): Promise<MissingExportFile[]>;
 
   /** Safely eject a mounted USB device; fails if it is in use. */
-  ejectDevice(path: string, expectedStickId?: string): Promise<void>;
+  ejectDevice(path: string, expectedStickId: string | undefined): Promise<void>;
 
   /**
    * Erases every partition on the stick, then formats it as one FAT32
    * partition, or a FAT32 and an HFS+ one, keeping its name. Fails if it is
    * in use.
    */
-  formatDevice(path: string, layout: FormatLayout, expectedStickId?: string): Promise<void>;
+  formatDevice(path: string, layout: FormatLayout, expectedStickId: string | undefined): Promise<void>;
 
   /** What a stick was last synced with, and what it holds now. */
   deviceSyncState(path: string): Promise<DeviceSyncState>;
@@ -1084,7 +1084,7 @@ export interface Backend {
    * back from a stick. `unchanged` counts tracks whose cues and grid already
    * match the library; they are not rewritten.
    */
-  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[] }>;
+  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean, expectedStickId: string | undefined): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[] }>;
 
   /**
    * An intelligent playlist's rule, for the editor; an empty "all" for a
@@ -1119,15 +1119,15 @@ export interface Backend {
    * defaults, as rekordbox does when its device panel opens; a stick that
    * has one keeps it. Resolves to what the stick now holds.
    */
-  writeDeviceDefaults(path: string, defaults: StickDefaults, expectedStickId?: string): Promise<DeviceSettings>;
+  writeDeviceDefaults(path: string, defaults: StickDefaults, expectedStickId: string | undefined): Promise<DeviceSettings>;
   /** Writes them back and resolves to what the stick now holds. */
-  saveDeviceSettings(path: string, settings: DeviceSettings, expectedStickId?: string): Promise<DeviceSettings>;
+  saveDeviceSettings(path: string, settings: DeviceSettings, expectedStickId: string | undefined): Promise<DeviceSettings>;
   /**
    * Gives a stick with no database the folders rekordbox creates on connect
    * (an empty database from `defaults`), and reads its settings back. A
    * stick that has one is only read.
    */
-  ensureDeviceLibrary(path: string, defaults: StickDefaults | undefined, expectedStickId?: string): Promise<DeviceSettings>;
+  ensureDeviceLibrary(path: string, defaults: StickDefaults | undefined, expectedStickId: string | undefined): Promise<DeviceSettings>;
 
   /**
    * The Explorer.
@@ -1226,9 +1226,9 @@ export interface Backend {
    * does: that library only, never the other. Resolves to the playlist or
    * folder the edit was about (the new one for a create).
    */
-  devicePlaylistEdit(path: string, format: DeviceFormat, edit: DevicePlaylistEdit, expectedStickId?: string): Promise<DevicePlaylistEditResult>;
+  devicePlaylistEdit(path: string, format: DeviceFormat, edit: DevicePlaylistEdit, expectedStickId: string | undefined): Promise<DevicePlaylistEditResult>;
   /** Analyse files already on this stick and add them to an existing device playlist in one publication. */
-  devicePlaylistAddFiles(path: string, format: DeviceFormat, playlist: string, tracks: string[], expectedStickId?: string): Promise<DevicePlaylistEditResult>;
+  devicePlaylistAddFiles(path: string, format: DeviceFormat, playlist: string, tracks: string[], expectedStickId: string | undefined): Promise<DevicePlaylistEditResult>;
   /**
    * The rows of `tracks` whose track a stick playlist already holds, each
    * once: what rekordbox asks Add or Skip about before adding. Only reads.
@@ -1247,7 +1247,7 @@ export interface Backend {
    * Writes the user's library; the stick is only read.
    */
   devicePlaylistImport(
-    path: string, format: DeviceFormat, id: string, missing: DeviceImportMissing, destination?: string | null, expectedStickId?: string,
+    path: string, format: DeviceFormat, id: string, missing: DeviceImportMissing, destination: string | null | undefined, expectedStickId: string | undefined,
   ): Promise<DevicePlaylistImportResult>;
   /**
    * What Import Playlist would copy for one of a stick's playlists, for the

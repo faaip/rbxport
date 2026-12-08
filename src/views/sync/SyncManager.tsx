@@ -645,17 +645,14 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
     const present = new Map(devices.map((d) => [d.path, d.stickId ?? ""] as const));
     // Gone, or another stick there now: what was ticked, read, estimated,
     // reported or answered for that path was the other stick's. An id that
-    // can't be read on one poll ("") is unknown, not another stick; one read
-    // later fills in what is expected there.
+    // can't be read on one poll ("") is unknown, not another stick. A path
+    // listed with no id that has one now may hold another stick than the
+    // one read then, so it is forgotten and read again as new.
     const gone = [...listed.current].filter(([path, id]) => {
       const now = present.get(path);
-      return now === undefined || (id !== "" && now !== "" && now !== id);
+      return now === undefined || (now !== "" && now !== id);
     }).map(([path]) => path);
     for (const path of gone) listed.current.delete(path);
-    for (const [path, id] of listed.current) {
-      const now = present.get(path);
-      if (id === "" && now) listed.current.set(path, now);
-    }
     if (gone.length > 0) forgetSticks(gone);
     const fresh = devices.filter((d) => !listed.current.has(d.path));
     if (fresh.length === 0) return;
@@ -1107,6 +1104,9 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
 
   const runUsbImport = (kinds: readonly ImportKind[], notes: readonly string[] = []) => {
     if (busy || tickedDevices.size === 0 || kinds.length === 0) return;
+    // The sticks the user picked, before any wait: another stick at a path
+    // is refused before it is read into the library (sync-safety.md).
+    const picked = expectedFor([...tickedDevices]);
     setOperation("import");
     setLastImport(kinds);
     setImportFailed(false);
@@ -1127,7 +1127,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           for (const { kind, noun } of IMPORT_KINDS.filter(({ kind }) => kinds.includes(kind))) {
             setStatus([t("Waiting for USB activity to finish, then importing {kind} from {device}…", { kind: t(noun), device: device.name })]);
             try {
-              const result = await backend.importUsb(device.path, kind === "cues", kind === "history", kind === "settings", kind === "ratings");
+              const result = await backend.importUsb(device.path, kind === "cues", kind === "history", kind === "settings", kind === "ratings", picked[device.path]);
               if (kind === "cues") results.push(cuesResult(device.name, result));
               else if (kind === "history") results.push(result.histories === 1
                 ? t("{device}: imported {count} play-history entry.", { device: device.name, count: result.histories })

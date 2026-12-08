@@ -13,6 +13,38 @@ and never lose music.
 **Order:** 1a, 1b, 2a, 2b, 4a, 4b, 3. Phase 4 comes before 3 because it sets
 the flush pattern Phase 3's receipts rely on.
 
+**Revised scope (2026-12-04), replacing 2a–3 below.** After Phase 1, three Opus
+reviewers (cost vs benefit, a safety audit, and evidence from the user's
+logs) agreed that Phase 1 closed the safety hole. The logs from Nov 16–21
+showed about 13 syncs: one conflict (rekordbox open for 36 s), one 8-minute
+save, and no cancelled, full or unplugged syncs. The user chose this smaller
+plan:
+
+0. Build and install Phase 1 and test it on the real sticks. Record each
+   stick's Volume UUID with `diskutil info`, FAT32 sticks included.
+1. **Phase 1 gaps (full loop):**
+   - Format compares the Volume UUID from the `diskutil info` it already
+     reads before erasing;
+   - `import_usb` takes `expected`;
+   - a path first listed with `""` that later gets an id is forgotten;
+   - `expectedStickId` is required in the window's types;
+   - rename takes the id when editing starts.
+2. **rekordbox and conflicts (full loop):**
+   - after copying, and before the end checks and `commit_retained`, wait
+     (with Stop) while rekordbox runs, then run the end checks; never refuse;
+   - 2a smaller: each of the three end checks gives its own message, with up
+     to two titles, as `ErrorKind::Conflict` with the list in its detail and
+     the full list logged;
+   - correct the unplug message (commands.rs:2715): an unplug while copying
+     does not pick up from there.
+3. **Saving (full loop):**
+   - 4a progress, with "Don't unplug" on the saving stage;
+   - in `commit`, `push` each staged file and folder, then one
+     `F_FULLFSYNC` before `publication.json`.
+
+Dropped: 2b's background poller. Deferred: `finish`'s fast path (4b's
+per-rename folder flushes) and Phase 3.
+
 ## Facts (measured read-only, or read in the code)
 
 - Both sticks are HFS+, both roots inode 2; `st_dev` 16777237 (disk4s2) and
@@ -286,3 +318,26 @@ after hashing it against the staged copy.
   each writer's id); an in-flight `readDevice` landing after a swap; result
   lines of a pulled stick dropped from the next summary; the same-name
   subtitle (not needed, see above).
+- **Revised scope, step 1 built (Phase 1 gaps).** First, Phase 1 was tested on
+  the real sticks (2026-12-08). Both mount as `/Volumes/Frederik Tollund` on
+  disk5s2. A sync of stick 1 worked; swapping in stick 2 while a Delete
+  confirm was open was refused ("This isn't the USB you picked"). The sticks'
+  Volume UUIDs are `1BE0E3E4-…` and `1A789634-…`; both are Journaled HFS+.
+  The user uses no FAT32 or exFAT sticks. Then step 1:
+  - Format compares the Volume UUID in the `diskutil info` report that names
+    the disk to erase;
+  - `import_usb` takes `expected_stick_id` and checks it first, inside
+    `blocking`;
+  - a path listed with `""` that later shows an id is forgotten and read
+    again;
+  - `expectedStickId` and `expected` are required in the window's IPC types;
+  - a device rename takes the id in `beginRename`, and it travels with the
+    rename to `onDeviceRename`.
+
+  /simplify: the rename id moved from an App-wide ref into TreeView;
+  `NOT_PICKED` is shared from `rbl_devices::format`. Opus review round 1:
+  GREENLIGHT. NITs fixed: a missing UUID says "couldn't be identified";
+  Format's refusal is `NotFound`; a test that the matching id gets past the
+  import's check. NITs left: `onDeviceRenameStart` is optional beside
+  `onDeviceRename`; a stale `readDevice` result can show after a forget
+  (display only, since writes carry the listed id).

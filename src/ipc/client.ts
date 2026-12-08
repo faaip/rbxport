@@ -608,7 +608,7 @@ async function realBackend(): Promise<Backend> {
         expected: expected ?? null,
       }),
     validateExportFiles: (playlists) => invoke<MissingExportFile[]>("validate_export_files", { playlists }),
-    importUsb: (path, cues, history, settings, ratings) => invoke("import_usb", { path, cues, history, settings, ratings }),
+    importUsb: (path, cues, history, settings, ratings, expectedStickId) => invoke("import_usb", { path, cues, history, settings, ratings, expectedStickId: expectedStickId ?? null }),
     ejectDevice: (path, expectedStickId) => invoke<void>("eject_device", { path, expectedStickId: expectedStickId ?? null }),
     formatDevice: (path, layout, expectedStickId) => invoke<void>("format_device", { path, layout, expectedStickId: expectedStickId ?? null }),
     deviceSyncState: (path) => invoke<DeviceSyncState>("device_sync_state", { path }),

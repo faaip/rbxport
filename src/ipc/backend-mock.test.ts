@@ -17,8 +17,8 @@ describe("USB-only playlist files", () => {
     const libraries = await backend.deviceLibraries(path);
     const playlist = libraries[0]?.nodes.find((node) => node.name === "Melodic Vox")?.id ?? "";
     const file = `file:${path}/Music/loose.mp3`;
-    expect((await backend.devicePlaylistAddFiles(path, "deviceLibrary", playlist, [file])).changed).toBe(1);
-    expect((await backend.devicePlaylistAddFiles(path, "deviceLibrary", playlist, [file])).changed).toBe(0);
+    expect((await backend.devicePlaylistAddFiles(path, "deviceLibrary", playlist, [file], undefined)).changed).toBe(1);
+    expect((await backend.devicePlaylistAddFiles(path, "deviceLibrary", playlist, [file], undefined)).changed).toBe(0);
     for (const format of ["deviceLibrary", "oneLibrary"] as const) {
       expect(await backend.devicePlaylistDuplicates(path, format, playlist, [file])).toEqual([file]);
     }
@@ -519,15 +519,15 @@ describe("USB music cleanup", () => {
     await backend.edits.addTracksToPlaylist(b, ["100001"]);
     const destination = (await backend.listDevices()).find(d => !d.export)?.path;
     expect(destination).toBeDefined();
-    await backend.exportTracksToDevice(["100001", "100002"], destination!);
-    const kept = await backend.syncDevices([a, b], [destination!], undefined);
+    await backend.exportTracksToDevice(["100001", "100002"], destination!, undefined, undefined, undefined);
+    const kept = await backend.syncDevices([a, b], [destination!], undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
     expect(kept[0]?.report).toMatchObject({ tracks: 3, removed: 0 });
-    const cleaned = await backend.syncDevices([a, b], [destination!], undefined, false, false, true);
+    const cleaned = await backend.syncDevices([a, b], [destination!], undefined, false, false, true, undefined, undefined, undefined, undefined);
     expect(cleaned[0]?.report).toMatchObject({ tracks: 2, removed: 1 });
-    await backend.exportTracksToDevice(["100002"], destination!);
+    await backend.exportTracksToDevice(["100002"], destination!, undefined, undefined, undefined);
     // Export Playlist adds to what the stick holds (#304): B stays, and only
     // the loose track outside every playlist is cleaned up.
-    const exported = await backend.exportPlaylist(a, destination!, undefined, true);
+    const exported = await backend.exportPlaylist(a, destination!, undefined, true, undefined, undefined);
     expect(exported).toMatchObject({ tracks: 2, removed: 1, playlists: 2 });
   });
 });

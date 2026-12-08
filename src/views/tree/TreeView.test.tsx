@@ -246,3 +246,34 @@ describe("TreeView iTunes marks", () => {
     expect(row(held.id)?.textContent).not.toContain("new");
   });
 });
+
+describe("TreeView device playlist rename", () => {
+  // The stick a rename is for is taken when it begins, before the name is
+  // typed: one swapped in meanwhile is refused (sync-safety.md).
+  it("takes the stick when a rename begins and hands it back with the name", () => {
+    const started = vi.fn(() => "UUID-A");
+    const renamed = vi.fn();
+    act(() => root.render(<TreeView
+      nodes={[playlist]}
+      selectedId={playlist.id}
+      onSelect={() => {}}
+      onDeviceRename={renamed}
+      onDeviceRenameStart={started}
+    />));
+    const row = host.querySelector("[data-kind='devicePlaylist']");
+    act(() => { row?.dispatchEvent(new KeyboardEvent("keydown", { key: "F2", bubbles: true })); });
+    expect(started).toHaveBeenCalledWith(playlist);
+    expect(renamed).not.toHaveBeenCalled();
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Rename Set"]');
+    if (!input) throw new Error("no rename field");
+    // Typed after the start: whatever stick is listed now, the one taken then goes with it.
+    started.mockReturnValue("UUID-OTHER");
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "Renamed");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    // Leaving the field commits the name, as Enter does.
+    act(() => { input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+    expect(renamed).toHaveBeenCalledWith(playlist, "Renamed", "UUID-A");
+  });
+});

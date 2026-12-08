@@ -311,6 +311,34 @@ describe("SyncManager", () => {
     await settle();
     expect(syncDevices.mock.calls[0]?.[9]).toEqual({ "/Volumes/USB B": "UUID-OTHER" });
   });
+  it("forgets a stick listed with no id once an id can be read at its path, and keeps it while none can", async () => {
+    act(() => root.unmount());
+    listDevices.mockResolvedValueOnce([stick("USB A"), { ...stick("USB B"), stickId: "" }]);
+    root = createRoot(host);
+    act(() => root.render(<PreferencesProvider value={{ preferences: { ...DEFAULT_PREFERENCES, advanced: { ...DEFAULT_PREFERENCES.advanced, protectLibrary: false } }, update: vi.fn(), reset: vi.fn() }}><SyncManager onClose={onClose} /></PreferencesProvider>));
+    await settle();
+    click(box("USB B"));
+    await settle();
+    // Still no id: unknown, not another stick.
+    listDevices.mockResolvedValueOnce([stick("USB A"), { ...stick("USB B"), stickId: "" }]);
+    act(() => { devicesChanged?.(); });
+    await settle();
+    await settle();
+    expect(box("USB B")?.checked).toBe(true);
+    // An id now: it may be another stick than the one ticked, so the tick goes.
+    listDevices.mockResolvedValueOnce([stick("USB A"), stick("USB B")]);
+    act(() => { devicesChanged?.(); });
+    await settle();
+    await settle();
+    expect(box("USB B")?.checked).toBe(false);
+    // Ticked again, the id read now is what a sync expects there.
+    click(box("Closing"));
+    click(box("USB B"));
+    await settle();
+    click(host.querySelector<HTMLButtonElement>('button[aria-label="Sync to USB"]'));
+    await settle();
+    expect(syncDevices.mock.calls[0]?.[9]).toEqual({ "/Volumes/USB B": "UUID-USB B" });
+  });
   it("lists missing source files in a dialog and requires confirmation before writing", async () => {
     validateExportFiles.mockResolvedValueOnce([
       { title: "Missing One", path: "/Music/missing-one.mp3" },
@@ -1012,7 +1040,8 @@ it("imports cue/grid information from selected devices only", async () => {
   await settle();
   click(importButton());
   await settle();
-  expect(importUsb).toHaveBeenCalledWith("/Volumes/USB A", true, false, false, false);
+  // With the id the stick had when it was ticked: another stick there is refused.
+  expect(importUsb).toHaveBeenCalledWith("/Volumes/USB A", true, false, false, false, "UUID-USB A");
   expect(importUsb).toHaveBeenCalledTimes(1);
   expect(status()).toContain("updated 2 tracks");
 });
@@ -1099,9 +1128,9 @@ it("imports exactly the kinds turned on in Preferences, in order, without asking
   await settle();
   expect(confirmExport).not.toHaveBeenCalled();
   expect(importUsb.mock.calls).toEqual([
-    ["/Volumes/USB A", false, true, false, false],
-    ["/Volumes/USB A", false, false, true, false],
-    ["/Volumes/USB A", false, false, false, true],
+    ["/Volumes/USB A", false, true, false, false, "UUID-USB A"],
+    ["/Volumes/USB A", false, false, true, false, "UUID-USB A"],
+    ["/Volumes/USB A", false, false, false, true, "UUID-USB A"],
   ]);
   expect(status()).toContain("USB A: imported 3 track ratings.");
 });
@@ -1160,7 +1189,7 @@ it("library protection leaves only settings to import, and says why the rest wer
   await settle();
   click(importButton());
   await settle();
-  expect(importUsb).toHaveBeenCalledExactlyOnceWith("/Volumes/USB A", false, false, true, false);
+  expect(importUsb).toHaveBeenCalledExactlyOnceWith("/Volumes/USB A", false, false, true, false, "UUID-USB A");
   expect(status()).toContain("Turn off Library Protection to import cues and grids.");
   expect(status()).toContain("Turn off Library Protection to import track ratings.");
 });
@@ -1172,7 +1201,7 @@ it("imports history explicitly and offers details and retry after a failure", as
   importUsb.mockRejectedValueOnce(new Error("Could not read play history: damaged database"));
   click(importButton());
   await settle();
-  expect(importUsb).toHaveBeenCalledWith("/Volumes/USB A", false, true, false, false);
+  expect(importUsb).toHaveBeenCalledWith("/Volumes/USB A", false, true, false, false, "UUID-USB A");
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("damaged database");
   expect([...host.querySelectorAll("button")].some(button => button.textContent?.includes("Show details"))).toBe(true);
   const retry = [...host.querySelectorAll("button")].find(button => button.textContent?.includes("Retry import"));
@@ -1180,7 +1209,7 @@ it("imports history explicitly and offers details and retry after a failure", as
   click(retry);
   await settle();
   expect(importUsb).toHaveBeenCalledTimes(2);
-  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false);
+  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, "UUID-USB A");
 });
 
 it("reports cleared ratings and a stick with no rating changes", async () => {
@@ -1190,7 +1219,7 @@ it("reports cleared ratings and a stick with no rating changes", async () => {
   importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 1, skipped: 0 });
   click(importButton());
   await settle();
-  expect(importUsb).toHaveBeenCalledExactlyOnceWith("/Volumes/USB A", false, false, false, true);
+  expect(importUsb).toHaveBeenCalledExactlyOnceWith("/Volumes/USB A", false, false, false, true, "UUID-USB A");
   expect(status()).toContain("USB A: imported 1 track rating.");
   importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0 });
   click(importButton());

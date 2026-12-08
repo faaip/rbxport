@@ -2999,12 +2999,18 @@ function AppBody() {
     },
     [editDevice, deviceLibraries, t],
   );
+  // The stick a rename began on, taken before the name is typed: another
+  // stick swapped in meanwhile is refused, not renamed (sync-safety.md).
+  const startRenameOnDevice = useCallback((node: TreeNode) => {
+    const ref = parseDeviceNodeId(node.id);
+    return ref ? deviceLibraries.stickIdOf(ref.path) : undefined;
+  }, [deviceLibraries]);
   const renameOnDevice = useCallback(
-    (node: TreeNode, name: string) => {
+    (node: TreeNode, name: string, expected: string | undefined) => {
       const ref = parseDeviceNodeId(node.id);
-      if (ref) void editDevice(node, { kind: "rename", id: ref.id, name }, () => t("Renamed to {name}.", { name }), deviceLibraries.stickIdOf(ref.path));
+      if (ref) void editDevice(node, { kind: "rename", id: ref.id, name }, () => t("Renamed to {name}.", { name }), expected);
     },
-    [editDevice, t, deviceLibraries],
+    [editDevice, t],
   );
   // Asked first, in rekordbox's own words [OBS 7.2.14, `rekordbox-19`]: a
   // stick's playlists have no undo here. The tracks stay on the stick.
@@ -3394,7 +3400,7 @@ function AppBody() {
     showCounts: viewPrefs.playlistCounts, onOpenSync: openSyncManager,
     onCreateSmartPlaylist: createSmartPlaylistIn, onEditSmartPlaylist: editSmartPlaylist,
     onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems,
-    onDeviceCreate: createOnDevice, onDeviceRename: renameOnDevice,
+    onDeviceCreate: createOnDevice, onDeviceRename: renameOnDevice, onDeviceRenameStart: startRenameOnDevice,
     onDeviceDelete: deleteOnDevice, onDeviceImport: importFromDevice,
     onEjectDevice: (node: TreeNode) => { void ejectDeviceFromTree(node); },
     ejectingDeviceId, deviceBusy: syncing || exportRunning || ejectingDeviceId !== null, readOnly,
@@ -3402,7 +3408,7 @@ function AppBody() {
     draggedTracks, addDraggedTo, addDraggedToDevice, exportDraggedTo, readOnly, importDroppedFilesTo, exportPlaylist, menuDevices, exportPlaylistFile,
     createPlaylistIn, createFolderIn, deleteNode, renameNode, moveNode, expandNode,
     viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist,
-    addPlaylistArtwork, addToShortcut, sortItems, createOnDevice, renameOnDevice, deleteOnDevice,
+    addPlaylistArtwork, addToShortcut, sortItems, createOnDevice, renameOnDevice, startRenameOnDevice, deleteOnDevice,
     importFromDevice, ejectDeviceFromTree, ejectingDeviceId, syncing,
     exportRunning,
   ]);
@@ -3641,6 +3647,7 @@ function AppBody() {
           deviceBusy={deviceBusy}
           onDeviceCreate={createOnDevice}
           onDeviceRename={renameOnDevice}
+          onDeviceRenameStart={startRenameOnDevice}
           onDeviceDelete={deleteOnDevice}
           onDeviceImport={importFromDevice}
         />

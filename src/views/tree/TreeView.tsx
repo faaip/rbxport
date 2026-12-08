@@ -497,7 +497,13 @@ export interface TreeViewProps {
    * rename and delete. Each acts on the library the node belongs to.
    */
   onDeviceCreate?: (parent: TreeNode, folder: boolean) => void;
-  onDeviceRename?: (node: TreeNode, name: string) => void;
+  /** `expected` is what `onDeviceRenameStart` gave when this rename began. */
+  onDeviceRename?: (node: TreeNode, name: string, expected: string | undefined) => void;
+  /**
+   * A stick's playlist or folder began to be renamed: the `stickId` the
+   * name is for, taken before it is typed (sync-safety.md).
+   */
+  onDeviceRenameStart?: (node: TreeNode) => string | undefined;
   onDeviceDelete?: (node: TreeNode) => void;
   /** Import Playlist: a stick's playlist copied into the collection. */
   onDeviceImport?: (node: TreeNode) => void;
@@ -516,7 +522,7 @@ export const TreeView = memo(function TreeView({
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
   onEjectDevice, ejectingDeviceId, deviceBusy = false,
-  onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport,
+  onDeviceCreate, onDeviceRename, onDeviceRenameStart, onDeviceDelete, onDeviceImport,
 }: TreeViewProps) {
   const { advanced: { doubleClickToEdit }, view } = usePreferences();
   // Browse › FontSize and Line Space apply to the tree as they do the list.
@@ -560,6 +566,8 @@ export const TreeView = memo(function TreeView({
   useEffect(() => () => publishTreeMenuState(side, null), [side]);
   /** The row whose name is being typed over, if any. */
   const [renamingId, setRenamingId] = useState<string | null>(null);
+  /** The stick a device rename began on, handed back with the new name. */
+  const renameStick = useRef<string | undefined>(undefined);
   const endRename = useCallback(() => setRenamingId(null), []);
   const beginRename = useCallback((node: TreeNode) => {
     if (!readOnly && onRenameNode &&
@@ -569,6 +577,7 @@ export const TreeView = memo(function TreeView({
     // A stick's playlist or folder renames in place, as rekordbox's does
     // [OBS 7.2.14: a click on the selected row]; not while it is busy.
     if (!readOnly && !deviceBusy && onDeviceRename && (node.kind === "devicePlaylist" || node.kind === "deviceFolder")) {
+      renameStick.current = onDeviceRenameStart?.(node);
       setRenamingId(node.id);
     }
     // Music's own playlists rename while the link checks edits. Library
@@ -576,9 +585,9 @@ export const TreeView = memo(function TreeView({
     if (onItunesRename && itunesMenu?.(node).editing === true && (node.kind === "itunesPlaylist" || node.kind === "itunesFolder")) {
       setRenamingId(node.id);
     }
-  }, [readOnly, onRenameNode, deviceBusy, onDeviceRename, onItunesRename, itunesMenu]);
+  }, [readOnly, onRenameNode, deviceBusy, onDeviceRename, onDeviceRenameStart, onItunesRename, itunesMenu]);
   const renameNode = useCallback((node: TreeNode, name: string) => {
-    if (node.kind === "devicePlaylist" || node.kind === "deviceFolder") onDeviceRename?.(node, name);
+    if (node.kind === "devicePlaylist" || node.kind === "deviceFolder") onDeviceRename?.(node, name, renameStick.current);
     else if (node.kind === "itunesPlaylist" || node.kind === "itunesFolder") onItunesRename?.(node, name);
     else onRenameNode?.(node, name);
   }, [onRenameNode, onDeviceRename, onItunesRename]);

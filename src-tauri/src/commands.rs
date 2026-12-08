@@ -2482,7 +2482,7 @@ impl<R: tauri::Runtime> Drop for ExportReservation<R> {
 
 /// What a writing command says when the USB at the path isn't the one the
 /// window picked (docs/plans/sync-safety.md §1a).
-pub(crate) const NOT_PICKED: &str = "This isn't the USB you picked. Pick it again.";
+pub(crate) const NOT_PICKED: &str = rbl_devices::format::NOT_PICKED;
 
 /// Refuses when the volume's id `now` isn't `expected`, the `stickId` the
 /// window listed for the stick the user picked. No `expected`, or `""` (no
@@ -2493,7 +2493,7 @@ pub(crate) fn picked(now: Option<&str>, expected: Option<&str>) -> AppResult<()>
         (None, _) => Ok(()),
         (Some(expected), Some(now)) if now == expected => Ok(()),
         (Some(_), Some(_)) => Err(AppError::new(ErrorKind::NotFound, NOT_PICKED)),
-        (Some(_), None) => Err(AppError::new(ErrorKind::NotFound, "This USB couldn't be identified. Pick it again.")),
+        (Some(_), None) => Err(AppError::new(ErrorKind::NotFound, rbl_devices::format::NOT_IDENTIFIED)),
     }
 }
 
@@ -2685,8 +2685,15 @@ pub async fn format_device<R: tauri::Runtime>(app: tauri::AppHandle<R>, path: St
             FormatLayout::Fat32 => rbl_devices::format::Layout::Fat32,
             FormatLayout::HfsPlus => rbl_devices::format::Layout::HfsPlus,
         };
-        let result = rbl_devices::format::format(std::path::Path::new(&path), layout)
-            .map_err(|e| AppError::internal(e.to_string()));
+        // Compared again in the `diskutil` report that names the disk to
+        // erase, a moment before the erase.
+        // `""` (no id could be listed) is not compared, as in `check_picked`.
+        let expected = expected_stick_id.as_deref().filter(|e| !e.is_empty());
+        let result = rbl_devices::format::format(std::path::Path::new(&path), layout, expected).map_err(|e| {
+            let message = e.to_string();
+            // A refusal for another stick, as every other writer gives it.
+            if message == NOT_PICKED || message == rbl_devices::format::NOT_IDENTIFIED { AppError::new(ErrorKind::NotFound, message) } else { AppError::internal(message) }
+        });
         // While no export can start here: its result is never the one forgotten.
         if result.is_ok() {
             forget_finished_exports(Some(&app), |done| done == path);
@@ -5516,6 +5523,13 @@ mod tests {
         run("write_device_defaults", tauri::async_runtime::block_on(crate::device_settings::write_device_defaults(path.clone(), defaults.clone(), other())).map(|_| ()));
         run("ensure_device_library", tauri::async_runtime::block_on(crate::device_settings::ensure_device_library(app.state(), path.clone(), Some(defaults), other())).map(|_| ()));
         run("save_device_settings", tauri::async_runtime::block_on(crate::device_settings::save_device_settings(path.clone(), settings, other())).map(|_| ()));
+        app.manage(Arc::new(crate::grid::GridEditor::default()));
+        run("import_usb", tauri::async_runtime::block_on(crate::usb_import::import_usb(app.handle().clone(), app.state(), path.clone(), true, true, true, true, other())).map(|_| ()));
+        // The picked stick gets past the check: a folder is no USB device, so
+        // it is refused next, as no longer connected.
+        let picked = tauri::async_runtime::block_on(crate::usb_import::import_usb(app.handle().clone(), app.state(), path.clone(), true, true, true, true,
+            Some(format!("ID:{path}")))).map(|_| ()).expect_err("not a device").full_message();
+        assert!(picked.contains("no longer connected"), "{picked}");
         let estimates = tauri::async_runtime::block_on(super::estimate_sync(app.state(), vec![], vec![path.clone()], None, None, None,
             Some(std::collections::BTreeMap::from([(path.clone(), "ANOTHER-STICK".to_owned())])))).unwrap();
         assert!(estimates[0].error.as_deref().is_some_and(|e| e.contains("isn't the USB you picked")), "{:?}", estimates[0].error);
