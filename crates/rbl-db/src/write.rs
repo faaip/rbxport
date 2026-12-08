@@ -4773,8 +4773,9 @@ impl Writer {
     /// session the library doesn't have dated.
     pub fn import_usb_history(&mut self, session: &UsbHistory<'_>, place: UsbHistoryPlace<'_>) -> Result<UsbHistoryImport> {
         self.prepare()?;
-        if let UsbHistoryPlace::OnDay(date) = place {
+        if let UsbHistoryPlace::OnDay { date, name } = place {
             if !time::is_date(date) { return Err(DbError::WriteRefused(format!("{date} is not a date"))); }
+            if name.is_some_and(|name| name.trim().is_empty()) { return Err(DbError::WriteRefused("A history session needs a name.".into())); }
         }
         let ids = [self.unused_id("djmdHistory")?, self.unused_id("djmdHistory")?, self.unused_id("djmdHistory")?];
         let random = self.rng.uuid4();
@@ -4786,27 +4787,28 @@ impl Writer {
         let (history, had, filed) = match (found, place) {
             (Some(UsbHistoryRow { id, dated: true, plays, .. }), UsbHistoryPlace::Continue) => (id, plays, false),
             (_, UsbHistoryPlace::Continue) => return Err(DbError::WriteRefused(format!("History '{}' has no imported session to continue.", session.name))),
-            (Some(UsbHistoryRow { id, dated: false, plays, .. }), UsbHistoryPlace::OnDay(date)) => {
-                // Imported before sessions were dated: out of where it sits,
-                // closing the gap, and into its day's month as a new one is.
+            (found, UsbHistoryPlace::OnDay { date, name }) => {
                 let created = format!("{date} 00:00:00");
                 let month = month_folder(&tx, [&ids[0], &ids[1]], [&node_uuids[0], &node_uuids[1]], &created, &stamp)?;
-                let name = unused_history_name(&tx, &format!("USB HISTORY {date}"))?;
-                let (parent, seq): (String, i64) = tx.query_row("SELECT ParentID, COALESCE(Seq, 0) FROM djmdHistory WHERE ID = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                let next = next_history_seq(&tx, &month)?;
-                let usn = next_history_usn(&tx)?;
-                tx.execute("UPDATE djmdHistory SET Seq = Seq - 1, rb_local_usn = ?3, updated_at = ?4 WHERE ParentID = ?1 AND Seq > ?2 AND rb_local_deleted = 0", params![parent, seq, usn, stamp])?;
-                // Its UUID takes the key a dated session is found by.
-                tx.execute("UPDATE djmdHistory SET ParentID = ?2, Seq = ?3, Name = ?4, DateCreated = ?5, UUID = ?6, rb_local_usn = ?7, updated_at = ?8 WHERE ID = ?1", params![id, month, next, name, created, node_uuids[2], usn, stamp])?;
-                (id, plays, true)
-            }
-            // A session of its own, all its plays, even beside one it opens
-            // like: the user said so.
-            (_, UsbHistoryPlace::OnDay(date)) => {
-                let created = format!("{date} 00:00:00");
-                let ids = [ids[0].as_str(), ids[1].as_str(), ids[2].as_str()];
-                let uuids = [node_uuids[0].as_str(), node_uuids[1].as_str(), node_uuids[2].as_str()];
-                (new_session(&tx, "USB HISTORY", &created, ids, uuids, &stamp)?, 0, true)
+                let name = match name {
+                    Some(name) => unique_history_name(&tx, name.trim(), None)?,
+                    None => unused_history_name(&tx, &format!("USB HISTORY {date}"))?,
+                };
+                match found {
+                    // Imported before sessions were dated: out of where it
+                    // sits, closing the gap, and into its day's month as a
+                    // new one is. Its UUID takes the key a dated session is
+                    // found by.
+                    Some(UsbHistoryRow { id, dated: false, plays, .. }) => {
+                        let usn = next_history_usn(&tx)?;
+                        move_history_session(&tx, &id, &month, None, usn, &stamp)?;
+                        tx.execute("UPDATE djmdHistory SET Name = ?2, DateCreated = ?3, UUID = ?4, rb_local_usn = ?5, updated_at = ?6 WHERE ID = ?1", params![id, name, created, node_uuids[2], usn, stamp])?;
+                        (id, plays, true)
+                    }
+                    // A session of its own, all its plays, even beside one it
+                    // opens like: the user said so.
+                    _ => (history_node(&tx, &name, &month, 0, &ids[2], &node_uuids[2], &created, &stamp)?, 0, true),
+                }
             }
         };
         let mut usn = next_history_usn(&tx)?;
@@ -4820,6 +4822,102 @@ impl Writer {
         set_counter(&tx, usn - 1)?;
         tx.commit()?;
         Ok(UsbHistoryImport { plays, filed })
+    }
+
+    /// Edit Session: names history session `id` `name`, with ` (n)` when
+    /// another history node has it, and files it on `date` (`YYYY-MM-DD`):
+    /// its `DateCreated` takes the day and keeps its time, and a day in
+    /// another month moves it to the end of that month's folder, made when
+    /// missing. Its `UUID`, which a USB session is found again by, stays.
+    /// Folders it leaves empty stay. Refused for a session something finds
+    /// by its name ([`history_session`]'s refusal).
+    pub fn edit_history_session_with_undo(&mut self, id: &str, name: &str, date: &str) -> Result<(Changed, HistorySessionEdit)> {
+        self.prepare()?;
+        let name = name.trim();
+        if name.is_empty() { return Err(DbError::WriteRefused("A history session needs a name.".into())); }
+        if !time::is_date(date) { return Err(DbError::WriteRefused(format!("{date} is not a date"))); }
+        let ids = [self.unused_id("djmdHistory")?, self.unused_id("djmdHistory")?];
+        let uuids = [self.rng.uuid4(), self.rng.uuid4()];
+        let stamp = time::now();
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (before, uuid) = history_session_state(&tx, id)?
+            .ok_or_else(|| DbError::WriteRefused("That history session is no longer in the library.".into()))?;
+        if let Some(reason) = history_edit_refusal(&before.name, &uuid) { return Err(DbError::WriteRefused(reason.into())); }
+        if let Some(reason) = history_name_refusal(name, &uuid) { return Err(DbError::WriteRefused(reason)); }
+        let time_of_day = before.created.get(10..19).filter(|time| time.starts_with(' ')).unwrap_or(" 00:00:00");
+        let created = format!("{date}{time_of_day}");
+        // Its own name, or its own with the ` (n)` the window leaves off,
+        // stays as it is.
+        let name = if is_numbered(&before.name, name) { before.name.clone() } else { unique_history_name(&tx, name, Some(id))? };
+        let mut after = HistorySessionState { name, created, ..before.clone() };
+        if after == before {
+            return Ok((Changed { rows: 0, usn: 0 }, HistorySessionEdit { id: id.to_owned(), before, after }));
+        }
+        // Only a day in another month moves it: wherever the user filed it,
+        // a new name or a day in the same month leaves it there.
+        let old_month = before.created.get(..10).filter(|day| time::is_date(day)).and_then(|day| day.get(..7));
+        let usn = if old_month == date.get(..7) {
+            next_history_usn(&tx)?
+        } else {
+            let month = month_folder(&tx, [&ids[0], &ids[1]], [&uuids[0], &uuids[1]], &after.created, &stamp)?;
+            let usn = next_history_usn(&tx)?;
+            after.seq = move_history_session(&tx, id, &month, None, usn, &stamp)?;
+            after.parent = month;
+            usn
+        };
+        let rows = tx.execute(
+            "UPDATE djmdHistory SET Name = ?2, DateCreated = ?3, rb_local_usn = ?4, updated_at = ?5 WHERE ID = ?1",
+            params![id, after.name, after.created, usn, stamp],
+        )?;
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok((Changed { rows, usn }, HistorySessionEdit { id: id.to_owned(), before, after }))
+    }
+
+    /// Gives an edited history session back its name, day and place, refused
+    /// as a [`DbError::Conflict`] unless it still has what the edit gave it
+    /// and the folder it was in is still there.
+    pub fn undo_history_session_edit(&mut self, edit: &HistorySessionEdit) -> Result<Changed> {
+        self.step_history_session_edit(edit, true)
+    }
+
+    pub fn redo_history_session_edit(&mut self, edit: &HistorySessionEdit) -> Result<Changed> {
+        self.step_history_session_edit(edit, false)
+    }
+
+    fn step_history_session_edit(&mut self, edit: &HistorySessionEdit, undo: bool) -> Result<Changed> {
+        self.prepare()?;
+        let (from, to) = if undo { (&edit.after, &edit.before) } else { (&edit.before, &edit.after) };
+        let stamp = time::now();
+        let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match history_session_state(&tx, &edit.id)? {
+            None => return Err(DbError::Conflict("the history session is no longer there".to_owned())),
+            Some((now, _)) if !now.same_as(from) => {
+                return Err(DbError::Conflict("the history session has been changed since".to_owned()));
+            }
+            Some(_) => {}
+        }
+        if to.parent != from.parent && to.parent != ROOT {
+            let there: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM djmdHistory WHERE ID = ?1 AND Attribute = 1 AND rb_local_deleted = 0)",
+                [&to.parent],
+                |r| r.get(0),
+            )?;
+            if !there {
+                return Err(DbError::Conflict("the history folder it was in is no longer there".to_owned()));
+            }
+        }
+        let usn = next_history_usn(&tx)?;
+        if to.parent != from.parent {
+            move_history_session(&tx, &edit.id, &to.parent, Some(to.seq), usn, &stamp)?;
+        }
+        let rows = tx.execute(
+            "UPDATE djmdHistory SET Name = ?2, DateCreated = ?3, rb_local_usn = ?4, updated_at = ?5 WHERE ID = ?1",
+            params![edit.id, to.name, to.created, usn, stamp],
+        )?;
+        set_counter(&tx, usn)?;
+        tx.commit()?;
+        Ok(Changed { rows, usn })
     }
 
     // --------------------------------------------------------------- history
@@ -4848,7 +4946,7 @@ impl Writer {
         let play = [self.rng.uuid4(), self.rng.uuid4()];
         let stamp = time::now();
         let created = time::local_stamp();
-        let session_name = format!("HISTORY {}", created.get(..10).unwrap_or_default());
+        let session_name = day_history_name(&created);
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -6798,7 +6896,7 @@ fn history_node(
         return Ok(found);
     }
     let seq = next_history_seq(conn, parent)?;
-    let usn = next_usn(conn)?;
+    let usn = next_history_usn(conn)?;
     conn.execute(
         "INSERT INTO djmdHistory
             (ID, Seq, Name, Attribute, ParentID, DateCreated, UUID,
@@ -6830,7 +6928,7 @@ fn append_play(conn: &Connection, session: &str, content: &str, ids: &[String; 2
         params![session],
         |r| r.get(0),
     )?;
-    let usn = next_usn(conn)?;
+    let usn = next_history_usn(conn)?;
     conn.execute(
         "INSERT INTO djmdSongHistory
             (ID, HistoryID, ContentID, TrackNo, UUID,
@@ -6839,7 +6937,7 @@ fn append_play(conn: &Connection, session: &str, content: &str, ids: &[String; 2
          VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, 0, 0, NULL, ?6, ?7, ?7)",
         params![ids[0], session, content, track_no, ids[1], usn, stamp],
     )?;
-    let usn = next_usn(conn)?;
+    let usn = next_history_usn(conn)?;
     let rows = conn.execute(
         "UPDATE djmdContent SET DJPlayCount = COALESCE(DJPlayCount, 0) + 1,
             rb_local_usn = ?1, updated_at = ?2
@@ -6883,8 +6981,9 @@ pub enum UsbHistoryPlace<'a> {
     /// The new plays on the end of the session the library has.
     Continue,
     /// Filed on this day, `YYYY-MM-DD`: a new session, or one imported
-    /// before sessions were dated moved there.
-    OnDay(&'a str),
+    /// before sessions were dated moved there. Named `name`, with ` (n)`
+    /// when another history node has it, or `USB HISTORY YYYY-MM-DD`.
+    OnDay { date: &'a str, name: Option<&'a str> },
 }
 
 /// What an import of a USB session did.
@@ -6959,15 +7058,30 @@ fn new_session(conn: &Connection, prefix: &str, created: &str, ids: [&str; 3], u
 /// `base`, or `base (n)` when a history node has the name, as rekordbox
 /// names a second session of a day.
 fn unused_history_name(conn: &Connection, base: &str) -> Result<String> {
-    let names: Vec<String> = conn
-        .prepare("SELECT Name FROM djmdHistory WHERE rb_local_deleted = 0")?
-        .query_map([], |r| r.get::<_, Option<String>>(0))?
-        .filter_map(std::result::Result::transpose)
-        .collect::<rusqlite::Result<_>>()?;
+    let names = history_names(conn, None)?;
     Ok(match name_suffix(base, &names) {
         0 => base.to_owned(),
         n => format!("{base} ({n})"),
     })
+}
+
+/// Every live history node's name but `except`'s.
+fn history_names(conn: &Connection, except: Option<&str>) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare("SELECT Name FROM djmdHistory WHERE rb_local_deleted = 0 AND ID IS NOT ?1")?
+        .query_map([except], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(std::result::Result::transpose)
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// The session rekordbox, and [`Writer::record_play`], add a day's plays to,
+/// found by this name; `created` is a local `YYYY-MM-DD HH:MM:SS` that day.
+fn day_history_name(created: &str) -> String {
+    format!("HISTORY {}", created.get(..10).unwrap_or_default())
+}
+
+fn todays_history_name() -> String {
+    day_history_name(&time::local_stamp())
 }
 
 /// [`next_usn`] for a write to the history tree: past the history rows' own
@@ -6989,6 +7103,162 @@ fn next_history_seq(conn: &Connection, parent: &str) -> Result<i64> {
         params![parent],
         |r| r.get(0),
     )?)
+}
+
+/// `name`, or `name (n)` when another history node (not `except`) has it
+/// exactly, n one past the highest such: a name the user gave, where
+/// rekordbox's prefix rule in [`name_suffix`] would number a party whose
+/// name another's starts with.
+fn unique_history_name(conn: &Connection, name: &str, except: Option<&str>) -> Result<String> {
+    let names = history_names(conn, except)?;
+    if !names.iter().any(|taken| taken == name) {
+        return Ok(name.to_owned());
+    }
+    let highest = names.iter()
+        .filter_map(|taken| taken.strip_prefix(name)?.strip_prefix(" (")?.strip_suffix(')')?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    Ok(format!("{name} ({})", highest.saturating_add(1)))
+}
+
+/// Moves history node `id` under `to`: out of its parent, the nodes after it
+/// there closing the gap, and in at `Seq` `at`, the nodes from there on moved
+/// down one (no further than the end, so no gap opens), or appended. Every
+/// row it changes takes `usn`. Returns the `Seq` it took; one already under
+/// `to` keeps its place.
+fn move_history_session(conn: &Connection, id: &str, to: &str, at: Option<i64>, usn: i64, stamp: &str) -> Result<i64> {
+    let (parent, seq): (String, i64) = conn.query_row(
+        "SELECT ParentID, COALESCE(Seq, 0) FROM djmdHistory WHERE ID = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if parent == to {
+        return Ok(seq);
+    }
+    conn.execute(
+        "UPDATE djmdHistory SET Seq = Seq - 1, rb_local_usn = ?4, updated_at = ?5
+         WHERE ParentID = ?1 AND Seq > ?2 AND ID <> ?3 AND rb_local_deleted = 0",
+        params![parent, seq, id, usn, stamp],
+    )?;
+    let at = match at {
+        Some(at) => {
+            let at = at.clamp(1, next_history_seq(conn, to)?);
+            conn.execute(
+                "UPDATE djmdHistory SET Seq = Seq + 1, rb_local_usn = ?4, updated_at = ?5
+                 WHERE ParentID = ?1 AND Seq >= ?2 AND ID <> ?3 AND rb_local_deleted = 0",
+                params![to, at, id, usn, stamp],
+            )?;
+            at
+        }
+        None => next_history_seq(conn, to)?,
+    };
+    conn.execute(
+        "UPDATE djmdHistory SET ParentID = ?2, Seq = ?3, rb_local_usn = ?4, updated_at = ?5 WHERE ID = ?1",
+        params![id, to, at, usn, stamp],
+    )?;
+    Ok(at)
+}
+
+/// A history session's place, name and `DateCreated`, as an edit leaves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySessionState {
+    parent: String,
+    seq: i64,
+    name: String,
+    created: String,
+}
+
+impl HistorySessionState {
+    /// The same name, day and folder: what Undo and Redo check is still so.
+    fn same_as(&self, other: &Self) -> bool {
+        (&self.parent, &self.name, &self.created) == (&other.parent, &other.name, &other.created)
+    }
+}
+
+/// One Edit Session: a history session's name and day before and after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySessionEdit {
+    id: String,
+    before: HistorySessionState,
+    after: HistorySessionState,
+}
+
+impl HistorySessionEdit {
+    pub fn is_empty(&self) -> bool {
+        self.before == self.after
+    }
+}
+
+/// A history session as Edit Session shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistorySession {
+    pub name: String,
+    /// `YYYY-MM-DD`, or empty when its `DateCreated` has no date.
+    pub date: String,
+    /// Why it can't be edited, when it can't.
+    pub refusal: Option<String>,
+}
+
+/// A live session's state and its `UUID`.
+fn history_session_state(conn: &Connection, id: &str) -> Result<Option<(HistorySessionState, String)>> {
+    Ok(conn.query_row(
+        "SELECT ParentID, COALESCE(Seq, 0), COALESCE(Name, ''), COALESCE(DateCreated, ''), COALESCE(UUID, '')
+         FROM djmdHistory WHERE ID = ?1 AND Attribute = 0 AND rb_local_deleted = 0",
+        [id],
+        |r| Ok((HistorySessionState { parent: r.get(0)?, seq: r.get(1)?, name: r.get(2)?, created: r.get(3)? }, r.get(4)?)),
+    ).optional()?)
+}
+
+/// What [`find_usb_history`] may take for a session imported before
+/// sessions were dated, which it finds by its name: a USB session's name with
+/// ` (USB ` in it.
+fn is_undated_usb(name: &str, uuid: &str) -> bool {
+    uuid.starts_with(USB_HISTORY_UUID) && name.contains(" (USB ")
+}
+
+/// `name` is `current`, or `current` is `name (n)`.
+fn is_numbered(current: &str, name: &str) -> bool {
+    current == name || current.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(" (")?.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Why a session with `uuid` can't be named `name`: a name something would
+/// then find it by.
+fn history_name_refusal(name: &str, uuid: &str) -> Option<String> {
+    // rekordbox and `record_play` add a day's plays to `HISTORY <day>`:
+    // today's, or a day still to come.
+    let today = time::local_stamp();
+    if let Some(day) = name.strip_prefix("HISTORY ").filter(|day| time::is_date(day)) {
+        if day >= today.get(..10).unwrap_or_default() {
+            return Some(format!("{name} is the name rekordbox gives that day's history."));
+        }
+    }
+    if is_undated_usb(name, uuid) {
+        return Some("A USB session's name can't have \"(USB\" in it.".to_owned());
+    }
+    None
+}
+
+/// Why a session named `name` can't be renamed or moved, when it can't: what
+/// finds it again by its name would no longer find it.
+fn history_edit_refusal(name: &str, uuid: &str) -> Option<&'static str> {
+    if is_undated_usb(name, uuid) {
+        return Some("A USB session named with \"(USB\" in it can't be edited here: the USB import finds a session imported before sessions were dated by that name. Import its USB stick again to date it, then edit it.");
+    }
+    if name == todays_history_name() {
+        return Some("Today's history is still being recorded. Edit it tomorrow.");
+    }
+    None
+}
+
+/// History session `id` as Edit Session shows it, or `None` when it is not
+/// a session in the library.
+pub fn history_session(conn: &Connection, id: &str) -> Result<Option<HistorySession>> {
+    let Some((state, uuid)) = history_session_state(conn, id)? else { return Ok(None) };
+    let date = state.created.get(..10).filter(|day| time::is_date(day)).unwrap_or_default().to_owned();
+    let refusal = history_edit_refusal(&state.name, &uuid).map(str::to_owned);
+    Ok(Some(HistorySession { name: state.name, date, refusal }))
 }
 
 /// The number rekordbox puts after a history name already in use

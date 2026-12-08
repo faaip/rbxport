@@ -867,6 +867,7 @@ fn touched_by(edit: &LibraryEdit) -> Touched {
             rbl_db::write::RemovalList::TagList => Touched::TagList,
             rbl_db::write::RemovalList::History(_) => Touched::Histories(Vec::new()),
         },
+        LibraryEdit::HistorySession(_) => Touched::Histories(Vec::new()),
     }
 }
 
@@ -891,7 +892,7 @@ fn check_history(writer: &rbl_db::write::Writer, edit: &LibraryEdit, undo: bool)
         | LibraryEdit::ReplacePlaylist(_) | LibraryEdit::SortPlaylists(_) | LibraryEdit::RemovePlaylistTracks(_)
         | LibraryEdit::AddPlaylistTracks { .. } | LibraryEdit::ReorderPlaylist(_)
         // Checked in the one transaction that writes it (#508).
-        | LibraryEdit::ListRemoval(_)
+        | LibraryEdit::ListRemoval(_) | LibraryEdit::HistorySession(_)
         // Checked in the transaction that writes it.
         | LibraryEdit::MyTagOrder(_)
         // Every playlist of a replacement is checked in the one transaction
@@ -970,6 +971,7 @@ fn apply_history(writer: &mut rbl_db::write::Writer, edit: &LibraryEdit, undo: b
         LibraryEdit::PlaylistEdit(value) => if undo { writer.undo_playlist_edit(value) } else { writer.redo_playlist_edit(value) }.map(|_| ()),
         LibraryEdit::Relocate(value) => if undo { writer.undo_relocation(value) } else { writer.redo_relocation(value) }.map(|_| ()),
         LibraryEdit::ListRemoval(value) => if undo { writer.undo_list_removal(value) } else { writer.redo_list_removal(value) }.map(|_| ()),
+        LibraryEdit::HistorySession(value) => if undo { writer.undo_history_session_edit(value) } else { writer.redo_history_session_edit(value) }.map(|_| ()),
     }
 }
 
@@ -4771,6 +4773,44 @@ pub async fn remove_from_history<R: tauri::Runtime>(
     .await
 }
 
+/// A history session as Edit Session shows it.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySessionDto {
+    pub name: String,
+    /// `YYYY-MM-DD`, or empty when the session has no date.
+    pub date: String,
+    /// Why it can't be edited, when it can't.
+    pub refusal: Option<String>,
+}
+
+/// History session `id`'s name and day, for Edit Session.
+#[tauri::command]
+pub async fn history_session(state: State<'_, Arc<AppState>>, id: String) -> AppResult<HistorySessionDto> {
+    let state = Arc::clone(&state);
+    blocking("history_session", move || {
+        state.read_db(|db| rbl_db::write::history_session(db.connection(), &id))
+            .map_err(write_error)?
+            .map(|session| HistorySessionDto { name: session.name, date: session.date, refusal: session.refusal })
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, "That history session is no longer in the library."))
+    }).await
+}
+
+/// Edit Session: a history session's name and the day it was played, which
+/// files it in that day's month.
+#[tauri::command]
+pub async fn edit_history_session<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    name: String,
+    date: String,
+) -> AppResult<EditHistoryDto> {
+    recorded_edit(app, state, "edit_history_session", Touched::Histories(Vec::new()), "Edit History Session", move |w| {
+        w.edit_history_session_with_undo(&id, &name, &date).map(|(_, edit)| LibraryEdit::HistorySession(edit))
+    }).await
+}
+
 /// Opens a web address in the person's browser: the About pane's links.
 /// Only `https://`, so nothing in the webview can hand the OS a file or a
 /// scheme of its own.
@@ -5344,6 +5384,39 @@ mod tests {
         for track in &tracks {
             assert_eq!(genre(&state, track), "", "undone on {track}");
         }
+    }
+
+    /// Edit Session renames and re-dates a history session as one entry,
+    /// which Undo takes back through the same path as every other edit.
+    #[test]
+    fn a_history_session_edit_is_one_undoable_entry() {
+        use crate::state::{AppState, LibraryEdit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = AppState::with_backups(dir.path().join("backups"));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        crate::backups::create(&state).unwrap();
+        let id: String = state.read_db(|db| Ok(db.connection().query_row(
+            "SELECT ID FROM djmdHistory WHERE Attribute = 0 AND rb_local_deleted = 0 ORDER BY ID LIMIT 1", [], |r| r.get(0))?)).unwrap();
+        let read = |state: &AppState| state.read_db(|db| rbl_db::write::history_session(db.connection(), &id)).unwrap().unwrap();
+        let before = read(&state);
+
+        let edit = state.write_then(
+            |w| w.edit_history_session_with_undo(&id, "2025-03-01 Klubnacht @ Tresor", "2025-03-01").map(|(_, edit)| LibraryEdit::HistorySession(edit)),
+            |_, edit| Ok(edit),
+        ).unwrap();
+        assert!(!edit.is_empty());
+        let after = read(&state);
+        assert_eq!((after.name.as_str(), after.date.as_str()), ("2025-03-01 Klubnacht @ Tresor", "2025-03-01"));
+        assert!(matches!(super::touched_by(&edit), super::Touched::Histories(_)));
+
+        state.write_then(|w| super::apply_history(w, &edit, true), |_, ()| Ok(())).unwrap();
+        assert_eq!(read(&state), before);
+        state.write_then(|w| super::apply_history(w, &edit, false), |_, ()| Ok(())).unwrap();
+        assert_eq!(read(&state), after);
     }
 
     /// A step that fails partway through a multiple selection takes back the
