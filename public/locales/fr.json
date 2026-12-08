@@ -1784,5 +1784,17 @@
   "Only tracks already in your collection are imported. Unmatched tracks are left out; if none match, no playlist is created.": "Seuls les morceaux déjà présents dans votre collection sont importés. Les morceaux sans correspondance sont ignorés ; si aucun ne correspond, aucune liste de lecture n'est créée.",
   "When tracks are missing, choose whether to copy them and where to save them. Cancel stops the import.": "Si des morceaux manquent, choisissez de les copier ou non et où les enregistrer. L'annulation arrête l'importation.",
   "Drop files or folders onto All Tracks or a playlist to import them.": "Drop files or folders onto All Tracks or a playlist to import them.",
-  "No tracks found to import.": "No tracks found to import."
+  "No tracks found to import.": "No tracks found to import.",
+  "1 play": "1 play",
+  "Play history sessions": "Play history sessions",
+  "The player keeps no date for its play history. Choose the day each session on {device} was played; it is filed under that date in History.": "The player keeps no date for its play history. Choose the day each session on {device} was played; it is filed under that date in History.",
+  "When was this played?": "When was this played?",
+  "imported before, undated": "imported before, undated",
+  "{count} plays": "{count} plays",
+  "{device}: play history was not imported.": "{device}: play history was not imported.",
+  "Add its 1 new play to {session}": "Add its 1 new play to {session}",
+  "Add its {count} new plays to {session}": "Add its {count} new plays to {session}",
+  "Played on": "Played on",
+  "{device}: filed {count} play-history sessions under the day they were played.": "{device}: filed {count} play-history sessions under the day they were played.",
+  "{device}: filed 1 play-history session under the day it was played.": "{device}: filed 1 play-history session under the day it was played."
 }

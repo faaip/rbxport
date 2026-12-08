@@ -1129,6 +1129,71 @@ it("imports history explicitly and offers details and retry after a failure", as
   expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false);
 });
 
+it("imports dated play history, then asks the day each new session was played and imports it under that date", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false, importButtonRatings: false });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 1, settings: 0, ratings: 0, skipped: 0, historyNeedsDate: [
+    { key: "1", name: "HISTORY 001", plays: 2, newPlays: 2, undated: false, continues: null },
+    { key: "2", name: "HISTORY 002", plays: 16, newPlays: 0, undated: true, continues: null },
+  ] });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 2, settings: 0, ratings: 0, skipped: 0, historiesFiled: 2 });
+  click(box("USB A"));
+  await settle();
+  click(importButton());
+  await settle();
+  expect(importUsb).toHaveBeenCalledTimes(1);
+  const dialog = host.querySelector("dialog");
+  expect(dialog?.textContent).toContain("HISTORY 001");
+  expect(dialog?.textContent).toContain("imported before, undated");
+  const [first, second] = [...dialog!.querySelectorAll<HTMLInputElement>('input[type="date"]')];
+  expect(second).toBeTruthy();
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(first, "2026-11-28");
+    first!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const today = second!.value;
+  click([...dialog!.querySelectorAll("button")].find(button => button.textContent === "Import"));
+  await settle();
+  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "2026-11-28", 2: today });
+  expect(host.textContent).toContain("imported 3 play-history entries");
+  expect(host.textContent).toContain("filed 2 play-history sessions under the day they were played");
+});
+
+it("adds a session's new plays to the one it continues, or files it on its own day, as the user says", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false, importButtonRatings: false });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, historyNeedsDate: [
+    { key: "1", name: "HISTORY 001", plays: 5, newPlays: 3, undated: false, continues: "USB HISTORY 2026-11-28" },
+  ] });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 3, settings: 0, ratings: 0, skipped: 0 });
+  click(box("USB A"));
+  await settle();
+  click(importButton());
+  await settle();
+  const dialog = host.querySelector("dialog")!;
+  expect(dialog.textContent).toContain("Add its 3 new plays to USB HISTORY 2026-11-28");
+  expect(dialog.textContent).toContain("(/Volumes/USB A)");
+  expect(dialog.querySelector('input[type="date"]')).not.toBeNull();
+  expect(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  click(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]'));
+  await settle();
+  expect(dialog.querySelector('input[type="date"]')).toBeNull();
+  click([...dialog.querySelectorAll("button")].find(button => button.textContent === "Import"));
+  await settle();
+  expect(importUsb).toHaveBeenLastCalledWith("/Volumes/USB A", false, true, false, false, { 1: "continue" });
+});
+
+it("leaves the undated play history on the stick when the days are cancelled", async () => {
+  await renderWith({ importButtonCues: false, importButtonHistory: true, importButtonSettings: false, importButtonRatings: false });
+  importUsb.mockResolvedValueOnce({ tracks: 0, histories: 0, settings: 0, ratings: 0, skipped: 0, historyNeedsDate: [{ key: "1", name: "HISTORY 001", plays: 2, newPlays: 2, undated: false, continues: null }] });
+  click(box("USB A"));
+  await settle();
+  click(importButton());
+  await settle();
+  click([...host.querySelector("dialog")!.querySelectorAll("button")].find(button => button.textContent === "Cancel"));
+  await settle();
+  expect(importUsb).toHaveBeenCalledTimes(1);
+  expect(host.textContent).toContain("USB A: play history was not imported.");
+});
+
 it("reports cleared ratings and a stick with no rating changes", async () => {
   await renderWith({ importButtonCues: false, importButtonHistory: false, importButtonSettings: false, importButtonRatings: true });
   click(box("USB A"));

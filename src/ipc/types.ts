@@ -1022,7 +1022,7 @@ export interface Backend {
    * back from a stick. `unchanged` counts tracks whose cues and grid already
    * match the library; they are not rewritten.
    */
-  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[] }>;
+  importUsb(path: string, cues: boolean, history: boolean, settings: boolean, ratings: boolean, historyDates?: Record<string, string>): Promise<{ tracks: number; histories: number; settings: number; ratings: number; skipped: number; unchanged?: number; warnings?: string[]; historiesFiled?: number; historyNeedsDate?: HistoryNeedsDate[] }>;
 
   /**
    * An intelligent playlist's rule, for the editor; an empty "all" for a
@@ -2417,3 +2417,25 @@ export interface DeviceSettings {
   subColumn: number | null;
   colors: ColorName[];
 }
+
+/**
+ * A play history session an import left on the stick until the user says
+ * where it goes: a player without a clock keeps no date. Import again with
+ * its day (`yyyy-mm-dd`), or {@link CONTINUE_HISTORY} when it `continues` a
+ * session, in `historyDates` under `key`.
+ */
+export interface HistoryNeedsDate {
+  key: string;
+  /** The player's name for it, such as `HISTORY 001`. */
+  name: string;
+  plays: number;
+  /** Plays the library's session doesn't have. */
+  newPlays: number;
+  /** Imported before sessions were dated: it moves to its day. */
+  undated: boolean;
+  /** The library's session it may continue; a day instead files it on its own. */
+  continues: string | null;
+}
+
+/** The `historyDates` value that adds a session's new plays to the one it continues. */
+export const CONTINUE_HISTORY = "continue";

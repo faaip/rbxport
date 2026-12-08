@@ -54,6 +54,10 @@ pub struct ImportReport {
     /// Tracks whose cues and grid on the stick already match the library.
     unchanged: usize,
     warnings: Vec<String>,
+    /// Sessions filed on their day: new, or moved there.
+    histories_filed: usize,
+    /// Sessions left on the stick until the user says where they go.
+    history_needs_date: Vec<HistoryNeedsDate>,
     #[serde(skip)] changed: Vec<String>,
 }
 
@@ -61,13 +65,14 @@ pub struct ImportReport {
 #[tauri::command]
 #[allow(clippy::too_many_arguments, reason = "Tauri injects the app and state alongside the independent import choices")]
 #[allow(clippy::fn_params_excessive_bools, reason = "independent import choices preserve the existing flat IPC contract")]
-pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String, cues: bool, history: bool, settings: bool, ratings: bool) -> AppResult<ImportReport> {
+pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: State<'_, Arc<AppState>>, path: String, cues: bool, history: bool, settings: bool, ratings: bool, history_dates: Option<HashMap<String, String>>) -> AppResult<ImportReport> {
     let state = Arc::clone(&state);
     let worker = Arc::clone(&state);
     if !rbl_devices::list().iter().any(|d| d.mount_point == Path::new(&path)) { return Err(err("Device is no longer connected")); }
     let editor = Arc::clone(&app.state::<Arc<crate::grid::GridEditor>>());
     let log_path = path.clone();
-    let result = blocking("import_usb", move || import(&worker, &editor, Path::new(&path), cues, history, settings, ratings)).await;
+    let dates = history_dates.unwrap_or_default();
+    let result = blocking("import_usb", move || import(&worker, &editor, Path::new(&path), cues, history.then_some(&dates), settings, ratings)).await;
     match result {
         Ok(result) => {
             if result.tracks > 0 || result.histories > 0 || result.ratings > 0 {
@@ -94,8 +99,34 @@ pub async fn import_usb<R: tauri::Runtime>(app: tauri::AppHandle<R>, state: Stat
     }
 }
 
+/// A play history session an import left on the stick until the user says
+/// where it goes: a player without a clock keeps no date. Import again with
+/// its day (`YYYY-MM-DD`), or [`CONTINUE`] when it `continues` a session,
+/// in `history_dates` under `key`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryNeedsDate {
+    pub key: String,
+    /// The player's name for it, such as `HISTORY 001`.
+    pub name: String,
+    pub plays: usize,
+    /// Plays the library's session doesn't have.
+    pub new_plays: usize,
+    /// Imported before sessions were dated: it moves to its day.
+    pub undated: bool,
+    /// The library's session it may continue: its first plays are that
+    /// one's. A day instead files it as a session of its own.
+    pub continues: Option<String>,
+}
+
+/// The `history_dates` value that puts a session's new plays on the end of
+/// the session it [`HistoryNeedsDate::continues`].
+pub const CONTINUE: &str = "continue";
+
+/// `history` is the days of the sessions that need one, by
+/// [`HistoryNeedsDate::key`]; `None` imports no history.
 #[allow(clippy::fn_params_excessive_bools, reason = "the same independent choices as import_usb")]
-fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: bool, settings: bool, ratings: bool) -> AppResult<ImportReport> {
+fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues: bool, history: Option<&HashMap<String, String>>, settings: bool, ratings: bool) -> AppResult<ImportReport> {
     // The stick first, the library after: an import waiting here for an
     // export to finish writing the stick must not hold the library's edit
     // gate, or every analysis and the next sync's preparation wait behind
@@ -213,25 +244,7 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
             report.tracks += 1;
         }
     }
-    if history {
-        let snapshot = rbl_export::snapshot::Snapshot::read(root)
-            .map_err(|e| err(format!("Could not read play history: {e}")))?;
-        for session in snapshot.history.iter().filter(|h| !h.folder) {
-            let matched: Vec<String> = session.tracks.iter().filter_map(|id| tracks.get(id).map(|t| t.0.clone())).collect();
-            if matched.len() != session.tracks.len() {
-                report.skipped += session.tracks.len() - matched.len();
-                report.warnings.push(format!("History '{}' contains tracks that could not be matched to this library; it was left on the USB.", session.name));
-                continue;
-            }
-            if matched.is_empty() { continue; }
-            // A session keeps one identity as more tracks are appended. The
-            // writer rejects a changed prefix instead of silently duplicating it.
-            let key = format!("{}:{}:{}", rbl_devices::volume_id(root), session.id, session.name);
-            let hash = rbl_export::manifest::hash(key.as_bytes());
-            let uuid = format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff);
-            report.histories += state.write(|w| w.import_usb_history(&format!("{} (USB {:06x})", session.name, hash & 0x00ff_ffff), &uuid, &matched)).map_err(write_error)?;
-        }
-    }
+    if let Some(dates) = history { import_history(state, root, &tracks, dates, &mut report)?; }
     if settings {
         let destination = settings_stash(state.backup_dir());
         for name in ["MYSETTING.DAT", "MYSETTING2.DAT", "DJMMYSETTING.DAT"] {
@@ -246,6 +259,60 @@ fn import(state: &AppState, editor: &crate::grid::GridEditor, root: &Path, cues:
         }
     }
     Ok(report)
+}
+
+/// The play history half of [`import`]: each session of the stick's whose
+/// plays are all this library's tracks, where `dates` puts it. One with
+/// nothing new is left alone; one the user has not placed is listed in the
+/// report instead. One session that cannot come in leaves the rest to.
+fn import_history(state: &AppState, root: &Path, tracks: &HashMap<u32, (String, String)>, dates: &HashMap<String, String>, report: &mut ImportReport) -> AppResult<()> {
+    use rbl_db::write::{UsbHistoryPlace, UsbHistoryState};
+    let snapshot = rbl_export::snapshot::Snapshot::read(root)
+        .map_err(|e| err(format!("Could not read play history: {e}")))?;
+    for session in snapshot.history.iter().filter(|h| !h.folder) {
+        let matched: Vec<String> = session.tracks.iter().filter_map(|id| tracks.get(id).map(|t| t.0.clone())).collect();
+        if matched.len() != session.tracks.len() {
+            report.skipped += session.tracks.len() - matched.len();
+            report.warnings.push(format!("History '{}' contains tracks that could not be matched to this library; it was left on the USB.", session.name));
+            continue;
+        }
+        if matched.is_empty() { continue; }
+        let hash = format!("{:06x}", rbl_export::manifest::hash(session.name.as_bytes()) & 0x00ff_ffff);
+        let usb = rbl_db::write::UsbHistory { name: &session.name, key: &hash, tracks: &matched };
+        let found = state.read_db(|db| rbl_db::write::usb_history_state(db.connection(), &usb)).map_err(write_error)?;
+        let key = session.id.to_string();
+        let place = match dates.get(&key).map(String::as_str) {
+            Some(CONTINUE) => Some(UsbHistoryPlace::Continue),
+            Some(day) => Some(UsbHistoryPlace::OnDay(day)),
+            None => None,
+        };
+        let (new_plays, undated, continues) = match found {
+            // Nothing new: the library is not opened for writing. A stick
+            // holding only the start of a longer session may be one of its
+            // own that opened the same way: said, so it is not lost unseen.
+            UsbHistoryState::Imported { new_plays: 0, name, held } => {
+                if held > matched.len() {
+                    report.warnings.push(format!("History '{}' is the start of '{name}', already imported; it was left on the USB.", session.name));
+                }
+                continue;
+            }
+            UsbHistoryState::New => (matched.len(), false, None),
+            UsbHistoryState::Undated { new_plays } => (new_plays, true, None),
+            UsbHistoryState::Imported { new_plays, name, .. } => (new_plays, false, Some(name)),
+        };
+        let Some(place) = place else {
+            report.history_needs_date.push(HistoryNeedsDate { key, name: session.name.clone(), plays: matched.len(), new_plays, undated, continues });
+            continue;
+        };
+        match state.write(|w| w.import_usb_history(&usb, place)) {
+            Ok(done) => {
+                report.histories += done.plays;
+                report.histories_filed += usize::from(done.filed);
+            }
+            Err(e) => report.warnings.push(format!("History '{}': {}", session.name, write_error(e).message)),
+        }
+    }
+    Ok(())
 }
 
 /// Drops the stick's tracks whose library id names no live `djmdContent`
@@ -350,7 +417,7 @@ mod tests {
             export_id: 1, library_id: id.parse().unwrap(), source: source_path, audio: "audio.mp3".into(), anlz_dir: anlz.into(), size: 0, modified: 0, analysis: 0, artwork: String::new(), conversion: String::new(), conversion_source_hash: 0, in_place: false, preserved: Some(false), copy_stamp: None,
         }] }.save(&usb).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
-        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let report = import(&state, &editor, &usb, true, None, false, false).unwrap();
         assert_eq!(report.tracks, 1);
         let result = rbl_anlz::Anlz::read(&target).unwrap();
         assert_eq!(result.path().as_deref(), Some("/original.mp3"));
@@ -364,12 +431,12 @@ mod tests {
             "SELECT AnalysisUpdated, rb_local_usn FROM djmdContent WHERE ID=?1", [&id],
             |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)))?)).unwrap();
         let before = (stamp(&state), std::fs::read(&target).unwrap());
-        let again = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let again = import(&state, &editor, &usb, true, None, false, false).unwrap();
         assert_eq!((again.tracks, again.unchanged, again.skipped), (0, 1, 0));
         assert_eq!(again.changed, Vec::<String>::new());
         assert_eq!((stamp(&state), std::fs::read(&target).unwrap()), before);
         editor.set_locked(&id, true).unwrap();
-        assert_eq!(import(&state, &editor, &usb, true, false, false, false).unwrap().skipped, 1);
+        assert_eq!(import(&state, &editor, &usb, true, None, false, false).unwrap().skipped, 1);
         editor.set_locked(&id, false).unwrap();
         // A USB database can still name an analysis file that has been
         // removed. Preserve the other USB bytes and the local library, then
@@ -380,7 +447,7 @@ mod tests {
         std::fs::write(&marker, b"keep this USB file").unwrap();
         let before = (stamp(&state), std::fs::read(&target).unwrap(), std::fs::read(&marker).unwrap());
         for _ in 0..2 {
-            let missing = import(&state, &editor, &usb, true, false, false, false).unwrap();
+            let missing = import(&state, &editor, &usb, true, None, false, false).unwrap();
             assert_eq!((missing.tracks, missing.skipped), (0, 1));
             assert_eq!(missing.warnings.len(), 1);
             assert!(missing.warnings[0].contains("analysis file is missing"));
@@ -392,12 +459,12 @@ mod tests {
         std::fs::write(outside.join("ANLZ0000.DAT"), std::fs::read(&target).unwrap()).unwrap();
         manifest.tracks[0].anlz_dir = "../outside".into();
         manifest.save(&usb).unwrap();
-        assert!(import(&state, &editor, &usb, true, false, false, false).is_err(), "an analysis path outside the USB is rejected");
+        assert!(import(&state, &editor, &usb, true, None, false, false).is_err(), "an analysis path outside the USB is rejected");
         assert_eq!((stamp(&state), std::fs::read(&target).unwrap(), std::fs::read(&marker).unwrap()), before, "failed import leaves library and unrelated USB bytes intact");
         manifest.tracks[0].anlz_dir.clear();
         manifest.save(&usb).unwrap();
         // Identity remains available for history even without cue analysis.
-        assert_eq!(import(&state, &editor, &usb, true, false, false, false).unwrap().skipped, 1);
+        assert_eq!(import(&state, &editor, &usb, true, None, false, false).unwrap().skipped, 1);
     }
 
     /// A cue as the master database holds it (`Kind` 0 memory, 1-3 A-C,
@@ -477,7 +544,7 @@ mod tests {
             std::fs::read(target.with_extension("EXT")).unwrap(),
             rows(state),
         );
-        let import_cues = || import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let import_cues = || import(&state, &editor, &usb, true, None, false, false).unwrap();
         // Imports once, then asserts the same stick is a no-op that touches
         // no file, row or counter.
         let import_then_unchanged = |why: &str| {
@@ -603,23 +670,32 @@ mod tests {
         builder.finish("Playlist 1 HFS+", "2026-10-09", 0).unwrap();
 
         let editor = crate::grid::GridEditor::at(state.backup_dir());
-        let cues = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let cues = import(&state, &editor, &usb, true, None, false, false).unwrap();
         assert_eq!((cues.tracks, cues.skipped), (1, 2), "the live track's cues come in; the other two are skipped");
         let local_before = std::fs::read(&target).unwrap();
         let usb_db_before = std::fs::read(&one).unwrap();
         std::fs::remove_file(usb.join(".PIONEER/USBANLZ/P000/00000001/ANLZ0000.DAT")).unwrap();
-        let missing = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let missing = import(&state, &editor, &usb, true, None, false, false).unwrap();
         assert_eq!((missing.tracks, missing.skipped), (0, 3));
         assert_eq!(missing.warnings.len(), 1);
         assert!(missing.warnings[0].contains("analysis file is missing"));
         assert_eq!(std::fs::read(&target).unwrap(), local_before);
         assert_eq!(std::fs::read(&one).unwrap(), usb_db_before);
-        let history = import(&state, &editor, &usb, false, true, false, false).unwrap();
+        // A new session needs the day it was played: it stays on the stick,
+        // named in the report.
+        let first = import(&state, &editor, &usb, false, Some(&HashMap::new()), false, false).unwrap();
+        assert_eq!(first.histories, 0);
+        assert_eq!(first.history_needs_date.iter().map(|s| (s.name.as_str(), s.plays, s.undated)).collect::<Vec<_>>(), vec![("Only ours", 1, false)]);
+        assert_eq!(first.warnings, vec!["History 'With a gone track' contains tracks that could not be matched to this library; it was left on the USB.".to_owned()]);
+        let dates = HashMap::from([(first.history_needs_date[0].key.clone(), "2026-11-28".to_owned())]);
+        let history = import(&state, &editor, &usb, false, Some(&dates), false, false).unwrap();
         assert_eq!(history.histories, 1, "the session of library tracks comes in");
         assert_eq!(history.skipped, 2);
-        assert_eq!(history.warnings, vec!["History 'With a gone track' contains tracks that could not be matched to this library; it was left on the USB.".to_owned()]);
+        assert_eq!(history.history_needs_date, Vec::new());
+        let again = import(&state, &editor, &usb, false, Some(&HashMap::new()), false, false).unwrap();
+        assert_eq!((again.histories, again.history_needs_date.len()), (0, 0), "imported once, and dated");
         let imported: Vec<String> = state.read_db(|db| {
-            let mut q = db.connection().prepare("SELECT s.ContentID FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.Name LIKE 'Only ours (USB %' AND s.rb_local_deleted=0")?;
+            let mut q = db.connection().prepare("SELECT s.ContentID FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.Name = 'USB HISTORY 2026-11-28' AND s.rb_local_deleted=0")?;
             let rows = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).unwrap();
@@ -682,14 +758,14 @@ mod tests {
         let usb_db = usb.join("PIONEER/rekordbox/exportLibrary.db");
         let before_usb_db = std::fs::read(&usb_db).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
-        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let report = import(&state, &editor, &usb, true, None, false, false).unwrap();
         assert_eq!((report.tracks, report.skipped), (1, tracks - 1));
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("analysis file is missing"));
         assert_eq!(std::fs::read(&local[0]).unwrap(), before_missing);
         assert_eq!(rbl_anlz::Anlz::read(&local[1]).unwrap().beat_grid().unwrap()[0].time_ms, 250);
         assert_eq!(std::fs::read(&usb_db).unwrap(), before_usb_db);
-        let repeat = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let repeat = import(&state, &editor, &usb, true, None, false, false).unwrap();
         assert_eq!((repeat.tracks, repeat.unchanged, repeat.skipped), (0, 1, tracks - 1));
     }
 
@@ -708,14 +784,14 @@ mod tests {
         let editor = crate::grid::GridEditor::at(state.backup_dir());
         // Warm the shared handle and the writer, as an app that has loaded
         // the library has.
-        import(&state, &editor, &usb, true, false, false, false).unwrap();
+        import(&state, &editor, &usb, true, None, false, false).unwrap();
         let started = std::time::Instant::now();
         for _ in 0..3 {
             drop(rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap());
         }
         let one_open = started.elapsed() / 3;
         let started = std::time::Instant::now();
-        let report = import(&state, &editor, &usb, true, false, false, false).unwrap();
+        let report = import(&state, &editor, &usb, true, None, false, false).unwrap();
         let elapsed = started.elapsed();
         // No local analysis files: each track is looked up, then skipped.
         assert_eq!((report.tracks, report.skipped), (0, tracks));
@@ -740,7 +816,7 @@ mod tests {
         let worker = {
             let (state, editor, usb) = (std::sync::Arc::clone(&state), std::sync::Arc::clone(&editor), usb.clone());
             std::thread::spawn(move || {
-                let result = import(&state, &editor, &usb, false, true, false, false);
+                let result = import(&state, &editor, &usb, false, Some(&HashMap::new()), false, false);
                 sent.send(()).unwrap();
                 result
             })
@@ -789,7 +865,7 @@ mod tests {
         let file = my_setting(7);
         std::fs::write(usb.join("PIONEER/MYSETTING.DAT"), &file).unwrap();
         let editor = crate::grid::GridEditor::at(state.backup_dir());
-        let report = import(&state, &editor, &usb, false, false, true, false).unwrap();
+        let report = import(&state, &editor, &usb, false, None, true, false).unwrap();
         assert_eq!(report.settings, 1);
         // The folder the export reads from, for the same state directory.
         assert_eq!(settings_stash(state.backup_dir()), dir.path().join("state/usb-settings"));
@@ -833,7 +909,7 @@ mod tests {
         let state = AppState::with_backups(dir.path().join("backups"));
         let editor = crate::grid::GridEditor::at(state.backup_dir());
 
-        let error = import(&state, &editor, &usb, false, true, false, false).unwrap_err();
+        let error = import(&state, &editor, &usb, false, Some(&HashMap::new()), false, false).unwrap_err();
         assert!(error.message.contains("Could not recover an interrupted export"));
         assert!(error.message.contains("missing-track.wav"));
     }
