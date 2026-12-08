@@ -1323,6 +1323,17 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       membership.set(history, membersOf(history).filter((t) => !tracks.includes(t)));
       return bump();
     },
+    // The name only: the mock's tree has no dates or month folders to move to.
+    editHistorySession: (id, name) => {
+      const node = findNode(id);
+      const before = node?.name ?? "";
+      if (node) node.name = name;
+      return recordEdit({
+        label: "Edit History Session",
+        undo: () => { const target = findNode(id); if (target) target.name = before; },
+        redo: () => { const target = findNode(id); if (target) target.name = name; },
+      });
+    },
     // The mock's rows are addressed by index, so a removal only takes the
     // tracks out of every playlist; the collection keeps its count.
     removeFromCollection: async (tracks) => {
@@ -2519,6 +2530,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       deviceLibraries.delete(path);
       syncSelections.delete(path);
       await wait(undefined);
+    },
+    historySession: (id) => {
+      const node = findNode(id);
+      if (node?.kind !== "history") return Promise.reject(new Error("That history session is no longer in the library."));
+      return wait({ name: node.name, date: /\d{4}-\d{2}-\d{2}/.exec(node.name)?.[0] ?? "", refusal: null });
     },
     deviceSyncState: (path) => {
       if (!devices.some((d) => d.path === path)) {

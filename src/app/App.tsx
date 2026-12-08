@@ -26,7 +26,7 @@ import type { TrackSearchField } from "@/lib/search";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { droppedFilePaths, getBackend, subscribeNativeFileDrops } from "@/ipc/client";
 import type {
-  Backend, DeckId, DeckTick, Device, ImportReport, LibraryProblem, LibrarySummary, RowDto, SortColumn, TrackField, TreeNode, ViewSpec,
+  Backend, DeckId, DeckTick, Device, HistorySession, ImportReport, LibraryProblem, LibrarySummary, RowDto, SortColumn, TrackField, TreeNode, ViewSpec,
 } from "@/ipc/types";
 import { TREE_ROOT } from "@/ipc/types";
 import { TrackTable, type TrackDrag } from "@/views/browser/TrackTable";
@@ -96,6 +96,8 @@ import { EMPTY_FILTER, toSpecFilter, type FilterState } from "@/lib/trackFilter"
 import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
+import { historyVenues } from "@/lib/historyName";
+import { errorMessage } from "@/lib/errorMessage";
 import { useTooltip } from "@/store/usePreferences";
 import { useTranslation } from "@/i18n";
 import { nativeMenuLabels } from "@/lib/nativeMenu";
@@ -126,6 +128,7 @@ const LogView = lazy(() => import("@/views/log/LogView").then(m => ({ default: m
 const UpdateManager = lazy(() => import("@/views/update/UpdateManager").then(m => ({ default: m.UpdateManager })));
 const Preferences = lazy(() => import("@/views/settings/Preferences").then(m => ({ default: m.Preferences })));
 const SyncManager = lazy(() => import("@/views/sync/SyncManager").then(m => ({ default: m.SyncManager })));
+const EditHistorySessionDialog = lazy(() => import("@/components/EditHistorySessionDialog").then(m => ({ default: m.EditHistorySessionDialog })));
 const SmartPlaylistEditor = lazy(() => import("@/views/tree/SmartPlaylistEditor").then(m => ({ default: m.SmartPlaylistEditor })));
 const MissingFileManager = lazy(() => import("@/views/library/MissingFileManager").then(m => ({ default: m.MissingFileManager })));
 
@@ -1688,6 +1691,33 @@ function AppBody() {
       });
     },
     [tree],
+  );
+  /** Edit Session: the history session being edited, as it was read. */
+  const [historyEditor, setHistoryEditor] = useState<{ id: string; session: HistorySession } | null>(null);
+  const editHistorySession = useCallback(
+    (node: TreeNode) => {
+      void (async () => {
+        const backend = await getBackend();
+        try {
+          setHistoryEditor({ id: node.id, session: await backend.historySession(node.id) });
+        } catch (e) {
+          refuse(errorMessage(e));
+        }
+      })();
+    },
+    [refuse],
+  );
+  const saveHistorySession = useCallback(
+    (name: string, date: string) => {
+      const editing = historyEditor;
+      setHistoryEditor(null);
+      if (editing === null) return;
+      write(async (backend) => {
+        await backend.edits.editHistorySession(editing.id, name, date);
+        return `Saved ${name}.`;
+      });
+    },
+    [historyEditor, write],
   );
   const editSmartPlaylist = useCallback(
     (node: TreeNode) => {
@@ -3416,6 +3446,7 @@ function AppBody() {
           onCreateFolder={createFolderIn}
           onDeleteNode={deleteNode}
           onRenameNode={renameNode}
+          onEditHistory={editHistorySession}
           onMoveNode={readOnly ? undefined : moveNode}
           readOnly={readOnly}
           onExpand={expandNode}
@@ -3693,6 +3724,14 @@ function AppBody() {
       ) : null}
       {reportOpen ? <ReportBug onClose={() => setReportOpen(false)} /> : null}
       {logOpen ? <LogView onClose={() => setLogOpen(false)} /> : null}
+      {historyEditor ? (
+        <EditHistorySessionDialog
+          session={historyEditor.session}
+          venues={historyVenues(treeNodes)}
+          onSave={saveHistorySession}
+          onCancel={() => setHistoryEditor(null)}
+        />
+      ) : null}
       {smartEditor ? (
         <SmartPlaylistEditor
           title={smartEditor.mode === "create" ? "Create New Intelligent Playlist" : "Edit the Intelligent Playlist"}

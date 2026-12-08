@@ -106,3 +106,45 @@ describe("TreeView playlist context export", () => {
     expect(onExport).toHaveBeenCalledExactlyOnceWith(clicked, "/Volumes/DJ STICK");
   });
 });
+
+describe("TreeView history sessions", () => {
+  const year: TreeNode = { id: "h:2026", name: "2026", kind: "history", depth: 0, expanded: true };
+  const month: TreeNode = { id: "h:12", name: "December", kind: "history", depth: 1, expanded: false };
+  const session: TreeNode = { id: "h:1", name: "USB HISTORY 2026-12-06", kind: "history", depth: 2 };
+
+  function renderHistory(onEditHistory: (node: TreeNode) => void, readOnly = false) {
+    act(() => root.render(<TreeView
+      nodes={[year, { ...month, expanded: true }, session]}
+      selectedId={session.id}
+      onSelect={() => {}}
+      onEditHistory={onEditHistory}
+      readOnly={readOnly}
+    />));
+  }
+  const rowOf = (name: string) => [...host.querySelectorAll('[role="treeitem"]')].find(row => row.textContent?.includes(name));
+  const menuItems = () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+
+  it("opens Edit Session from a session's menu, a double click and F2", () => {
+    const onEdit = vi.fn();
+    renderHistory(onEdit);
+    act(() => { rowOf("USB HISTORY")?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+    const item = menuItems().find(entry => entry.textContent === "Edit Session…");
+    expect(item).toBeDefined();
+    act(() => item?.click());
+    act(() => { [...rowOf("USB HISTORY")!.querySelectorAll("span")].find(span => span.textContent === session.name)?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })); });
+    act(() => { rowOf("USB HISTORY")?.dispatchEvent(new KeyboardEvent("keydown", { key: "F2", bubbles: true })); });
+    expect(onEdit).toHaveBeenCalledTimes(3);
+    expect(onEdit).toHaveBeenCalledWith(session);
+  });
+
+  it("has no menu over a year or month, nor while rekordbox is running", () => {
+    const onEdit = vi.fn();
+    renderHistory(onEdit);
+    act(() => { rowOf("December")?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+    expect(menuItems()).toHaveLength(0);
+    renderHistory(onEdit, true);
+    act(() => { rowOf("USB HISTORY")?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+    expect(menuItems()).toHaveLength(0);
+    expect(onEdit).not.toHaveBeenCalled();
+  });
+});

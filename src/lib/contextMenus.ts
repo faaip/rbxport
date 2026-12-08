@@ -322,6 +322,18 @@ export function treeMenu(
   ];
 }
 
+/** What a history session's menu does. */
+export type HistoryAction = "editHistorySession";
+
+/**
+ * Right-clicking a history session: Edit Session, its day and the party,
+ * venue and note its name holds. rekordbox's own history menu is not
+ * transcribed here [ASSUME]; this is the app's.
+ */
+export function historyMenu(): readonly MenuRow<HistoryAction>[] {
+  return [{ label: "Edit Session…", action: "editHistorySession" }];
+}
+
 /** What the Devices tree's menus do over a stick's own playlists. */
 export type DeviceTreeAction = "deviceCreatePlaylist" | "deviceCreateFolder" | "deviceDelete" | "deviceImportPlaylist";
 
@@ -545,6 +557,7 @@ const WRITES: ReadonlySet<string> = new Set([
   "createFolder",
   "rename",
   "delete",
+  "editHistorySession",
   // A stick's own library: rekordbox holds a mounted stick's database open,
   // so these are refused alongside the library's own writes.
   "deviceCreatePlaylist",

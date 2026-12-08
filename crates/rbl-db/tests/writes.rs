@@ -3989,7 +3989,7 @@ fn usb_session<'a>(name: &'a str, tracks: &'a [String]) -> rbl_db::write::UsbHis
 }
 
 fn on_day(day: &str) -> rbl_db::write::UsbHistoryPlace<'_> {
-    rbl_db::write::UsbHistoryPlace::OnDay(day)
+    rbl_db::write::UsbHistoryPlace::OnDay { date: day, name: None }
 }
 
 /// No history row's update number is past the library's counter.
@@ -4064,11 +4064,8 @@ fn usb_history_imported_undated_moves_to_its_day() {
     use rbl_db::write::UsbHistoryState;
     let mut f = fixture();
     let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let top = insert_root_sessions(&f, &[("900001", "HISTORY 001 (USB a310e9)", "00000000-0000-4000-8000-e7c4a6a310e9"), ("900002", "HISTORY 002 (USB 9cb631)", "00000000-0000-4000-8000-b4987e9cb631")]);
     let c = f.conn();
-    let top: i64 = c.query_row("SELECT COALESCE(MAX(Seq),0) FROM djmdHistory WHERE ParentID='root' AND rb_local_deleted=0", [], |r| r.get(0)).unwrap();
-    for (id, seq, name, uuid) in [("900001", top + 1, "HISTORY 001 (USB a310e9)", "00000000-0000-4000-8000-e7c4a6a310e9"), ("900002", top + 2, "HISTORY 002 (USB 9cb631)", "00000000-0000-4000-8000-b4987e9cb631")] {
-        c.execute("INSERT INTO djmdHistory (ID, Seq, Name, Attribute, ParentID, DateCreated, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 'root', '2026-12-08 00:11:29', ?4, 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", rusqlite::params![id, seq, name, uuid]).unwrap();
-    }
     c.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES ('800001', '900001', ?1, 1, 'u1', 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", [&a]).unwrap();
     c.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES ('800002', '900002', ?1, 1, 'u2', 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", [&b]).unwrap();
     let ours = [a.clone(), b.clone()];
@@ -4090,6 +4087,232 @@ fn usb_history_imported_undated_moves_to_its_day() {
     f.conn().execute("UPDATE djmdHistory SET ParentID = (SELECT ParentID FROM djmdHistory WHERE ID='900001') WHERE ID='900002'", []).unwrap();
     let theirs = [b.clone()];
     assert_eq!(state(&f, &usb_session("HISTORY 002", &theirs)), UsbHistoryState::Undated { new_plays: 0 });
+}
+
+/// Sessions at the top of History, after what is there, as `(ID, Name,
+/// UUID)`. Returns the highest `Seq` before them.
+fn insert_root_sessions(f: &Fixture, rows: &[(&str, &str, &str)]) -> i64 {
+    let c = f.conn();
+    let top: i64 = c.query_row("SELECT COALESCE(MAX(Seq),0) FROM djmdHistory WHERE ParentID='root' AND rb_local_deleted=0", [], |r| r.get(0)).unwrap();
+    for (n, (id, name, uuid)) in (1..).zip(rows) {
+        c.execute("INSERT INTO djmdHistory (ID, Seq, Name, Attribute, ParentID, DateCreated, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 'root', '2026-12-08 00:11:29', ?4, 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", rusqlite::params![id, top + n, name, uuid]).unwrap();
+    }
+    top
+}
+
+/// A session's parent, `Seq`, name and `DateCreated`.
+fn session_row(f: &Fixture, id: &str) -> (String, i64, String, String) {
+    f.conn().query_row("SELECT ParentID, Seq, Name, DateCreated FROM djmdHistory WHERE ID=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+}
+
+/// The year and month folder names a node sits in.
+fn session_month(f: &Fixture, id: &str) -> (String, String) {
+    f.conn().query_row("SELECT y.Name, m.Name FROM djmdHistory h JOIN djmdHistory m ON m.ID=h.ParentID JOIN djmdHistory y ON y.ID=m.ParentID WHERE h.ID=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+}
+
+fn usb_session_id(f: &Fixture, name: &str) -> String {
+    f.one("SELECT ID FROM djmdHistory WHERE Name=?1 AND rb_local_deleted=0", &[&name])
+}
+
+/// The import names a session what the user gave it; two sessions of one gig
+/// given one name are told apart by rekordbox's ` (n)`, and only an exact
+/// match counts: a party another's name starts with keeps its name.
+#[test]
+fn usb_history_is_named_at_import() {
+    use rbl_db::write::UsbHistoryPlace;
+    let mut f = fixture();
+    let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let (first, second, third) = ([a.clone()], [b.clone()], [a.clone(), a.clone()]);
+    let gig = |name| UsbHistoryPlace::OnDay { date: "2026-12-06", name: Some(name) };
+    f.writer.import_usb_history(&usb_session("HISTORY 001", &first), gig("2026-12-06 Klubnacht @ Tresor · b2b with Selma")).unwrap();
+    f.writer.import_usb_history(&usb_session("HISTORY 002", &second), gig("2026-12-06 Klubnacht")).unwrap();
+    assert!(f.writer.import_usb_history(&usb_session("HISTORY 003", &third), gig("  ")).is_err(), "no name");
+    f.writer.import_usb_history(&usb_session("HISTORY 003", &third), gig(" 2026-12-06 Klubnacht ")).unwrap();
+    for name in ["2026-12-06 Klubnacht @ Tresor · b2b with Selma", "2026-12-06 Klubnacht", "2026-12-06 Klubnacht (1)"] {
+        let id = usb_session_id(&f, name);
+        assert_eq!(session_month(&f, &id), ("2026".into(), "12".into()), "{name}");
+    }
+    assert_counter_covers_history(&f);
+}
+
+/// Edit Session renames a session and files it on another day: a day in
+/// another month moves it to the end of that month (folders made), closing
+/// the gap where it was; the same month keeps its place and its time of
+/// day. Its UUID stays, so the stick's next import still finds it. Undo and
+/// Redo step it back and forth to the same place.
+#[test]
+fn history_session_is_renamed_and_redated_with_undo() {
+    use rbl_db::write::{UsbHistoryImport, UsbHistoryPlace, UsbHistoryState};
+    let mut f = fixture();
+    let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let (one, two, three) = ([a.clone()], [b.clone()], [a.clone(), b.clone()]);
+    let (s1, s2, s3) = (usb_session("HISTORY 001", &one), rbl_db::write::UsbHistory { key: "d4e5f6", ..usb_session("HISTORY 002", &two) }, rbl_db::write::UsbHistory { key: "0a0b0c", ..usb_session("HISTORY 003", &three) });
+    for session in [&s1, &s2, &s3] {
+        f.writer.import_usb_history(session, on_day("2026-11-28")).unwrap();
+    }
+    let ids = ["USB HISTORY 2026-11-28", "USB HISTORY 2026-11-28 (1)", "USB HISTORY 2026-11-28 (2)"].map(|name| usb_session_id(&f, name));
+    let november = session_row(&f, &ids[0]).0;
+    let uuid: String = f.one("SELECT UUID FROM djmdHistory WHERE ID=?1", &[&ids[0]]);
+    f.conn().execute("UPDATE djmdHistory SET DateCreated='2026-11-28 23:15:02' WHERE ID=?1", [&ids[0]]).unwrap();
+
+    // Same month: renamed and re-dated in place, the time of day kept.
+    let (_, edit) = f.writer.edit_history_session_with_undo(&ids[0], " 2026-11-27 Klubnacht @ Tresor ", "2026-11-27").unwrap();
+    assert!(!edit.is_empty());
+    assert_eq!(session_row(&f, &ids[0]), (november.clone(), 1, "2026-11-27 Klubnacht @ Tresor".into(), "2026-11-27 23:15:02".into()));
+    assert_counter_covers_history(&f);
+    f.writer.undo_history_session_edit(&edit).unwrap();
+    assert_eq!(session_row(&f, &ids[0]), (november.clone(), 1, "USB HISTORY 2026-11-28".into(), "2026-11-28 23:15:02".into()));
+
+    // Another year: moved to a new month folder, the gap closed.
+    let (_, edit) = f.writer.edit_history_session_with_undo(&ids[0], "2025-01-03 Klubnacht", "2025-01-03").unwrap();
+    let (parent, seq, name, date) = session_row(&f, &ids[0]);
+    assert_ne!(parent, november);
+    assert_eq!((seq, name.as_str(), date.as_str()), (1, "2025-01-03 Klubnacht", "2025-01-03 23:15:02"));
+    assert_eq!(session_month(&f, &ids[0]), ("2025".into(), "1".into()));
+    assert_eq!((session_row(&f, &ids[1]).1, session_row(&f, &ids[2]).1), (1, 2), "November closes the gap");
+    assert_eq!(f.one::<String>("SELECT UUID FROM djmdHistory WHERE ID=?1", &[&ids[0]]), uuid);
+    assert_counter_covers_history(&f);
+    // Still the stick's session: its next play continues it.
+    let more = [a.clone(), b.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &more)), UsbHistoryState::Imported { new_plays: 1, name: "2025-01-03 Klubnacht".into(), held: 1 });
+    assert_eq!(f.writer.import_usb_history(&usb_session("HISTORY 001", &more), UsbHistoryPlace::Continue).unwrap(), UsbHistoryImport { plays: 1, filed: false });
+    f.conn().execute("UPDATE djmdSongHistory SET rb_local_deleted=1 WHERE HistoryID=?1 AND TrackNo=2", [&ids[0]]).unwrap();
+
+    // Undo puts it back first in November, its siblings after it; Redo
+    // takes it back to January.
+    f.writer.undo_history_session_edit(&edit).unwrap();
+    assert_eq!(session_row(&f, &ids[0]), (november.clone(), 1, "USB HISTORY 2026-11-28".into(), "2026-11-28 23:15:02".into()));
+    assert_eq!((session_row(&f, &ids[1]).1, session_row(&f, &ids[2]).1), (2, 3));
+    f.writer.redo_history_session_edit(&edit).unwrap();
+    assert_eq!(session_row(&f, &ids[0]).2, "2025-01-03 Klubnacht");
+    assert_eq!(session_month(&f, &ids[0]), ("2025".into(), "1".into()));
+    assert_counter_covers_history(&f);
+
+    // Changed since: Undo refuses rather than overwrite.
+    f.conn().execute("UPDATE djmdHistory SET Name='Renamed in rekordbox' WHERE ID=?1", [&ids[0]]).unwrap();
+    assert!(matches!(f.writer.undo_history_session_edit(&edit), Err(rbl_db::DbError::Conflict(_))));
+    // The month it would go back to is gone: refused too.
+    f.conn().execute("UPDATE djmdHistory SET Name='2025-01-03 Klubnacht' WHERE ID=?1", [&ids[0]]).unwrap();
+    f.conn().execute("UPDATE djmdHistory SET rb_local_deleted=1 WHERE ID=?1", [&november]).unwrap();
+    assert!(matches!(f.writer.undo_history_session_edit(&edit), Err(rbl_db::DbError::Conflict(_))));
+}
+
+/// A name another history node has gets ` (n)`; its own name does not.
+/// Nothing changed writes nothing. No name, no date, a folder or no session
+/// at all is refused.
+#[test]
+fn history_session_edit_names_and_refusals() {
+    let mut f = fixture();
+    let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let (one, two) = ([a.clone()], [b.clone()]);
+    f.writer.import_usb_history(&usb_session("HISTORY 001", &one), on_day("2026-12-06")).unwrap();
+    f.writer.import_usb_history(&rbl_db::write::UsbHistory { key: "d4e5f6", ..usb_session("HISTORY 002", &two) }, on_day("2026-12-06")).unwrap();
+    let first = usb_session_id(&f, "USB HISTORY 2026-12-06");
+    let second = usb_session_id(&f, "USB HISTORY 2026-12-06 (1)");
+    f.writer.edit_history_session_with_undo(&first, "2026-12-06 Klubnacht @ Tresor", "2026-12-06").unwrap();
+    f.writer.edit_history_session_with_undo(&second, "2026-12-06 Klubnacht @ Tresor", "2026-12-06").unwrap();
+    assert_eq!(session_row(&f, &second).2, "2026-12-06 Klubnacht @ Tresor (1)");
+    let usn: i64 = f.one("SELECT rb_local_usn FROM djmdHistory WHERE ID=?1", &[&second]);
+    let (_, edit) = f.writer.edit_history_session_with_undo(&second, "2026-12-06 Klubnacht @ Tresor (1)", "2026-12-06").unwrap();
+    assert!(edit.is_empty(), "its own name, the same day");
+    assert_eq!(f.one::<i64>("SELECT rb_local_usn FROM djmdHistory WHERE ID=?1", &[&second]), usn, "nothing written");
+    let session = rbl_db::write::history_session(f.conn(), &first).unwrap().unwrap();
+    assert_eq!((session.name.as_str(), session.date.as_str(), session.refusal), ("2026-12-06 Klubnacht @ Tresor", "2026-12-06", None));
+    let month = session_row(&f, &first).0;
+    assert!(f.writer.edit_history_session_with_undo(&first, "  ", "2026-12-06").is_err(), "no name");
+    assert!(f.writer.edit_history_session_with_undo(&first, "x", "2026-13-01").is_err(), "no date");
+    assert!(f.writer.edit_history_session_with_undo(&month, "x", "2026-12-01").is_err(), "a folder");
+    assert!(rbl_db::write::history_session(f.conn(), &month).unwrap().is_none());
+    assert!(f.writer.edit_history_session_with_undo("999999", "x", "2026-12-01").is_err(), "no session");
+}
+
+/// A new name, or a day in the same month, leaves a session where the user
+/// filed it: at the top of History, or in a folder of their own. A day in
+/// another month files it in that month.
+#[test]
+fn history_session_edit_keeps_a_session_where_the_user_filed_it() {
+    let mut f = fixture();
+    let top = insert_root_sessions(&f, &[("900001", "Warm-up", "9b0e7e2c-55aa-4f2b-a2c1-1a2b3c4d5e6f"), ("900002", "After", "9b0e7e2c-55aa-4f2b-a2c1-1a2b3c4d5e70")]);
+    f.writer.edit_history_session_with_undo("900001", "2026-12-08 Warm-up @ Tresor", "2026-12-08").unwrap();
+    f.writer.edit_history_session_with_undo("900001", "2026-12-08 Warm-up @ Tresor", "2026-12-01").unwrap();
+    assert_eq!(session_row(&f, "900001"), ("root".into(), top + 1, "2026-12-08 Warm-up @ Tresor".into(), "2026-12-01 00:11:29".into()));
+    // A folder of the user's own, `Gigs`, at the top.
+    f.conn().execute("INSERT INTO djmdHistory (ID, Seq, Name, Attribute, ParentID, DateCreated, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES ('900010', ?1, 'Gigs', 1, 'root', '2026-12-08 00:11:29', 'f0f0f0f0-55aa-4f2b-a2c1-1a2b3c4d5e6f', 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", [top + 3]).unwrap();
+    f.conn().execute("UPDATE djmdHistory SET ParentID='900010', Seq=1 WHERE ID='900002'", []).unwrap();
+    f.writer.edit_history_session_with_undo("900002", "2026-12-08 After", "2026-12-08").unwrap();
+    assert_eq!(session_row(&f, "900002").0, "900010");
+    let (_, edit) = f.writer.edit_history_session_with_undo("900001", "2026-12-08 Warm-up @ Tresor", "2026-11-30").unwrap();
+    assert_eq!(session_month(&f, "900001"), ("2026".into(), "11".into()));
+    assert_eq!(f.one::<i64>("SELECT Seq FROM djmdHistory WHERE ID='900010'", &[]), top + 2, "the top closes the gap");
+    // Back where it was, before the folder.
+    f.writer.undo_history_session_edit(&edit).unwrap();
+    assert_eq!(session_row(&f, "900001").0, "root");
+    assert_eq!((session_row(&f, "900001").1, f.one::<i64>("SELECT Seq FROM djmdHistory WHERE ID='900010'", &[])), (top + 1, top + 3));
+    assert_counter_covers_history(&f);
+}
+
+/// The ` (n)` that tells two sessions of one name apart stays when the window
+/// sends the name without it; a Redo refuses a session changed since; and an
+/// Undo into a month whose sessions went meanwhile takes the end, leaving no
+/// gap.
+#[test]
+fn history_session_edit_suffix_redo_conflict_and_no_gap() {
+    use rbl_db::write::UsbHistory;
+    let mut f = fixture();
+    let (a, b, c) = (track_id(0).to_string(), track_id(1).to_string(), track_id(2).to_string());
+    let (one, two, three) = ([a.clone()], [b.clone()], [c.clone()]);
+    for (name, tracks, key) in [("HISTORY 001", &one, "a1b2c3"), ("HISTORY 002", &two, "d4e5f6"), ("HISTORY 003", &three, "0a0b0c")] {
+        f.writer.import_usb_history(&UsbHistory { name, key, tracks }, on_day("2026-11-28")).unwrap();
+    }
+    let ids = ["USB HISTORY 2026-11-28", "USB HISTORY 2026-11-28 (1)", "USB HISTORY 2026-11-28 (2)"].map(|name| usb_session_id(&f, name));
+    let (_, edit) = f.writer.edit_history_session_with_undo(&ids[1], "USB HISTORY 2026-11-28", "2026-11-27").unwrap();
+    assert_eq!(session_row(&f, &ids[1]).2, "USB HISTORY 2026-11-28 (1)", "its own number kept");
+    assert!(!edit.is_empty());
+
+    // The last of November moves to December; the others go meanwhile.
+    let (_, edit) = f.writer.edit_history_session_with_undo(&ids[2], "2026-12-01 Late", "2026-12-01").unwrap();
+    f.conn().execute("UPDATE djmdHistory SET rb_local_deleted=1 WHERE ID IN (?1, ?2)", [&ids[0], &ids[1]]).unwrap();
+    f.writer.undo_history_session_edit(&edit).unwrap();
+    assert_eq!(session_row(&f, &ids[2]).1, 1, "the end of what is there, not Seq 3");
+    f.conn().execute("UPDATE djmdHistory SET Name='Renamed in rekordbox' WHERE ID=?1", [&ids[2]]).unwrap();
+    assert!(matches!(f.writer.redo_history_session_edit(&edit), Err(rbl_db::DbError::Conflict(_))));
+}
+
+/// An undated session given a name at import is moved to its day under it.
+#[test]
+fn usb_history_imported_undated_moves_to_its_day_under_its_name() {
+    let mut f = fixture();
+    let a = track_id(0).to_string();
+    insert_root_sessions(&f, &[("900001", "HISTORY 001 (USB a310e9)", "00000000-0000-4000-8000-e7c4a6a310e9")]);
+    f.conn().execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES ('800001', '900001', ?1, 1, 'u1', 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", [&a]).unwrap();
+    let ours = [a.clone()];
+    let place = rbl_db::write::UsbHistoryPlace::OnDay { date: "2026-12-06", name: Some("2026-12-06 Klubnacht @ Tresor") };
+    f.writer.import_usb_history(&usb_session("HISTORY 001", &ours), place).unwrap();
+    assert_eq!(session_row(&f, "900001").2, "2026-12-06 Klubnacht @ Tresor");
+    assert_eq!(session_month(&f, "900001"), ("2026".into(), "12".into()));
+    assert!(rbl_db::write::history_session(f.conn(), "900001").unwrap().unwrap().refusal.is_none(), "dated now, so it can be edited");
+    assert_counter_covers_history(&f);
+}
+
+/// A session found again by its name is not renamed: one imported before
+/// sessions were dated, and today's, which plays are still added to.
+#[test]
+fn history_session_edit_refuses_what_is_found_by_its_name() {
+    let mut f = fixture();
+    let today = format!("HISTORY {}", &rbl_core::time::local_stamp()[..10]);
+    // Any USB session with "(USB" in its name, as the import may take it
+    // for one.
+    insert_root_sessions(&f, &[("900001", "HISTORY 001 (USB a310e9)", "00000000-0000-4000-8000-e7c4a6a310e9"), ("900002", &today, "9b0e7e2c-55aa-4f2b-a2c1-1a2b3c4d5e6f"), ("900003", "HISTORY 004 (USB a1b2c3) warm-up", "00000000-0000-4000-8000-a1b2c3d4e5f6"), ("900004", "Warm-up", "00000000-0000-4000-8000-0a0b0c0d0e0f")]);
+    // Nor is a session given a name it would be found by: today's or a later
+    // day's, or one the import would take for an undated one.
+    for name in [today.as_str(), "HISTORY 2999-01-01", "Warm-up (USB stick)"] {
+        assert!(matches!(f.writer.edit_history_session_with_undo("900004", name, "2026-12-06"), Err(rbl_db::DbError::WriteRefused(_))), "{name}");
+    }
+    f.writer.edit_history_session_with_undo("900004", "HISTORY 2020-01-01", "2020-01-01").unwrap();
+    for id in ["900001", "900002", "900003"] {
+        assert!(rbl_db::write::history_session(f.conn(), id).unwrap().unwrap().refusal.is_some(), "{id}");
+        assert!(matches!(f.writer.edit_history_session_with_undo(id, "2026-12-06 Klubnacht", "2026-12-06"), Err(rbl_db::DbError::WriteRefused(_))), "{id}");
+    }
 }
 
 #[test]

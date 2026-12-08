@@ -141,6 +141,9 @@ pub(crate) enum LibraryEdit {
     /// One Remove from Tag List, Clear Tag List or Remove from History
     /// (#508): the rows taken off the list and its order before and after.
     ListRemoval(rbl_db::write::ListRemoval),
+    /// One Edit Session: a history session's name and day, and its place
+    /// when the day is in another month.
+    HistorySession(rbl_db::write::HistorySessionEdit),
 }
 
 impl LibraryEdit {
@@ -165,6 +168,7 @@ impl LibraryEdit {
             Self::PlaylistEdit(edit) => edit.is_empty(),
             Self::Relocate(edit) => edit.is_empty(),
             Self::ListRemoval(edit) => edit.is_empty(),
+            Self::HistorySession(edit) => edit.is_empty(),
         }
     }
 }

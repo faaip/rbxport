@@ -703,6 +703,8 @@ pub fn run() {
             commands::played_tracks,
             commands::reset_played_tracks,
             commands::remove_from_history,
+            commands::history_session,
+            commands::edit_history_session,
             commands::remove_from_collection,
             commands::reorder_playlist,
             commands::set_track_rating,
