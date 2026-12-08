@@ -33,7 +33,7 @@ impl Fixture {
         Self { _dir: dir, usb, state, tracks, sync }
     }
     fn import(&self) -> Result<ImportReport, crate::AppError> {
-        import(&self.state, &GridEditor::at(self.state.backup_dir()), &self.usb, false, false, false, true)
+        import(&self.state, &GridEditor::at(self.state.backup_dir()), &self.usb, false, None, false, true)
     }
     fn one(&self, sql: &str) {
         let db = rusqlite::Connection::open(self.usb.join("PIONEER/rekordbox/exportLibrary.db")).unwrap();

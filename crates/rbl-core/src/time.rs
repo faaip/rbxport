@@ -62,6 +62,13 @@ pub fn local_date() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
+/// Whether `text` is a calendar day written `YYYY-MM-DD`, the form
+/// [`local_date`] gives.
+#[must_use]
+pub fn is_date(text: &str) -> bool {
+    text.len() == 10 && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
+}
+
 /// The moment now where the machine is, `YYYY-MM-DD HH:MM:SS`, which is how
 /// `djmdHistory.DateCreated` reads: local time, no offset, no milliseconds
 /// (transcribed from the reference library into the fixture).

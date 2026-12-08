@@ -23,7 +23,7 @@ import { ArrowLeft, ArrowRight, LoaderCircle, Search, Settings2, X } from "lucid
 
 import { EjectIcon, FolderIcon, ListIcon, SmartListIcon } from "@/components/icons";
 import { getBackend } from "@/ipc/client";
-import type { Device, DeviceSyncState, ExportReport, FormatLayout, ItunesLibrary, MissingExportFile, SyncDeviceReport, SyncEstimate, TreeNode } from "@/ipc/types";
+import type { Device, DeviceSyncState, ExportReport, FormatLayout, ItunesLibrary, MissingExportFile, SyncDeviceReport, SyncEstimate, TreeNode, HistoryNeedsDate } from "@/ipc/types";
 import { formatSpace } from "@/lib/devices";
 import { errorMessage } from "@/lib/errorMessage";
 import { detectPlatform } from "@/lib/shortcuts";
@@ -35,6 +35,7 @@ import { useExportProgress } from "@/store/useExportProgress";
 import { canStopExport, isExportActive } from "@/lib/exportProgress";
 import { ExportProgressDetails } from "@/components/ExportProgressDetails";
 import { FormatDeviceDialog } from "./FormatDeviceDialog";
+import { HistoryDatesDialog } from "./HistoryDatesDialog";
 import { MissingFilesDialog } from "./MissingFilesDialog";
 import { useTranslation } from "@/i18n";
 import styles from "./SyncManager.module.css";
@@ -178,6 +179,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   const [itunesLoading, setItunesLoading] = useState(showItunes);
   const [itunesError, setItunesError] = useState("");
   const [ejectingPath, setEjectingPath] = useState<string | null>(null);
+  const [datesPrompt, setDatesPrompt] = useState<{ device: string; sessions: HistoryNeedsDate[]; resolve: (dates: Record<string, string> | null) => void } | null>(null);
   const [missingPrompt, setMissingPrompt] = useState<{ files: MissingExportFile[]; resolve: (proceed: boolean) => void } | null>(null);
   const [formatTarget, setFormatTarget] = useState<Device | null>(null);
   const busy = operation !== null || [...exportJobs.values()].some(isExportActive);
@@ -808,7 +810,27 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
           for (const { kind, noun } of IMPORT_KINDS.filter(({ kind }) => kinds.includes(kind))) {
             setStatus([t("Waiting for USB activity to finish, then importing {kind} from {device}…", { kind: t(noun), device: device.name })]);
             try {
-              const result = await backend.importUsb(device.path, kind === "cues", kind === "history", kind === "settings", kind === "ratings");
+              let result = await backend.importUsb(device.path, kind === "cues", kind === "history", kind === "settings", kind === "ratings");
+              // A player without a clock keeps no date: the sessions that
+              // need the user to say where they go stay on the stick until then.
+              const undated = result.historyNeedsDate ?? [];
+              if (undated.length > 0) {
+                const places = await new Promise<Record<string, string> | null>(resolve => setDatesPrompt({ device: `${device.name} (${device.path})`, sessions: undated, resolve }));
+                setDatesPrompt(null);
+                if (!places) {
+                  // The first pass writes nothing that needs a place.
+                  results.push(t("{device}: play history was not imported.", { device: device.name }));
+                  results.push(...(result.warnings ?? []).map(warning => `${device.name}: ${warning}`));
+                  continue;
+                }
+                // The second pass reads the stick again and says it all again.
+                const placed = await backend.importUsb(device.path, false, true, false, false, places);
+                result = { ...placed, histories: result.histories + placed.histories, historiesFiled: (result.historiesFiled ?? 0) + (placed.historiesFiled ?? 0) };
+              }
+              const filed = kind === "history" ? result.historiesFiled ?? 0 : 0;
+              if (filed > 0) results.push(filed === 1
+                ? t("{device}: filed 1 play-history session under the day it was played.", { device: device.name })
+                : t("{device}: filed {count} play-history sessions under the day they were played.", { device: device.name, count: filed }));
               if (kind === "cues") results.push(cuesResult(device.name, result));
               else if (kind === "history") results.push(result.histories === 1
                 ? t("{device}: imported {count} play-history entry.", { device: device.name, count: result.histories })
@@ -1219,6 +1241,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
   );
 
   const dialogs = <>
+    {datesPrompt ? <HistoryDatesDialog device={datesPrompt.device} sessions={datesPrompt.sessions} onChoose={datesPrompt.resolve} /> : null}
     {missingPrompt ? <MissingFilesDialog files={missingPrompt.files} onChoose={missingPrompt.resolve} /> : null}
     {formatTarget ? <FormatDeviceDialog
       device={formatTarget}

@@ -128,3 +128,9 @@ export function statusBarListText(
   if (state.picked) return state.selected >= 2 ? `${t("Selected")}: ${state.selected} ${t("Tracks")}` : "";
   return state.totals ? formatListTotals(state.totals, t, locale) : "";
 }
+
+/** The day of `now` as `yyyy-mm-dd`, in local time. */
+export function localDay(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}

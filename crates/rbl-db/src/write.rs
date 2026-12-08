@@ -4760,36 +4760,66 @@ impl Writer {
         Ok(Changed { rows, usn })
     }
 
-    /// Imports a USB session once, preserving order and repeated plays.
-    pub fn import_usb_history(&mut self, name: &str, source_uuid: &str, tracks: &[String]) -> Result<usize> {
+    /// Imports a play history session from a USB stick where `place` says.
+    ///
+    /// A player without a clock keeps no date, so a session is filed on the
+    /// day the user gives it ([`UsbHistoryPlace::OnDay`]) as
+    /// `USB HISTORY YYYY-MM-DD` in that day's year and month folders, as
+    /// rekordbox files its own; one imported before sessions were dated is
+    /// moved there, gaining its new plays. A session the library already has
+    /// gains its new plays only when the user says it continues
+    /// ([`UsbHistoryPlace::Continue`]): played on, or another session that
+    /// opened the same way, only the user knows. Refuses `Continue` for a
+    /// session the library doesn't have dated.
+    pub fn import_usb_history(&mut self, session: &UsbHistory<'_>, place: UsbHistoryPlace<'_>) -> Result<UsbHistoryImport> {
         self.prepare()?;
-        let candidate = self.unused_id("djmdHistory")?;
+        if let UsbHistoryPlace::OnDay(date) = place {
+            if !time::is_date(date) { return Err(DbError::WriteRefused(format!("{date} is not a date"))); }
+        }
+        let ids = [self.unused_id("djmdHistory")?, self.unused_id("djmdHistory")?, self.unused_id("djmdHistory")?];
+        let random = self.rng.uuid4();
+        let node_uuids = [self.rng.uuid4(), self.rng.uuid4(), format!("{USB_HISTORY_UUID}{}{}", session.key, random.get(random.len() - 6..).unwrap_or_default())];
+        let play_ids: Vec<_> = session.tracks.iter().map(|_| (self.rng.uuid4(), self.rng.uuid4())).collect();
         let stamp = time::now();
-        let created = time::local_stamp();
-        let ids: Vec<_> = tracks.iter().map(|_| (self.rng.uuid4(), self.rng.uuid4())).collect();
         let tx = self.library.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = tx.query_row("SELECT ID FROM djmdHistory WHERE UUID=?1 AND rb_local_deleted=0", [source_uuid], |r| r.get(0)).optional()?;
-        let session = match existing {
-            Some(id) => id,
-            None => history_node(&tx, name, ROOT, 0, &candidate, source_uuid, &created, &stamp)?,
+        let found = find_usb_history(&tx, session)?;
+        let (history, had, filed) = match (found, place) {
+            (Some(UsbHistoryRow { id, dated: true, plays, .. }), UsbHistoryPlace::Continue) => (id, plays, false),
+            (_, UsbHistoryPlace::Continue) => return Err(DbError::WriteRefused(format!("History '{}' has no imported session to continue.", session.name))),
+            (Some(UsbHistoryRow { id, dated: false, plays, .. }), UsbHistoryPlace::OnDay(date)) => {
+                // Imported before sessions were dated: out of where it sits,
+                // closing the gap, and into its day's month as a new one is.
+                let created = format!("{date} 00:00:00");
+                let month = month_folder(&tx, [&ids[0], &ids[1]], [&node_uuids[0], &node_uuids[1]], &created, &stamp)?;
+                let name = unused_history_name(&tx, &format!("USB HISTORY {date}"))?;
+                let (parent, seq): (String, i64) = tx.query_row("SELECT ParentID, COALESCE(Seq, 0) FROM djmdHistory WHERE ID = ?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let next = next_history_seq(&tx, &month)?;
+                let usn = next_history_usn(&tx)?;
+                tx.execute("UPDATE djmdHistory SET Seq = Seq - 1, rb_local_usn = ?3, updated_at = ?4 WHERE ParentID = ?1 AND Seq > ?2 AND rb_local_deleted = 0", params![parent, seq, usn, stamp])?;
+                // Its UUID takes the key a dated session is found by.
+                tx.execute("UPDATE djmdHistory SET ParentID = ?2, Seq = ?3, Name = ?4, DateCreated = ?5, UUID = ?6, rb_local_usn = ?7, updated_at = ?8 WHERE ID = ?1", params![id, month, next, name, created, node_uuids[2], usn, stamp])?;
+                (id, plays, true)
+            }
+            // A session of its own, all its plays, even beside one it opens
+            // like: the user said so.
+            (_, UsbHistoryPlace::OnDay(date)) => {
+                let created = format!("{date} 00:00:00");
+                let ids = [ids[0].as_str(), ids[1].as_str(), ids[2].as_str()];
+                let uuids = [node_uuids[0].as_str(), node_uuids[1].as_str(), node_uuids[2].as_str()];
+                (new_session(&tx, "USB HISTORY", &created, ids, uuids, &stamp)?, 0, true)
+            }
         };
-        let previous: i64 = tx.query_row("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", [&session], |r| r.get(0))?;
-        let previous_tracks: Vec<String> = tx.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0 ORDER BY TrackNo")?
-            .query_map([&session], |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
-        if !tracks.starts_with(&previous_tracks) {
-            return Err(DbError::WriteRefused("This USB history changed since its last import; it was left unchanged.".into()));
-        }
-        if previous_tracks.len() == tracks.len() { return Ok(0); }
-        let mut count = 0;
-        let usn = next_usn(&tx)?;
-        for (index, (content, (id, uuid))) in tracks.iter().zip(ids).enumerate().skip(usize::try_from(previous.max(0)).map_err(|_| DbError::WriteRefused("history length exceeds this platform".into()))?) {
+        let mut usn = next_history_usn(&tx)?;
+        let mut plays = 0;
+        for (index, (content, (id, uuid))) in session.tracks.iter().zip(play_ids).enumerate().skip(had) {
             if !content_exists(&tx, content)? { return Err(DbError::WriteRefused("USB history contains an unknown track".into())); }
-            tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, session, content, i64::try_from(index + 1).map_err(|_| DbError::WriteRefused("history length exceeds database capacity".into()))?, uuid, usn, stamp])?;
-            count += 1;
+            tx.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,0,0,0,0,?6,?7,?7)", params![id, history, content, i64::try_from(index + 1).unwrap_or(i64::MAX), uuid, usn, stamp])?;
+            usn += 1;
+            plays += 1;
         }
-        set_counter(&tx, usn)?;
+        set_counter(&tx, usn - 1)?;
         tx.commit()?;
-        Ok(count)
+        Ok(UsbHistoryImport { plays, filed })
     }
 
     // --------------------------------------------------------------- history
@@ -4849,23 +4879,14 @@ impl Writer {
         let node_uuids = [self.rng.uuid4(), self.rng.uuid4(), self.rng.uuid4()];
         let stamp = time::now();
         let created = time::local_stamp();
-        let base = format!("LINK HISTORY {}", created.get(..10).unwrap_or_default());
 
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let names: Vec<String> = tx
-            .prepare("SELECT Name FROM djmdHistory WHERE rb_local_deleted = 0")?
-            .query_map([], |r| r.get::<_, Option<String>>(0))?
-            .filter_map(std::result::Result::transpose)
-            .collect::<rusqlite::Result<_>>()?;
-        let name = match name_suffix(&base, &names) {
-            0 => base,
-            n => format!("{base} ({n})"),
-        };
-        let month_id = month_folder(&tx, [&candidates[0], &candidates[1]], [&node_uuids[0], &node_uuids[1]], &created, &stamp)?;
-        let session_id = history_node(&tx, &name, &month_id, 0, &candidates[2], &node_uuids[2], &created, &stamp)?;
+        let ids = [candidates[0].as_str(), candidates[1].as_str(), candidates[2].as_str()];
+        let uuids = [node_uuids[0].as_str(), node_uuids[1].as_str(), node_uuids[2].as_str()];
+        let session_id = new_session(&tx, "LINK HISTORY", &created, ids, uuids, &stamp)?;
         // The highest update number the rows above took.
-        set_counter(&tx, next_usn(&tx)? - 1)?;
+        set_counter(&tx, next_history_usn(&tx)? - 1)?;
         tx.commit()?;
         Ok(session_id)
     }
@@ -6776,11 +6797,7 @@ fn history_node(
     if let Some(found) = existing {
         return Ok(found);
     }
-    let seq: i64 = conn.query_row(
-        "SELECT COALESCE(MAX(Seq), 0) + 1 FROM djmdHistory WHERE ParentID = ?1 AND rb_local_deleted = 0",
-        params![parent],
-        |r| r.get(0),
-    )?;
+    let seq = next_history_seq(conn, parent)?;
     let usn = next_usn(conn)?;
     conn.execute(
         "INSERT INTO djmdHistory
@@ -6793,7 +6810,7 @@ fn history_node(
     Ok(id.to_owned())
 }
 
-/// Today's month folder in the history tree — named by the month's number,
+/// The month folder of `created` in the history tree — named by the month's number,
 /// inside a year folder named by the year — made when missing. `created` is
 /// the local `YYYY-MM-DD HH:MM:SS` the new rows are dated with, and the
 /// day the folders are for.
@@ -6831,6 +6848,147 @@ fn append_play(conn: &Connection, session: &str, content: &str, ids: &[String; 2
     )?;
     set_counter(conn, usn)?;
     Ok(Changed { rows, usn })
+}
+
+/// A play history session on a USB stick, for [`Writer::import_usb_history`].
+#[derive(Debug, Clone, Copy)]
+pub struct UsbHistory<'a> {
+    /// The player's name for it, such as `HISTORY 001`.
+    pub name: &'a str,
+    /// Six hex digits from `name`, which the session's `UUID` carries, so a
+    /// later import finds the sessions it could be.
+    pub key: &'a str,
+    /// The library's track ids, in play order, repeats kept.
+    pub tracks: &'a [String],
+}
+
+/// Where a USB history session stands in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UsbHistoryState {
+    /// Not imported: it needs the day it was played.
+    New,
+    /// Imported before sessions were dated: it needs its day, then moves.
+    Undated { new_plays: usize },
+    /// The library's session `name` holds its plays, or its first ones: with
+    /// `new_plays` after them, it continues that session or is another one
+    /// that opened the same way, which only the user can say. `held` is that
+    /// session's plays: more than the stick's when the stick has only its
+    /// start.
+    Imported { new_plays: usize, name: String, held: usize },
+}
+
+/// Where [`Writer::import_usb_history`] puts a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbHistoryPlace<'a> {
+    /// The new plays on the end of the session the library has.
+    Continue,
+    /// Filed on this day, `YYYY-MM-DD`: a new session, or one imported
+    /// before sessions were dated moved there.
+    OnDay(&'a str),
+}
+
+/// What an import of a USB session did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsbHistoryImport {
+    pub plays: usize,
+    /// A session was filed on its day: made, or moved there.
+    pub filed: bool,
+}
+
+/// Where a USB history session stands in the library, read without writing.
+pub fn usb_history_state(conn: &Connection, session: &UsbHistory<'_>) -> Result<UsbHistoryState> {
+    Ok(match find_usb_history(conn, session)? {
+        None => UsbHistoryState::New,
+        Some(row) if row.dated => UsbHistoryState::Imported { new_plays: session.tracks.len().saturating_sub(row.plays), name: row.name, held: row.plays },
+        Some(row) => UsbHistoryState::Undated { new_plays: session.tracks.len().saturating_sub(row.plays) },
+    })
+}
+
+/// The `UUID` every imported USB session's starts with.
+const USB_HISTORY_UUID: &str = "00000000-0000-4000-8000-";
+
+struct UsbHistoryRow {
+    id: String,
+    name: String,
+    /// Filed under its date, rather than imported before sessions were.
+    dated: bool,
+    plays: usize,
+}
+
+/// The library's session a stick's `session` may be: one of the same player
+/// name whose plays and the stick's agree as far as the shorter goes, the
+/// longest such. A session is known by what was played in it, not by the
+/// stick: two sticks, or one whose player started its numbering again, can
+/// each have a `HISTORY 001`. A stick copy shorter than the session imported
+/// is that session, with nothing new.
+fn find_usb_history(conn: &Connection, session: &UsbHistory<'_>) -> Result<Option<UsbHistoryRow>> {
+    let mut candidates: Vec<(String, String, bool)> = conn
+        .prepare("SELECT ID, COALESCE(Name, '') FROM djmdHistory WHERE substr(UUID, 1, length(?1)) = ?1 AND Attribute = 0 AND rb_local_deleted = 0")?
+        .query_map([format!("{USB_HISTORY_UUID}{}", session.key)], |r| Ok((r.get(0)?, r.get(1)?, true)))?
+        .collect::<rusqlite::Result<_>>()?;
+    // Imported before sessions were dated, named after the player's name,
+    // wherever the user has put it since.
+    let undated = format!("{} (USB ", session.name);
+    candidates.extend(conn
+        .prepare("SELECT ID, Name FROM djmdHistory WHERE substr(UUID, 1, length(?1)) = ?1 AND substr(Name, 1, length(?2)) = ?2 AND Attribute = 0 AND rb_local_deleted = 0")?
+        .query_map(params![USB_HISTORY_UUID, undated], |r| Ok((r.get(0)?, r.get(1)?, false)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?);
+    let mut best: Option<UsbHistoryRow> = None;
+    for (id, name, dated) in candidates {
+        let plays: Vec<String> = conn.prepare("SELECT ContentID FROM djmdSongHistory WHERE HistoryID = ?1 AND rb_local_deleted = 0 ORDER BY TrackNo")?
+            .query_map([&id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let agree = !plays.is_empty() && (session.tracks.starts_with(&plays) || plays.starts_with(session.tracks));
+        let longer = best.as_ref().is_none_or(|b| plays.len() > b.plays || (plays.len() == b.plays && dated && !b.dated));
+        if agree && longer {
+            best = Some(UsbHistoryRow { id, name, dated, plays: plays.len() });
+        }
+    }
+    Ok(best)
+}
+
+/// A new history session `<prefix> YYYY-MM-DD`, with rekordbox's ` (n)` when
+/// the name is taken, in the year and month folders of `created` (the local
+/// `YYYY-MM-DD HH:MM:SS` it is dated with), made when missing. `ids` and
+/// `uuids` are the year folder's, the month folder's and the session's.
+fn new_session(conn: &Connection, prefix: &str, created: &str, ids: [&str; 3], uuids: [&str; 3], stamp: &str) -> Result<String> {
+    let month = month_folder(conn, [ids[0], ids[1]], [uuids[0], uuids[1]], created, stamp)?;
+    let name = unused_history_name(conn, &format!("{prefix} {}", created.get(..10).unwrap_or_default()))?;
+    history_node(conn, &name, &month, 0, ids[2], uuids[2], created, stamp)
+}
+
+/// `base`, or `base (n)` when a history node has the name, as rekordbox
+/// names a second session of a day.
+fn unused_history_name(conn: &Connection, base: &str) -> Result<String> {
+    let names: Vec<String> = conn
+        .prepare("SELECT Name FROM djmdHistory WHERE rb_local_deleted = 0")?
+        .query_map([], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(std::result::Result::transpose)
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(match name_suffix(base, &names) {
+        0 => base.to_owned(),
+        n => format!("{base} ({n})"),
+    })
+}
+
+/// [`next_usn`] for a write to the history tree: past the history rows' own
+/// numbers too, which [`USN_TABLES`] leaves out, so the counter set from it
+/// is never below a row the write made.
+fn next_history_usn(conn: &Connection) -> Result<i64> {
+    let highest: i64 = conn.query_row(
+        "SELECT MAX(COALESCE((SELECT MAX(rb_local_usn) FROM djmdHistory), 0), COALESCE((SELECT MAX(rb_local_usn) FROM djmdSongHistory), 0))",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(next_usn(conn)?.max(highest + 1))
+}
+
+/// The `Seq` a node appended under `parent` takes.
+fn next_history_seq(conn: &Connection, parent: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(Seq), 0) + 1 FROM djmdHistory WHERE ParentID = ?1 AND rb_local_deleted = 0",
+        params![parent],
+        |r| r.get(0),
+    )?)
 }
 
 /// The number rekordbox puts after a history name already in use

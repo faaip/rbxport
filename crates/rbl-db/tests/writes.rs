@@ -3984,15 +3984,112 @@ fn usb_cues_keep_a_memory_cues_colour() {
     assert_eq!(rows, [(1000, 0, 5, 0), (2000, 0, 255, 0), (3000, 0, 1, 0)], "Aqua, none, Red; never a ColorTableIndex");
 }
 
+fn usb_session<'a>(name: &'a str, tracks: &'a [String]) -> rbl_db::write::UsbHistory<'a> {
+    rbl_db::write::UsbHistory { name, key: "a1b2c3", tracks }
+}
+
+fn on_day(day: &str) -> rbl_db::write::UsbHistoryPlace<'_> {
+    rbl_db::write::UsbHistoryPlace::OnDay(day)
+}
+
+/// No history row's update number is past the library's counter.
+fn assert_counter_covers_history(f: &Fixture) {
+    let counter: i64 = f.one("SELECT int_1 FROM agentRegistry WHERE registry_id='localUpdateCount'", &[]);
+    let highest: i64 = f.one("SELECT MAX(COALESCE((SELECT MAX(rb_local_usn) FROM djmdHistory),0), COALESCE((SELECT MAX(rb_local_usn) FROM djmdSongHistory),0))", &[]);
+    assert!(highest <= counter, "a history row at {highest} is past the counter {counter}");
+}
+
+fn state(f: &Fixture, session: &rbl_db::write::UsbHistory<'_>) -> rbl_db::write::UsbHistoryState {
+    rbl_db::write::usb_history_state(f.conn(), session).unwrap()
+}
+
+/// A USB session is filed on the day it was played, as rekordbox files its
+/// own, with every play its own update number below the counter.
 #[test]
-fn usb_history_is_repeat_safe_and_appends_new_plays() {
+fn usb_history_is_filed_under_its_day() {
+    use rbl_db::write::{UsbHistoryImport, UsbHistoryPlace, UsbHistoryState};
     let mut f = fixture();
-    let track = track_id(0).to_string();
-    let uuid = "00000000-0000-4000-8000-000000000001";
-    assert_eq!(f.writer.import_usb_history("USB session", uuid, &[track.clone(), track.clone()]).unwrap(), 2);
-    assert_eq!(f.writer.import_usb_history("USB session", uuid, &[track.clone(), track.clone()]).unwrap(), 0);
-    assert_eq!(f.writer.import_usb_history("USB session", uuid, &[track.clone(), track.clone(), track]).unwrap(), 1);
-    assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongHistory WHERE rb_local_deleted=0 AND HistoryID IN (SELECT ID FROM djmdHistory WHERE UUID='00000000-0000-4000-8000-000000000001')"), 3);
+    let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let two = [a.clone(), b.clone()];
+    assert!(f.writer.import_usb_history(&usb_session("HISTORY 001", &two), UsbHistoryPlace::Continue).is_err(), "nothing to continue");
+    assert!(f.writer.import_usb_history(&usb_session("HISTORY 001", &two), on_day("2026-02-30")).is_err(), "not a day");
+    assert_eq!(f.writer.import_usb_history(&usb_session("HISTORY 001", &two), on_day("2026-11-28")).unwrap(), UsbHistoryImport { plays: 2, filed: true });
+    assert_counter_covers_history(&f);
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &two)), UsbHistoryState::Imported { new_plays: 0, name: "USB HISTORY 2026-11-28".into(), held: 2 });
+    let (id, name, date, month, year): (String, String, String, String, String) = f.conn().query_row(
+        "SELECT h.ID, h.Name, h.DateCreated, m.Name, y.Name FROM djmdHistory h JOIN djmdHistory m ON m.ID=h.ParentID JOIN djmdHistory y ON y.ID=m.ParentID WHERE h.Name LIKE 'USB HISTORY%'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap();
+    assert_eq!((name.as_str(), date.as_str(), month.as_str(), year.as_str()), ("USB HISTORY 2026-11-28", "2026-11-28 00:00:00", "11", "2026"));
+    assert_eq!(f.one::<i64>("SELECT COUNT(DISTINCT rb_local_usn) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", &[&id]), 2, "a play, an update number");
+    // A stick copy shorter than the session imported is that session.
+    let one = [a.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &one)), UsbHistoryState::Imported { new_plays: 0, name: "USB HISTORY 2026-11-28".into(), held: 2 });
+    // Played on: continued only when the user says so.
+    let three = [a.clone(), b.clone(), a.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &three)), UsbHistoryState::Imported { new_plays: 1, name: "USB HISTORY 2026-11-28".into(), held: 2 });
+    assert_eq!(f.writer.import_usb_history(&usb_session("HISTORY 001", &three), UsbHistoryPlace::Continue).unwrap(), UsbHistoryImport { plays: 1, filed: false });
+    assert_eq!(f.one::<i64>("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID=?1 AND rb_local_deleted=0", &[&id]), 3);
+    assert_counter_covers_history(&f);
+}
+
+/// A later session that opens the way an imported one did, on another stick
+/// or after the player started its numbering again, is never added to it
+/// unasked: the user files it on its own day, every play, beside it.
+#[test]
+fn usb_history_opening_like_another_is_filed_on_its_own_day_when_the_user_says() {
+    use rbl_db::write::{UsbHistoryImport, UsbHistoryState};
+    let mut f = fixture();
+    let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let soundcheck = [a.clone()];
+    f.writer.import_usb_history(&usb_session("HISTORY 001", &soundcheck), on_day("2026-10-01")).unwrap();
+    let gig = [a.clone(), b.clone(), b.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &gig)), UsbHistoryState::Imported { new_plays: 2, name: "USB HISTORY 2026-10-01".into(), held: 1 });
+    assert_eq!(f.writer.import_usb_history(&usb_session("HISTORY 001", &gig), on_day("2026-11-28")).unwrap(), UsbHistoryImport { plays: 3, filed: true });
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.Name='USB HISTORY 2026-10-01' AND s.rb_local_deleted=0"), 1, "the soundcheck is untouched");
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongHistory s JOIN djmdHistory h ON h.ID=s.HistoryID WHERE h.Name='USB HISTORY 2026-11-28' AND s.rb_local_deleted=0"), 3);
+    // Another stick's HISTORY 001 that goes another way is another session.
+    let other = [b.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &other)), UsbHistoryState::New);
+    f.writer.import_usb_history(&usb_session("HISTORY 001", &other), on_day("2026-11-28")).unwrap();
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdHistory WHERE Name = 'USB HISTORY 2026-11-28 (1)'"), 1);
+    assert_counter_covers_history(&f);
+}
+
+/// A session imported before sessions were dated sits at the top of History,
+/// named after the player's name. It is found by that name and its plays,
+/// on any mount and wherever it was moved, and moves to its day keeping its
+/// plays; where it was closes the gap.
+#[test]
+fn usb_history_imported_undated_moves_to_its_day() {
+    use rbl_db::write::UsbHistoryState;
+    let mut f = fixture();
+    let (a, b) = (track_id(0).to_string(), track_id(1).to_string());
+    let c = f.conn();
+    let top: i64 = c.query_row("SELECT COALESCE(MAX(Seq),0) FROM djmdHistory WHERE ParentID='root' AND rb_local_deleted=0", [], |r| r.get(0)).unwrap();
+    for (id, seq, name, uuid) in [("900001", top + 1, "HISTORY 001 (USB a310e9)", "00000000-0000-4000-8000-e7c4a6a310e9"), ("900002", top + 2, "HISTORY 002 (USB 9cb631)", "00000000-0000-4000-8000-b4987e9cb631")] {
+        c.execute("INSERT INTO djmdHistory (ID, Seq, Name, Attribute, ParentID, DateCreated, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES (?1, ?2, ?3, 0, 'root', '2026-12-08 00:11:29', ?4, 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", rusqlite::params![id, seq, name, uuid]).unwrap();
+    }
+    c.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES ('800001', '900001', ?1, 1, 'u1', 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", [&a]).unwrap();
+    c.execute("INSERT INTO djmdSongHistory (ID, HistoryID, ContentID, TrackNo, UUID, rb_data_status, rb_local_data_status, rb_local_deleted, rb_local_synced, rb_local_usn, created_at, updated_at) VALUES ('800002', '900002', ?1, 1, 'u2', 0, 0, 0, 0, 1, '2026-12-07', '2026-12-07')", [&b]).unwrap();
+    let ours = [a.clone(), b.clone()];
+    let session = usb_session("HISTORY 001", &ours);
+    assert_eq!(state(&f, &session), UsbHistoryState::Undated { new_plays: 1 });
+    // The other stick's HISTORY 001, which does not open with that play.
+    let other = [b.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 001", &other)), UsbHistoryState::New);
+    assert!(f.writer.import_usb_history(&session, rbl_db::write::UsbHistoryPlace::Continue).is_err(), "an undated session needs its day");
+    assert_eq!(f.writer.import_usb_history(&session, on_day("2026-11-21")).unwrap().plays, 1, "only the new play is added");
+    let (parent, name, date): (String, String, String) = f.conn().query_row("SELECT ParentID, Name, DateCreated FROM djmdHistory WHERE ID='900001'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_ne!(parent, "root", "the same session, moved");
+    assert_eq!((name.as_str(), date.as_str()), ("USB HISTORY 2026-11-21", "2026-11-21 00:00:00"));
+    assert_eq!(f.count("SELECT COUNT(*) FROM djmdSongHistory WHERE HistoryID='900001' AND rb_local_deleted=0"), 2);
+    assert_eq!(f.one::<i64>("SELECT Seq FROM djmdHistory WHERE ID='900002'", &[]), top + 1, "the top closes the gap");
+    assert_eq!(state(&f, &session), UsbHistoryState::Imported { new_plays: 0, name: "USB HISTORY 2026-11-21".into(), held: 2 });
+    assert_counter_covers_history(&f);
+    // An undated session the user moved into a folder is still found.
+    f.conn().execute("UPDATE djmdHistory SET ParentID = (SELECT ParentID FROM djmdHistory WHERE ID='900001') WHERE ID='900002'", []).unwrap();
+    let theirs = [b.clone()];
+    assert_eq!(state(&f, &usb_session("HISTORY 002", &theirs)), UsbHistoryState::Undated { new_plays: 0 });
 }
 
 #[test]
