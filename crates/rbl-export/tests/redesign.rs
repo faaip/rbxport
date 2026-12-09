@@ -474,3 +474,114 @@ fn full_verification_compares_source_contents_as_well_as_usb_copies() {
     let manifest = Manifest::load(usb.path()).unwrap();
     assert_eq!(std::fs::read(usb.path().join(manifest.tracks[0].audio.trim_start_matches('/'))).unwrap(), vec![99; 8192]);
 }
+
+/// A sync whose rekordbox check answers `running` on each ask, with `during`
+/// run at each step it reports.
+fn sync_with_rekordbox(root: &Path, tracks: &[SourceTrack], running: &dyn Fn() -> bool, during: &mut dyn FnMut(&rbl_export::ExportProgress), stop: &dyn Fn() -> bool) -> rbl_export::Result<rbl_export::ExportReport> {
+    rbl_export::export_cancellable(root, tracks, &playlists(vec![0, 0]), &[],
+        &ExportOptions { sync: Some(&SyncSource { db_id: 123, ..Default::default() }), rekordbox_running: Some(running), ..Default::default() },
+        during, stop)
+}
+
+/// rekordbox opened during a sync: the publish waits until it quits, then
+/// goes ahead (sync-safety.md, revised scope 2).
+#[test]
+fn a_sync_waits_for_rekordbox_to_quit_before_publishing() {
+    let source = tempfile::tempdir().unwrap(); let usb = common::stick();
+    let tracks = vec![track(source.path(), 1)];
+    run(usb.path(), &tracks, &playlists(vec![0]));
+    let asks = std::cell::Cell::new(0);
+    let running = || { asks.set(asks.get() + 1); asks.get() <= 3 };
+    let mut stages = Vec::new();
+    sync_with_rekordbox(usb.path(), &tracks, &running, &mut |p| stages.push(p.stage), &|| false).unwrap();
+    let waited = stages.iter().position(|s| *s == "waitingForRekordbox").expect("waited");
+    let published = stages.iter().position(|s| *s == "publishing").expect("published");
+    assert!(waited < published, "{stages:?}");
+    assert_eq!(asks.get(), 4, "asked until it quit");
+    assert!(rbl_export::verify(usb.path()).unwrap().is_ok());
+}
+
+/// Stop while it waits: nothing is published and the stick is as it was.
+#[test]
+fn a_sync_stopped_while_waiting_for_rekordbox_leaves_the_stick_as_it_was() {
+    let source = tempfile::tempdir().unwrap(); let usb = common::stick();
+    let tracks = vec![track(source.path(), 1)];
+    run(usb.path(), &tracks, &playlists(vec![0]));
+    let before = std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+    let stop = std::cell::Cell::new(false);
+    let result = sync_with_rekordbox(usb.path(), &tracks, &|| true, &mut |p| if p.stage == "waitingForRekordbox" { stop.set(true); }, &|| stop.get());
+    assert!(matches!(result, Err(rbl_export::ExportError::Cancelled)), "{result:?}");
+    assert_eq!(std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap(), before);
+    assert!(rbl_export::verify(usb.path()).unwrap().is_ok());
+}
+
+/// rekordbox re-analysing a track while the sync waits for it: nothing is
+/// published, and the message says so and names the track.
+#[test]
+fn rekordbox_re_analysing_while_the_sync_waits_is_named() {
+    let source = tempfile::tempdir().unwrap(); let usb = common::stick();
+    let tracks = vec![track(source.path(), 1)];
+    run(usb.path(), &tracks, &playlists(vec![0]));
+    let before = std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+    let analysis = tracks[0].analysis_source.clone().unwrap();
+    let asks = std::cell::Cell::new(0);
+    let running = || { asks.set(asks.get() + 1); asks.get() == 1 };
+    let result = sync_with_rekordbox(usb.path(), &tracks, &running, &mut |p| if p.stage == "waitingForRekordbox" {
+        let mut bytes = std::fs::read(&analysis).unwrap(); bytes.push(0); std::fs::write(&analysis, bytes).unwrap();
+    }, &|| false);
+    let Err(rbl_export::ExportError::Changed(message)) = result else { panic!("{result:?}") };
+    assert_eq!(message, "Not published: rekordbox re-analysed 1 track during the sync ('Track 1'). This USB was left as it was. Sync again.");
+    assert_eq!(std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap(), before);
+}
+
+/// Without rekordbox seen, a changed analysis is not blamed on it.
+#[test]
+fn an_analysis_changed_without_rekordbox_seen_is_not_blamed_on_it() {
+    let source = tempfile::tempdir().unwrap(); let usb = common::stick();
+    let tracks = vec![track(source.path(), 1)];
+    run(usb.path(), &tracks, &playlists(vec![0]));
+    let analysis = tracks[0].analysis_source.clone().unwrap();
+    let result = sync_with_rekordbox(usb.path(), &tracks, &|| false, &mut |p| if p.stage == "database" {
+        let mut bytes = std::fs::read(&analysis).unwrap(); bytes.push(0); std::fs::write(&analysis, bytes).unwrap();
+    }, &|| false);
+    let Err(rbl_export::ExportError::Changed(message)) = result else { panic!("{result:?}") };
+    assert_eq!(message, "Not published: the analysis of 1 track changed on this computer during the sync ('Track 1'). This USB was left as it was. Sync again.");
+}
+
+/// rekordbox opening the stick's library while the sync waits (a `-shm`
+/// appears even for a read): nothing is published, and the message names
+/// the stick's library. With a source re-analysed as well, the stick's
+/// library is named: the checks run in their order and the first change
+/// wins, as before they had their own messages.
+#[test]
+fn the_sticks_library_opened_while_the_sync_waits_is_named_first() {
+    let source = tempfile::tempdir().unwrap(); let usb = common::stick();
+    let tracks = vec![track(source.path(), 1)];
+    run(usb.path(), &tracks, &playlists(vec![0]));
+    let before = std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap();
+    let shm = usb.path().join("PIONEER/rekordbox/exportLibrary.db-shm");
+    let analysis = tracks[0].analysis_source.clone().unwrap();
+    let asks = std::cell::Cell::new(0);
+    let running = || { asks.set(asks.get() + 1); asks.get() == 1 };
+    let result = sync_with_rekordbox(usb.path(), &tracks, &running, &mut |p| if p.stage == "waitingForRekordbox" {
+        std::fs::write(&shm, b"opened by rekordbox").unwrap();
+        let mut bytes = std::fs::read(&analysis).unwrap(); bytes.push(0); std::fs::write(&analysis, bytes).unwrap();
+    }, &|| false);
+    let Err(rbl_export::ExportError::Changed(message)) = result else { panic!("{result:?}") };
+    assert_eq!(message, "Not published: this USB's rekordbox library changed during the sync. This USB was left as it was. Close any other app using it and sync again.");
+    assert_eq!(std::fs::read(usb.path().join("PIONEER/rekordbox/export.pdb")).unwrap(), before);
+}
+
+/// A stick unplugged while the sync waits for rekordbox is said at once.
+#[test]
+fn a_stick_unplugged_while_the_sync_waits_is_said_at_once() {
+    let source = tempfile::tempdir().unwrap(); let usb = tempfile::tempdir().unwrap();
+    let stick = usb.path().join("USB"); std::fs::create_dir(&stick).unwrap();
+    let tracks = vec![track(source.path(), 1)];
+    run(&stick, &tracks, &playlists(vec![0]));
+    let pulled = usb.path().join("pulled");
+    let result = sync_with_rekordbox(&stick, &tracks, &|| true, &mut |p| if p.stage == "waitingForRekordbox" && stick.is_dir() {
+        std::fs::rename(&stick, &pulled).unwrap();
+    }, &|| false);
+    assert!(matches!(result, Err(rbl_export::ExportError::DeviceGone)), "{result:?}");
+}

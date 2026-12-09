@@ -2717,7 +2717,7 @@ fn disconnected_during_export(destination: &std::path::Path, error: AppError) ->
     let detail = error.detail.clone().unwrap_or_else(|| error.message.clone());
     AppError::new(
         ErrorKind::NotFound,
-        "The USB was disconnected during the sync. Plug it back in and sync again; the sync picks up from there.",
+        "The USB was disconnected during the sync. Plug it back in and sync again; anything it was saving is finished or undone first.",
     )
     .with_detail(detail)
 }
@@ -2749,8 +2749,10 @@ fn write_export_registered<R: tauri::Runtime>(
     let stage_started = std::cell::Cell::new(started);
     let last_title = std::cell::RefCell::new(String::new());
     let emit = |state, done, title: String, details: Option<&rbl_export::ExportProgress>| {
-        // Every step, throttled or not, tells the keep-awake guard the export moves.
-        crate::awake::progressed();
+        // Every step, throttled or not, tells the keep-awake guard the export
+        // moves; waiting for rekordbox to quit writes nothing, so the Mac may
+        // sleep if it waits long.
+        if state != "waitingForRekordbox" { crate::awake::progressed(); }
         let now = std::time::Instant::now();
         let unit = details.map_or("tracks", |p| p.unit);
         let same_phase = last_stage.get() == state && last_unit.get() == unit;
@@ -2777,7 +2779,7 @@ fn write_export_registered<R: tauri::Runtime>(
             copied: details.map_or(0, |p| u32::try_from(p.copied).unwrap_or(u32::MAX)),
             converted: details.map_or(0, |p| u32::try_from(p.converted).unwrap_or(u32::MAX)),
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            can_cancel: matches!(state, "preparing" | "planning" | "checking" | "copying" | "converting" | "database"),
+            can_cancel: matches!(state, "preparing" | "planning" | "checking" | "copying" | "converting" | "database" | "waitingForRekordbox"),
             up_to_date: false,
             warnings_count: 0,
         };
@@ -2798,6 +2800,7 @@ fn write_export_registered<R: tauri::Runtime>(
         },
         &mut |phase| emit(phase, 0, String::new(), None),
         &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
+        Some(&rbl_db::is_rekordbox_app_running),
     )
     .map_err(|error| disconnected_during_export(destination, error));
     let cancelled = result.as_ref().err().is_some_and(|e| matches!(e.kind, ErrorKind::Cancelled));
@@ -2830,6 +2833,9 @@ fn sync_error(e: &rbl_export::ExportError) -> AppError {
             ErrorKind::ReadOnly,
             "Not enough space available on the device",
         ).with_detail(format!("({io})")),
+        // Something changed while it ran: nothing was published, and the
+        // message says what.
+        rbl_export::ExportError::Changed(message) => AppError::new(ErrorKind::Conflict, message.clone()),
         _ => AppError::new(ErrorKind::Internal, e.to_string()),
     }
 }
@@ -2846,6 +2852,9 @@ fn write_export_with_phase(
     progress: &mut dyn FnMut(&rbl_export::ExportProgress),
     phase: &mut dyn FnMut(&'static str),
     cancelled: &dyn Fn() -> bool,
+    // Whether rekordbox runs now: the export waits for it to quit before
+    // publishing. `None` (the tests, on folders rekordbox never sees) never waits.
+    rekordbox_running: Option<&dyn Fn() -> bool>,
 ) -> AppResult<ExportReportDto> {
     if !destination.is_dir() {
         return Err(AppError::new(
@@ -2889,6 +2898,7 @@ fn write_export_with_phase(
             cache: Some(&EXPORT_CACHE),
             expected_volume,
             verify_all,
+            rekordbox_running,
         },
         progress,
         cancelled,
@@ -5600,6 +5610,9 @@ mod tests {
         assert_eq!(error.message, "Not enough space available on the device");
         assert_eq!(error.full_message(), "Not enough space available on the device (There is not enough space on the disk. (os error 112))");
         assert_eq!(super::sync_error(&rbl_export::ExportError::Cancelled).kind, crate::error::ErrorKind::Cancelled);
+        // Something changed while it ran: a conflict in the export's own words.
+        let changed = super::sync_error(&rbl_export::ExportError::Changed("Not published: 1 track changed".into()));
+        assert_eq!((changed.kind, changed.full_message().as_str()), (crate::error::ErrorKind::Conflict, "Not published: 1 track changed"));
         let other = super::sync_error(&rbl_export::ExportError::Io(std::io::Error::other("bad sector")));
         assert_eq!((other.kind, other.message.as_str()), (crate::error::ErrorKind::Internal, "bad sector"));
     }
@@ -5700,7 +5713,7 @@ mod tests {
         let chosen = selection.for_stick(state, &library, &location.share_root, stick, music).unwrap();
         let (keep, dto) = (chosen.keep_music, chosen.music);
         let selection = chosen.selection.into_owned();
-        super::write_export_with_phase(stick, &selection, keep.as_ref(), None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export_with_phase(stick, &selection, keep.as_ref(), None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false, None).unwrap();
         assert!(rbl_export::verify(stick).unwrap().is_ok());
         (selection, dto)
     }
@@ -5967,13 +5980,13 @@ mod tests {
     fn export_playlist_to(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, playlist: &str) {
         let library = state.library().unwrap();
         let selection = super::playlist_export_selection(state, &library, &location.share_root, stick, playlist, false).unwrap();
-        super::write_export_with_phase(stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export_with_phase(stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false, None).unwrap();
     }
 
     fn export_track_to(state: &crate::state::AppState, location: &rbl_db::LibraryLocation, stick: &std::path::Path, track: &str) {
         let library = state.library().unwrap();
         let selection = super::track_export_selection(state, &library, &location.share_root, stick, &[track.to_owned()]).unwrap();
-        super::write_export_with_phase(stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export_with_phase(stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false, None).unwrap();
     }
 
     /// Export Playlist from the tree adds the playlist to what the stick
@@ -6093,7 +6106,7 @@ mod tests {
         let library = state.library().unwrap();
         let everything: Vec<String> = [&first, &second, &in_first, &in_second].iter().map(|s| (*s).clone()).collect();
         let selection = super::ExportSelection::from_playlists(&state, &library, &location.share_root, &everything, false).unwrap();
-        super::write_export_with_phase(&stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export_with_phase(&stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false, None).unwrap();
 
         let order: Vec<String> = on_stick(&stick).into_iter().map(|(id, _)| id).collect();
         let expected = [second.clone(), in_second.clone(), first.clone(), in_first.clone()];
@@ -6133,7 +6146,7 @@ mod tests {
         let options = rbl_export::ExportOptions { sync: Some(&selection.sync), ..Default::default() };
         let plan = rbl_export::plan::preview(&stick, &selection.tracks, &selection.playlists, &selection.my_tags, &options).unwrap();
         assert!(plan.estimate.tracks_new > 0, "the estimate counts the tracks");
-        super::write_export_with_phase(&stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false).unwrap();
+        super::write_export_with_phase(&stick, &selection, None, None, None, None, false, &mut |_| {}, &mut |_| {}, &|| false, None).unwrap();
         assert!(rbl_export::verify(&stick).unwrap().is_ok());
     }
 

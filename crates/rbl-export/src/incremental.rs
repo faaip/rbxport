@@ -158,11 +158,42 @@ pub fn inputs(tracks: &[SourceTrack]) -> std::io::Result<BTreeMap<String, Option
     Ok(out)
 }
 
+/// A track whose files on this computer differ from what [`inputs`] read:
+/// which files, and whether they are only its analysis.
+pub struct ChangedInput<'a> {
+    pub track: &'a SourceTrack,
+    pub paths: Vec<String>,
+    pub analysis_only: bool,
+}
+
+/// The tracks whose inputs differ between two reads of [`inputs`]: each
+/// changed file is named once, under the first track that reads it.
+pub fn changed_inputs<'a>(tracks: &'a [SourceTrack], before: &BTreeMap<String, Option<FileRevision>>, after: &BTreeMap<String, Option<FileRevision>>) -> Vec<ChangedInput<'a>> {
+    let mut named = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for track in tracks {
+        let paths: Vec<String> = input_paths(track).into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .filter(|key| before.get(key) != after.get(key) && named.insert(key.clone()))
+            .collect();
+        if paths.is_empty() { continue; }
+        let analysis: Vec<String> = analysis_paths(track).map(|path| path.to_string_lossy().into_owned()).collect();
+        let analysis_only = paths.iter().all(|path| analysis.contains(path));
+        out.push(ChangedInput { track, paths, analysis_only });
+    }
+    out
+}
+
+/// The analysis files rekordbox writes for a track, by extension.
+pub(crate) const ANALYSIS_EXTENSIONS: [&str; 3] = ["DAT", "EXT", "2EX"];
+
+fn analysis_paths(track: &SourceTrack) -> impl Iterator<Item = PathBuf> + '_ {
+    track.analysis_source.iter().flat_map(|base| ANALYSIS_EXTENSIONS.map(|e| base.with_extension(e)))
+}
+
 fn input_paths(track: &SourceTrack) -> Vec<PathBuf> {
     let mut paths = vec![track.source_path.clone()];
-    if let Some(base) = &track.analysis_source {
-        paths.extend(["DAT", "EXT", "2EX"].map(|e| base.with_extension(e)));
-    }
+    paths.extend(analysis_paths(track));
     if let Some(image) = &track.artwork {
         paths.push(image.clone());
         paths.push(image.with_file_name("artwork_s.jpg"));

@@ -341,3 +341,31 @@ after hashing it against the staged copy.
   import's check. NITs left: `onDeviceRenameStart` is optional beside
   `onDeviceRename`; a stale `readDevice` result can show after a forget
   (display only, since writes carry the listed id).
+- **Revised scope, step 2 built (rekordbox and conflicts).**
+  - **The wait.** `ExportOptions.rekordbox_running` (the app passes
+    `rbl_db::is_rekordbox_app_running`; tests pass `None`) makes the export
+    wait after staging and before the end checks, asking once a second.
+    - It can be stopped, and it never refuses.
+    - An unplug during it is `DeviceGone` at once.
+    - After it, the volume identity is checked again.
+    - Its stage, `waitingForRekordbox`, doesn't keep the Mac awake.
+  - **Smaller 2a.** Every "changed while the sync ran" end check returns
+    `ExportError::Changed` with its own message ("Not published: … This USB
+    was left as it was. …"), and `sync_error` maps it to
+    `ErrorKind::Conflict`. That covers the source hashes, trusted media,
+    stick databases, stick analysis and sources.
+    - `incremental::changed_inputs` compares the two reads with no I/O and
+      names up to two titles.
+    - The message says "rekordbox re-analysed" only when rekordbox was seen
+      during the wait and only analysis changed.
+    - Unlike the plan, the list is logged (for up to 100 tracks) and not put
+      in the error's detail: the Sync manager shows the full message on one
+      line.
+  - **Unplug message.** It no longer says the sync "picks up from there".
+  - **/simplify.** One list of analysis extensions; `not_published` builds
+    the messages.
+  - **Opus review round 1: GREENLIGHT.** NITs fixed: keep-awake during the
+    wait, unplug and swap while waiting, tests for the stick's library
+    opened while waiting and for first-change order, and asking once a
+    second. NITs left: the messages are English only (as other sync errors
+    are); old locale keys are orphaned; cache.rs conflicts are unchanged.

@@ -28,6 +28,13 @@ describe("export stage feedback", () => {
       expect(isExportActive({ ...job, state })).toBe(true);
     }
   });
+  it("says a sync waits for rekordbox to quit, and can be stopped then (sync-safety.md)", () => {
+    const waiting = { ...job, state: "waitingForRekordbox" as const, done: 0, total: 0 };
+    expect(stageLabel(waiting, (text) => text)).toBe("rekordbox opened during the sync. Quit it to save, or Stop.");
+    expect(isExportActive(waiting)).toBe(true);
+    expect(stagePercent(waiting)).toBeUndefined();
+    expect(canStopExport(waiting)).toBe(true);
+  });
   it("disables stopping once publication has started", () => {
     expect(canStopExport({ ...job, state: "publishing", canCancel: false })).toBe(false);
     expect(canStopExport({ ...job, canCancel: true })).toBe(true);

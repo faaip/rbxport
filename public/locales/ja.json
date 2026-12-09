@@ -1806,5 +1806,6 @@
   "Add {count} songs from your iTunes playlists to your Collection and analyse them? Analysing this many can take a while.": "Add {count} songs from your iTunes playlists to your Collection and analyse them? Analysing this many can take a while.",
   "Add Songs": "Add Songs",
   "Not Now": "Not Now",
-  "No songs from Music were added to your Collection": "No songs from Music were added to your Collection"
+  "No songs from Music were added to your Collection": "No songs from Music were added to your Collection",
+  "rekordbox opened during the sync. Quit it to save, or Stop.": "rekordbox opened during the sync. Quit it to save, or Stop."
 }

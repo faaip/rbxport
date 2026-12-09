@@ -1,11 +1,11 @@
 import type { ExportProgress } from "@/ipc/types";
 
-const active = new Set(["preparing", "planning", "recovering", "checking", "converting", "copying", "database", "verifying", "publishing", "finalizing", "ejecting"]);
+const active = new Set(["preparing", "planning", "recovering", "checking", "converting", "copying", "database", "verifying", "waitingForRekordbox", "publishing", "finalizing", "ejecting"]);
 export function isExportActive(job: ExportProgress): boolean { return active.has(job.state); }
 export function canStopExport(job: ExportProgress): boolean {
-  return job.canCancel ?? ["preparing", "planning", "checking", "converting", "copying", "database"].includes(job.state);
+  return job.canCancel ?? ["preparing", "planning", "checking", "converting", "copying", "database", "waitingForRekordbox"].includes(job.state);
 }
-const unmeasured = new Set(["recovering", "database", "verifying", "publishing", "finalizing", "ejecting", "failed", "cancelled"]);
+const unmeasured = new Set(["recovering", "database", "verifying", "waitingForRekordbox", "publishing", "finalizing", "ejecting", "failed", "cancelled"]);
 /** How far through the current stage the export is, or undefined when the stage reports no measure. */
 export function stagePercent(job: ExportProgress): number | undefined {
   if (job.state === "done") return 100;
@@ -45,6 +45,8 @@ export function stageLabel(job: ExportProgress, t: Translate): string {
     case "copying": return t("Copying audio");
     case "database": return t("Updating playlists and databases");
     case "verifying": return t("Verifying changed files and databases");
+    // Nothing is saved while rekordbox runs (sync-safety.md, revised scope 2).
+    case "waitingForRekordbox": return t("rekordbox opened during the sync. Quit it to save, or Stop.");
     case "publishing": return t("Saving verified export");
     case "finalizing": return t("Checking saved library and finishing");
     case "ejecting": return t("Safely ejecting");

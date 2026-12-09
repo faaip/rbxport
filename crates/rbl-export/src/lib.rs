@@ -48,6 +48,10 @@ pub enum ExportError {
     DeviceGone,
     #[error("USB sync conflict: {0}")]
     Conflict(String),
+    /// Something the export read changed while it ran, so nothing was
+    /// published; the message says what, in the user's words.
+    #[error("{0}")]
+    Changed(String),
     #[error("nothing to export")]
     Empty,
     #[error(transparent)]
@@ -1100,6 +1104,48 @@ pub struct ExportOptions<'a> {
     pub keep_tracks: bool,
     pub db_id_override: Option<u64>,
     pub my_tag_master_db_id_override: Option<u32>,
+    /// Whether rekordbox runs now. Asked once the files are staged and
+    /// before the end checks: while it runs, the export waits (it can be
+    /// stopped) so rekordbox never has the stick's library swapped under
+    /// it, and what it changed meanwhile is caught by the end checks
+    /// (sync-safety.md, revised scope 2). `None` never waits.
+    pub rekordbox_running: Option<&'a dyn Fn() -> bool>,
+}
+
+/// What a sync says when tracks' files on this computer changed while it
+/// ran: how many, up to two titles, and "rekordbox re-analysed" only when
+/// rekordbox was seen running and only analysis changed. The files are
+/// logged, for up to 100 tracks.
+fn sources_changed(changed: &[incremental::ChangedInput<'_>], rekordbox_seen: bool) -> String {
+    for change in changed.iter().take(100) {
+        tracing::warn!(title = %change.track.title, files = ?change.paths, "changed during the sync");
+    }
+    let tracks = if changed.len() == 1 { "1 track".to_owned() } else { format!("{} tracks", changed.len()) };
+    let title = |change: &incremental::ChangedInput<'_>| {
+        let title = if change.track.title.is_empty() { change.track.source_path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()) } else { change.track.title.clone() };
+        format!("'{title}'")
+    };
+    let names = match changed {
+        [one] => title(one),
+        [one, two] => format!("{} and {}", title(one), title(two)),
+        [one, two, rest @ ..] => format!("{}, {} and {} more", title(one), title(two), rest.len()),
+        // No track names a changed file (not seen when two reads differ).
+        [] => return not_published("files on this computer changed during the sync", "Sync again."),
+    };
+    let what = if !changed.iter().all(|change| change.analysis_only) {
+        format!("{tracks} changed on this computer during the sync")
+    } else if rekordbox_seen {
+        format!("rekordbox re-analysed {tracks} during the sync")
+    } else {
+        format!("the analysis of {tracks} changed on this computer during the sync")
+    };
+    not_published(&format!("{what} ({names})"), "Sync again.")
+}
+
+/// How every "changed while the sync ran" refusal reads: what changed, that
+/// the stick was left as it was, and what to do.
+fn not_published(what: &str, advice: &str) -> String {
+    format!("Not published: {what}. This USB was left as it was. {advice}")
 }
 
 /// Export with optional conversion of audio outside the common CDJ formats.
@@ -1147,7 +1193,7 @@ fn export_cancellable_inner(
     let _inspection = incremental::Inspection::new();
     let started = std::time::Instant::now();
     let requested_tracks = tracks;
-    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, keep_tracks: _, keep_music: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override } = options;
+    let &ExportOptions { defaults, sync, compatibility, root, keep_unlisted: _, keep_tracks: _, keep_music: _, settings_files, cache, expected_volume, verify_all, db_id_override, my_tag_master_db_id_override, rekordbox_running } = options;
     if let Some(volume) = expected_volume { volume.check(destination)?; }
     if destination.exists() && !destination.is_dir() {
         return Err(ExportError::NotADirectory(destination.to_owned()));
@@ -2221,17 +2267,42 @@ fn export_cancellable_inner(
         }
     }
     files.sort(); files.dedup();
+    // rekordbox opened during the sync: wait until it quits, so the stick's
+    // library is never swapped under it; the checks below then see what it
+    // changed meanwhile.
+    let mut rekordbox_seen = false;
+    while rekordbox_running.is_some_and(|running| running()) {
+        if cancelled() { return Err(ExportError::Cancelled); }
+        // Unplugged while it waits: said now, not once rekordbox quits.
+        if !destination.is_dir() { return Err(ExportError::DeviceGone); }
+        rekordbox_seen = true;
+        progress(&ExportProgress { stage: "waitingForRekordbox", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    // Another stick swapped in while it waited is named as such, before the
+    // checks below would call it a changed library.
+    if rekordbox_seen { if let Some(volume) = expected_volume { volume.check(destination)?; } }
     // Catch another writer changing a database while this export was staging.
     incremental::recheck();
     for (path, expected) in &full_source_hashes {
-        if file_hash_cancellable(path, cancelled)? != *expected { return Err(ExportError::Conflict("Source changed while it was being prepared".into())); }
+        if file_hash_cancellable(path, cancelled)? != *expected { return Err(ExportError::Changed(not_published("a track's audio changed on this computer while the sync read it", "Sync again."))); }
     }
     let trusted_after = incremental::trusted_paths(destination, previous.as_ref())?;
     if !trusted.is_subset(&trusted_after) {
-        return Err(ExportError::Conflict("Exported media changed during sync. Retry after closing other writers.".into()));
+        return Err(ExportError::Changed(not_published("music files on this USB changed during the sync", "Close any other app using it and sync again.")));
     }
-    if incremental::databases(destination)? != database_signatures || snapshot::analysis_stamp(destination, &before)? != analysis_before || incremental::inputs(requested_tracks)? != source_revisions {
-        return Err(ExportError::Conflict("The device changed during sync. Close other writers and retry.".into()));
+    // In this order, each stopping at the first change, as the checks always
+    // have; only then is the change worked out for the message.
+    if incremental::databases(destination)? != database_signatures {
+        return Err(ExportError::Changed(not_published("this USB's rekordbox library changed during the sync", "Close any other app using it and sync again.")));
+    }
+    if snapshot::analysis_stamp(destination, &before)? != analysis_before {
+        return Err(ExportError::Changed(not_published("analysis files on this USB changed during the sync", "Close any other app using it and sync again.")));
+    }
+    let sources_now = incremental::inputs(requested_tracks)?;
+    if sources_now != source_revisions {
+        let changed = incremental::changed_inputs(requested_tracks, &source_revisions, &sources_now);
+        return Err(ExportError::Changed(sources_changed(&changed, rekordbox_seen)));
     }
     if cancelled() { return Err(ExportError::Cancelled); }
     progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
@@ -3034,6 +3105,25 @@ fn staged_files(root: &Path, named: &[&str]) -> std::io::Result<Vec<PathBuf>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// A sync stopped for changed sources names how many and up to two
+    /// titles, and blames rekordbox only for analysis it was seen changing.
+    #[test]
+    fn a_changed_source_is_named_in_the_users_words() {
+        let tracks: Vec<SourceTrack> = ["A", "B", "C", ""].iter().map(|title| SourceTrack {
+            title: (*title).into(), source_path: PathBuf::from(format!("/Music/{title}x.mp3")), ..Default::default()
+        }).collect();
+        let changed = |range: std::ops::Range<usize>, analysis_only: bool| -> Vec<incremental::ChangedInput<'_>> {
+            tracks[range].iter().map(|track| incremental::ChangedInput { track, paths: vec![], analysis_only }).collect()
+        };
+        assert_eq!(sources_changed(&changed(0..2, false), true),
+            "Not published: 2 tracks changed on this computer during the sync ('A' and 'B'). This USB was left as it was. Sync again.");
+        assert_eq!(sources_changed(&changed(0..3, true), true),
+            "Not published: rekordbox re-analysed 3 tracks during the sync ('A', 'B' and 1 more). This USB was left as it was. Sync again.");
+        assert_eq!(sources_changed(&changed(3..4, true), false),
+            "Not published: the analysis of 1 track changed on this computer during the sync ('x.mp3'). This USB was left as it was. Sync again.");
+        assert!(sources_changed(&[], true).starts_with("Not published: files on this computer changed during the sync."));
+    }
 
     /// rekordbox 7's `syncMyTag` takes `DBID + 1` and the cloud id as its
     /// own and `DBID` as rekordbox 6's (#640).
