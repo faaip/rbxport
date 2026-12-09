@@ -23,7 +23,7 @@ describe("export stage feedback", () => {
     expect(formatElapsed(3_725_000)).toBe("1:02:05");
   });
   it("never invents a percentage for database, recovery, or publication", () => {
-    for (const state of ["database", "recovering", "verifying", "publishing", "finalizing"] as const) {
+    for (const state of ["database", "recovering", "verifying", "finalizing"] as const) {
       expect(stagePercent({ ...job, state, done: 4 })).toBeUndefined();
       expect(isExportActive({ ...job, state })).toBe(true);
     }
@@ -34,6 +34,13 @@ describe("export stage feedback", () => {
     expect(isExportActive(waiting)).toBe(true);
     expect(stagePercent(waiting)).toBeUndefined();
     expect(canStopExport(waiting)).toBe(true);
+  });
+  it("measures saving by the files saved, and warns against unplugging", () => {
+    const saving = { ...job, state: "publishing" as const, done: 0, total: 0 };
+    expect(stagePercent(saving)).toBeUndefined();
+    expect(stagePercent({ ...saving, done: 1_234, total: 19_000 })).toBe(6);
+    expect(stageLabel(saving, (text) => text)).toBe("Saving verified export. Don't unplug the USB.");
+    expect(isExportActive(saving)).toBe(true);
   });
   it("disables stopping once publication has started", () => {
     expect(canStopExport({ ...job, state: "publishing", canCancel: false })).toBe(false);

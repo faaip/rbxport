@@ -369,3 +369,27 @@ after hashing it against the staged copy.
     opened while waiting and for first-change order, and asking once a
     second. NITs left: the messages are English only (as other sync errors
     are); old locale keys are orphaned; cache.rs conflicts are unchanged.
+- **Revised scope, step 3 built (saving).**
+  - **4a.** `Publication::commit_with` (behind `commit` and
+    `commit_retained_with`) and `finish` report how far saving is, in four
+    steps per file: one while it is pushed, three while it is published,
+    and the whole once it's done. The export's `publishing` stage carries
+    done/total. The window measures it and labels it "Saving verified
+    export. Don't unplug the USB."
+  - **The cheap half of 4b.** `commit` pushes each staged file and folder
+    (plain `fsync`). The flush inside `write(publication.json)` is the one
+    `F_FULLFSYNC` for all of them, before the journal's rename. That is
+    documented on `write`. `sync_dir` and `push_dir` share `dir_with`, so
+    exFAT's unsupported directory flush is still skipped.
+  - **The ancestor walk** stops at a folder already listed.
+  - **Opus review round 1: GREENLIGHT.** The reviewer confirmed that
+    `F_FULLFSYNC` flushes the whole device's cache (`DKIOCSYNCHRONIZECACHE`),
+    and that exFAT behaves as before. NITs fixed: the bar is weighted 1:3 and
+    ends at 100%, and a test comment was corrected. NITs left:
+    - no test guards the barrier (only the doc on `write` does);
+    - a plain directory `fsync` on FAT32 has not been run on hardware (the
+      user has no FAT sticks; an unexpected error fails before the journal
+      rename, so it fails safe);
+    - the old "Saving verified export" locale key is orphaned.
+  - **`finish`'s fast path and Phase 3 stay deferred.** This completes the
+    revised scope.

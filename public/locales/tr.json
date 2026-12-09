@@ -1799,5 +1799,6 @@
   "Add Songs": "Add Songs",
   "Not Now": "Not Now",
   "No songs from Music were added to your Collection": "No songs from Music were added to your Collection",
-  "rekordbox opened during the sync. Quit it to save, or Stop.": "rekordbox opened during the sync. Quit it to save, or Stop."
+  "rekordbox opened during the sync. Quit it to save, or Stop.": "rekordbox opened during the sync. Quit it to save, or Stop.",
+  "Saving verified export. Don't unplug the USB.": "Saving verified export. Don't unplug the USB."
 }

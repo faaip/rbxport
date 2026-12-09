@@ -11,8 +11,18 @@ use std::time::Duration;
 /// skipped. Any other error from either call fails, so this is stricter than
 /// tolerating every error from `F_FULLFSYNC` alone.
 pub fn sync_dir(path: &Path) -> std::io::Result<()> {
+    dir_with(path, flush)
+}
+
+/// [`push`] for a directory's entries, skipped where [`sync_dir`] skips.
+fn push_dir(path: &Path) -> std::io::Result<()> {
+    dir_with(path, push)
+}
+
+/// A directory's entries written with `write`, [`flush`] or [`push`].
+fn dir_with(path: &Path, write: fn(&std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Err(error) = flush(&std::fs::File::open(path)?) {
+    if let Err(error) = write(&std::fs::File::open(path)?) {
         // Some removable filesystems mounted by macOS, notably exFAT, allow
         // the file and rename flushes above but reject fsync on a directory
         // with ENOTSUP (os error 45). The directory flush is an extra
@@ -23,7 +33,7 @@ pub fn sync_dir(path: &Path) -> std::io::Result<()> {
         }
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, write);
     Ok(())
 }
 
@@ -235,6 +245,10 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes `path` whole or not at all. It ends in [`flush`] (`F_FULLFSYNC`
+/// where the filesystem has it), which writes the drive's cache:
+/// [`Publication::commit`] relies on that as the barrier for every file it
+/// only [`push`]ed. Don't weaken it.
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
@@ -446,8 +460,13 @@ impl Publication {
     }
     /// Publish while retaining both generations until independent validation.
     pub fn commit_retained(&self, paths: &[PathBuf]) -> std::io::Result<()> {
+        self.commit_retained_with(paths, &mut |_, _| {})
+    }
+
+    /// [`Self::commit_retained`], saying how far it is as it goes.
+    pub fn commit_retained_with(&self, paths: &[PathBuf], saved: &mut dyn FnMut(usize, usize)) -> std::io::Result<()> {
         write(&self.stage.path().join(".verification-required"), b"1")?;
-        self.commit(paths)
+        self.commit_with(paths, saved)
     }
 
     /// Mark independently verified files committed before reclaiming old images.
@@ -471,7 +490,7 @@ impl Publication {
             std::fs::remove_file(&marker)?;
             sync_dir(journal)?;
         }
-        Self::finish(root, journal, false)
+        Self::finish(root, journal, false, &mut |_, _| {})
     }
 
     /// Restore the complete previous generation, with replayable rollback intent.
@@ -554,7 +573,7 @@ impl Publication {
         if let Some(expected) = expected { expected.check(root)?; }
         let journal = root.join(name);
         if journal.try_exists()? {
-            Self::finish(root, &journal, true)?;
+            Self::finish(root, &journal, true, &mut |_, _| {})?;
         }
         // Under the exclusive lock nothing else is using a stage, so any
         // left here belonged to an export that stopped or could not delete
@@ -595,12 +614,27 @@ impl Publication {
     /// Missing staged files mean deletion. Paths are relative to root, and
     /// are the names the files are published under.
     pub fn commit(&self, paths: &[std::path::PathBuf]) -> std::io::Result<()> {
+        self.commit_with(paths, &mut |_, _| {})
+    }
+
+    /// [`Self::commit`], saying how far it is as it goes, in steps of four
+    /// per file: one while it is pushed, three while it is published (the
+    /// renames and their folder flushes take about three times as long),
+    /// and all of them once it is done.
+    ///
+    /// Each staged file and folder is pushed to the device with [`push`],
+    /// and the one [`flush`] of `publication.json` (`F_FULLFSYNC` where the
+    /// filesystem has it) then writes the drive's cache for all of them,
+    /// before the journal's rename makes any of them part of a publication.
+    fn commit_with(&self, paths: &[std::path::PathBuf], saved: &mut dyn FnMut(usize, usize)) -> std::io::Result<()> {
         self.check_volume()?;
         validate_paths(paths)?;
         let moves = Self::moves(self.stage.path())?;
         let mut entries = Vec::with_capacity(paths.len());
         let mut directories = std::collections::BTreeSet::new();
-        for path in paths {
+        let total = paths.len() * 4;
+        for (done, path) in paths.iter().enumerate() {
+            saved(done, total);
             // macOS creates AppleDouble companions on removable filesystems.
             // They are metadata, not part of the exported library, and can
             // disappear independently while publication is in progress.
@@ -614,7 +648,7 @@ impl Publication {
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open(&image)
-                    .and_then(|file| flush(&file))
+                    .and_then(|file| push(&file))
                     .map_err(at("flush", &image))?;
             }
             let target = self.root.join(path);
@@ -627,16 +661,20 @@ impl Publication {
             });
             let mut parent = image.parent();
             while let Some(dir) = parent.filter(|p| p.starts_with(self.stage.path())) {
+                // A folder already listed has its parents listed too.
+                if directories.contains(dir) { break; }
                 if dir.try_exists()? {
                     directories.insert(dir.to_path_buf());
                 }
                 parent = dir.parent();
             }
         }
-        // Flush each directory once, children before parents.
+        // Push each directory once, children before parents; the flush of
+        // `publication.json` below writes them with the files.
         for directory in directories.iter().rev() {
-            sync_dir(directory)?;
+            push_dir(directory)?;
         }
+        // The barrier for every push above: `write` ends in `flush`.
         write(
             &self.stage.path().join("publication.json"),
             &serde_json::to_vec(&entries)?,
@@ -646,7 +684,9 @@ impl Publication {
         // This run wrote the journal and holds the lock: nothing else can
         // have changed the device since, and a file that looks newer only
         // has a clock ahead of this one (FAT keeps local time with no zone).
-        Self::finish(&self.root, &self.journal, false)
+        Self::finish(&self.root, &self.journal, false, &mut |done, _| saved(paths.len() + 3 * done, total))?;
+        saved(total, total);
+        Ok(())
     }
 
     pub fn recover(root: &Path, name: &str) -> std::io::Result<()> {
@@ -654,7 +694,7 @@ impl Publication {
         if journal.try_exists()? {
             let _lock = lock(root)?;
             if journal.try_exists()? {
-                Self::finish(root, &journal, true)?;
+                Self::finish(root, &journal, true, &mut |_, _| {})?;
             }
         }
         Ok(())
@@ -752,7 +792,7 @@ impl Publication {
                 .map(|(entry, _)| PublicationEntry { path: entry.path.clone(), present: entry.present, had_target: entry.had_target, exact: true })
                 .collect();
             write(&record, &serde_json::to_vec(&rest)?)?;
-            Self::finish(root, &journal, false)?;
+            Self::finish(root, &journal, false, &mut |_, _| {})?;
         } else {
             for (entry, theirs) in entries.iter().zip(&theirs).rev() {
                 if *theirs {
@@ -785,7 +825,8 @@ impl Publication {
     #[allow(clippy::too_many_lines, reason = "one ordered roll-forward over the journal")]
     /// `replay`: the journal was left by a run that stopped, so the device
     /// may have been written to since; see [`check_external_changes`].
-    fn finish(root: &Path, journal: &Path, replay: bool) -> std::io::Result<()> {
+    /// `saved` hears how many of the journal's entries are published.
+    fn finish(root: &Path, journal: &Path, replay: bool, saved: &mut dyn FnMut(usize, usize)) -> std::io::Result<()> {
         if journal.join(".rollback").try_exists()? { return Self::rollback_at(root, journal); }
         let record = journal.join("publication.json");
         let entries: Vec<PublicationEntry> = serde_json::from_slice(
@@ -931,7 +972,8 @@ impl Publication {
             }
             Ok(())
         };
-        for entry in &entries {
+        for (done, entry) in entries.iter().enumerate() {
+            saved(done, entries.len());
             publish(entry).map_err(|error| {
                 // Every failure names the file it was publishing.
                 if error.to_string().contains(&*entry.path.to_string_lossy()) {
@@ -1957,6 +1999,26 @@ mod tests {
         assert!(!retired.exists());
         assert!(root.path().join(".tmpOther/keep").exists());
         drop(publication);
+    }
+
+    /// Saving says how far it is: each file once while it is pushed and
+    /// three times while it is published, never going back and ending at
+    /// all of it, and what it published is all there (sync-safety.md,
+    /// revised scope 3).
+    #[test]
+    fn a_publication_says_how_far_it_has_saved() {
+        let root = tempfile::tempdir().unwrap();
+        write_file(&root.path().join("old"), b"old");
+        let publication = Publication::new(root.path(), ".journal").unwrap();
+        write_file(&publication.stage().join("Contents/a.mp3"), b"a");
+        write_file(&publication.stage().join("PIONEER/rekordbox/export.pdb"), b"pdb");
+        let mut seen = Vec::new();
+        publication.commit_retained_with(&["Contents/a.mp3".into(), "PIONEER/rekordbox/export.pdb".into(), "old".into()], &mut |done, total| seen.push((done, total))).unwrap();
+        assert_eq!(seen, [(0, 12), (1, 12), (2, 12), (3, 12), (6, 12), (9, 12), (12, 12)]);
+        publication.finalize().unwrap();
+        assert_eq!(std::fs::read(root.path().join("Contents/a.mp3")).unwrap(), b"a");
+        assert_eq!(std::fs::read(root.path().join("PIONEER/rekordbox/export.pdb")).unwrap(), b"pdb");
+        assert!(!root.path().join("old").exists(), "a file left out of the stage is removed");
     }
 
     #[test]

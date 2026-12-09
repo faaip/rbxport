@@ -2305,8 +2305,10 @@ fn export_cancellable_inner(
         return Err(ExportError::Changed(sources_changed(&changed, rekordbox_seen)));
     }
     if cancelled() { return Err(ExportError::Cancelled); }
-    progress(&ExportProgress { stage: "publishing", done: 0, total: 0, title: String::new(), reused: report.reused, copied: report.tracks_added + report.tracks_updated, converted: report.converted, ..Default::default() });
-    if let Err(error) = publication.commit_retained(&files) {
+    let (reused, copied, converted) = (report.reused, report.tracks_added + report.tracks_updated, report.converted);
+    let mut saving = |done: usize, total: usize| progress(&ExportProgress { stage: "publishing", done, total, reused, copied, converted, ..Default::default() });
+    saving(0, 0);
+    if let Err(error) = publication.commit_retained_with(&files, &mut saving) {
         if rbl_core::durable::Publication::validation_pending(destination, PUBLICATION) {
             if let Err(rollback) = publication.rollback() {
                 return Err(ExportError::Conflict(format!("Publication failed: {error}; recovery required: {rollback}")));

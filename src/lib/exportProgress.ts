@@ -5,7 +5,7 @@ export function isExportActive(job: ExportProgress): boolean { return active.has
 export function canStopExport(job: ExportProgress): boolean {
   return job.canCancel ?? ["preparing", "planning", "checking", "converting", "copying", "database", "waitingForRekordbox"].includes(job.state);
 }
-const unmeasured = new Set(["recovering", "database", "verifying", "waitingForRekordbox", "publishing", "finalizing", "ejecting", "failed", "cancelled"]);
+const unmeasured = new Set(["recovering", "database", "verifying", "waitingForRekordbox", "finalizing", "ejecting", "failed", "cancelled"]);
 /** How far through the current stage the export is, or undefined when the stage reports no measure. */
 export function stagePercent(job: ExportProgress): number | undefined {
   if (job.state === "done") return 100;
@@ -47,7 +47,9 @@ export function stageLabel(job: ExportProgress, t: Translate): string {
     case "verifying": return t("Verifying changed files and databases");
     // Nothing is saved while rekordbox runs (sync-safety.md, revised scope 2).
     case "waitingForRekordbox": return t("rekordbox opened during the sync. Quit it to save, or Stop.");
-    case "publishing": return t("Saving verified export");
+    // Measured by the files saved; a stick pulled now needs the next sync to
+    // finish it (sync-safety.md, revised scope 3).
+    case "publishing": return t("Saving verified export. Don't unplug the USB.");
     case "finalizing": return t("Checking saved library and finishing");
     case "ejecting": return t("Safely ejecting");
     case "done": return (job.warningsCount ?? 0) > 0 ? t("Export complete with warnings") : job.upToDate ? t("Already up to date") : t("Export complete");
