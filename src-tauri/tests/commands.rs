@@ -158,6 +158,21 @@ impl Shell {
         self.rows(view)
     }
 
+    /// The entry keys a playlist edit names its rows by (`row_entry`), as
+    /// the playlist is now, in the order of `tracks`. Each track must be in
+    /// the playlist once.
+    fn entry_keys(&self, playlist: &str, tracks: &[String]) -> Vec<String> {
+        let rows = self.playlist_rows(playlist);
+        tracks
+            .iter()
+            .map(|track| {
+                let copies: Vec<&RowDto> = rows.iter().filter(|r| r.id == *track).collect();
+                assert_eq!(copies.len(), 1, "{track} is in {playlist} once");
+                copies[0].entry.clone().unwrap()
+            })
+            .collect()
+    }
+
     fn deck_state(&self) -> TickDto {
         run(commands::deck_state(self.player())).unwrap()
     }
@@ -512,11 +527,11 @@ fn a_playlist_is_made_filled_reordered_renamed_moved_and_deleted() {
         s.handle(),
         s.state(),
         friday.id.clone(),
-        vec![t1.clone(), t2.clone(), t3.clone()],
+        s.entry_keys(&friday.id, &[t1.clone(), t2.clone(), t3.clone()]),
     ))
     .unwrap();
     assert_eq!(ids(&s.playlist_rows(&friday.id)), [t1.as_str(), t2.as_str(), t3.as_str()]);
-    run(commands::remove_tracks_from_playlist(s.handle(), s.state(), friday.id.clone(), vec![t2]))
+    run(commands::remove_tracks_from_playlist(s.handle(), s.state(), friday.id.clone(), s.entry_keys(&friday.id, &[t2])))
         .unwrap();
     let rows = s.playlist_rows(&friday.id);
     assert_eq!(ids(&rows), [t1.as_str(), t3.as_str()]);
@@ -752,7 +767,7 @@ fn library_history_names_and_reverses_each_supported_edit() {
         None, None
     )).unwrap();
     let removed = run(commands::remove_tracks_from_playlist(
-        s.handle(), s.state(), playlist.id.clone(), vec![tracks[1].clone()],
+        s.handle(), s.state(), playlist.id.clone(), s.entry_keys(&playlist.id, &tracks[1..2]),
     )).unwrap();
     assert_eq!(removed.undo_label.as_deref(), Some("Remove Tracks from Playlist"));
     assert_eq!(ids(&s.playlist_rows(&playlist.id)), [tracks[0].as_str(), tracks[2].as_str()]);
@@ -1333,7 +1348,7 @@ fn a_reorder_is_one_undo_and_one_redo() {
     let list = s.node("Order 499").id;
     let tracks = vec![track_id(1), track_id(2), track_id(3)];
     run(commands::add_tracks_to_playlist(s.handle(), s.state(), list.clone(), tracks.clone(), None, None)).unwrap();
-    run(commands::reorder_playlist(s.handle(), s.state(), list.clone(), vec![track_id(3), track_id(1), track_id(2)])).unwrap();
+    run(commands::reorder_playlist(s.handle(), s.state(), list.clone(), s.entry_keys(&list, &[track_id(3), track_id(1), track_id(2)]))).unwrap();
     assert_eq!(ids(&s.playlist_rows(&list)), [track_id(3), track_id(1), track_id(2)]);
     assert_eq!(commands::current_history(&s.state()).undo_label.as_deref(), Some("Reorder Playlist"));
 
@@ -1355,7 +1370,7 @@ fn undo_of_an_add_or_reorder_refuses_a_playlist_changed_since() {
     let list = s.node("Clash 499").id;
     run(commands::rename_playlist(s.handle(), s.state(), playlist_id(0), "Renamed 499".into())).unwrap();
     run(commands::add_tracks_to_playlist(s.handle(), s.state(), list.clone(), vec![track_id(1), track_id(2)], None, None)).unwrap();
-    run(commands::reorder_playlist(s.handle(), s.state(), list.clone(), vec![track_id(2), track_id(1)])).unwrap();
+    run(commands::reorder_playlist(s.handle(), s.state(), list.clone(), s.entry_keys(&list, &[track_id(2), track_id(1)]))).unwrap();
 
     let outside = |track: String| {
         let mut other = rbl_db::write::Writer::open(s.location.clone(), s._dir.path().join("other-backups")).unwrap();
@@ -1439,7 +1454,7 @@ fn an_xml_import_that_replaces_lists_is_one_undo_and_one_redo() {
     let (a, b, same) = (s.node("A 501").id, s.node("B 501").id, s.node("Same 501").id);
 
     run(commands::rename_playlist(s.handle(), s.state(), playlist_id(0), "Renamed 501".into())).unwrap();
-    run(commands::remove_tracks_from_playlist(s.handle(), s.state(), b.clone(), vec![one.clone()])).unwrap();
+    run(commands::remove_tracks_from_playlist(s.handle(), s.state(), b.clone(), s.entry_keys(&b, std::slice::from_ref(&one)))).unwrap();
     let before = (membership_rows(&s, &a), membership_rows(&s, &b), membership_rows(&s, &same));
     assert_eq!(ids(&s.playlist_rows(&b)), [three.as_str()]);
 

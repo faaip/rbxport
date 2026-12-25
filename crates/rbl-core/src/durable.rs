@@ -70,7 +70,7 @@ pub fn push(file: &std::fs::File) -> std::io::Result<()> {
     #[cfg(target_vendor = "apple")]
     return rustix::fs::fsync(file).map_err(std::io::Error::from);
     #[cfg(not(target_vendor = "apple"))]
-    file.sync_all()
+    flush(file)
 }
 
 /// Whether the filesystem rejected an operation it does not implement
